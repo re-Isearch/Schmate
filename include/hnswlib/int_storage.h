@@ -884,7 +884,7 @@ inline void pack_int16_to_neon(const T* src, uint8_t* out, size_t dim) {
 // scalar fallback already exists float_to_half_bits()
 // NEON vector FP16 (aarch64 with FP16)
 template<typename T>
-inline void pack_fp16_neon(const T* src, uint8_t* out, size_t dim) {
+static inline void pack_fp16_neon(const T* src, uint8_t* out, size_t dim) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC__)
     uint16_t* out16 = reinterpret_cast<uint16_t*>(out);
     size_t i = 0;
@@ -902,7 +902,7 @@ inline void pack_fp16_neon(const T* src, uint8_t* out, size_t dim) {
 #if defined(__AVX512FP16__)
 // AVX-512-FP16 path (if your toolchain and CPU support it)
 template<typename T>
-inline void pack_fp16_avx512(const T* src, uint8_t* out, size_t dim) {
+static inline void pack_fp16_avx512(const T* src, uint8_t* out, size_t dim) {
     uint16_t* out16 = reinterpret_cast<uint16_t*>(out);
     size_t i = 0;
     for (; i + 16 <= dim; i += 16) {
@@ -918,7 +918,7 @@ inline void pack_fp16_avx512(const T* src, uint8_t* out, size_t dim) {
 
 // Generic static pack_fp16_to dispatcher (callable)
 template<typename T>
-inline void pack_fp16_to(const T* src, uint8_t* out, size_t dim) {
+static inline void pack_fp16_to(const T* src, uint8_t* out, size_t dim) {
 #if defined(__AVX512FP16__)
     pack_fp16_avx512(src, out, dim);
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC__)
