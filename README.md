@@ -33,7 +33,7 @@ This system provides a sentence-embedding search engine built on:
 
 Not only does it include probably the most performat vector text engine currently available for use on local hardware  but also most likely the fullest featured. Its also 100% open source (Apache 2.0) "*no strings attached*".
 
-We are developing and benchmarking using the M1 as a baseline upon which to base performance expectations. Instead of demanding the latest and greatest GPUa (or even a GB300 NVL72 Multi-rack cluster) our design goals and constraints are to provide useful performance on literally "the smallest machine possible"— and not to demand some hyperscalar cluster.
+We are developing and benchmarking using the M1 as a baseline upon which to base performance expectations. Instead of demanding the latest and greatest GPUs (or even a GB300 NVL72) our design goals and constraints are to provide useful performance on literally "the smallest machine possible"— and not to demand some hyperscalar cluster.
 
 Our HNSWlib fork we have benchmarked as much as 13k QPS (768d vectors). Even limiting to a single thread we've clocked a max of 3000 QPS (versus for comparison 600 QPS for FAISS's HNSW implementaton).
 
