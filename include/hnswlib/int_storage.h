@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 
@@ -50,7 +51,8 @@ enum class StorageType : uint32_t {
     FP16,     // 16-bit float
     BF16,     // 16-bit float (but 8-bit exponent, 7-bit mantissa, 1-bit sign)
     FLOAT32,  // 32-bit float
-    FLOAT64   // 64-bit float (NOT SUPPORTED)
+    FLOAT64,  // 64-bit float (NOT SUPPORTED)
+    FP8_E4M3  // OCP E4M3FN: 1 sign, 4 exponent, 3 mantissa bits
 };
 
 
@@ -94,6 +96,7 @@ public:
             case StorageType::INT5: return 5;
             case StorageType::INT6: return 6;
             case StorageType::INT8: return 8;
+            case StorageType::FP8_E4M3: return 8;
             case StorageType::INT16:return 16;
             case StorageType::FP16: return 16;
             case StorageType::BF16: return 16;
@@ -112,8 +115,8 @@ public:
     // Supported byte-aligned floating PASS formats. Their bit widths alone
     // cannot select an integer decoder (FP16 and INT16 have different values).
     static bool is_floating_storage(StorageType type) noexcept {
-        return type == StorageType::FP16 || type == StorageType::BF16 ||
-               type == StorageType::FLOAT32;
+        return type == StorageType::FP8_E4M3 || type == StorageType::FP16 ||
+               type == StorageType::BF16 || type == StorageType::FLOAT32;
     }
 
     static double floating_inner_product(StorageType type, const uint8_t* a,
@@ -124,6 +127,13 @@ public:
     static double floating_squared_l2(StorageType type, const uint8_t* a,
                                       const uint8_t* b, size_t dim) {
         return accumulate_floating<true>(type, a, b, dim);
+    }
+
+    // Decode raw FP8 PASS bytes for callers that need the original signs,
+    // including the sign of zero (an accumulated dot product cannot preserve it).
+    static void unpack_fp8_e4m3(const uint8_t* in, float* dst, size_t dim) {
+        for (size_t i = 0; i < dim; ++i)
+            dst[i] = fp8_e4m3_to_float(in[i]);
     }
 
     // ---------------------------------------------------------------
@@ -185,6 +195,9 @@ static void quantize(StorageType type, const T* emb, uint8_t* out, size_t dim) {
             break;
         case StorageType::INT8:
             pack_int8_to(emb, out, dim);
+            break;
+        case StorageType::FP8_E4M3:
+            pack_fp8_e4m3_to(emb, out, dim);
             break;
         case StorageType::INT16:
             pack_int16_to(emb, out, dim);
@@ -316,6 +329,57 @@ private:
         return out;
     }
 
+    // OCP FP8 E4M3FN (GGML_TYPE_F8_E4M3). Unlike signed INT8 PASS,
+    // the byte is a floating exponent/mantissa encoding. Match ggml's
+    // saturating, round-to-nearest-even conversion (max finite = 448).
+    static inline int fp8_round_nearest_even(float x) noexcept {
+        const int base = static_cast<int>(std::floor(x));
+        const float fraction = x - base;
+        return fraction > 0.5f || (fraction == 0.5f && (base & 1)) ? base + 1 : base;
+    }
+
+    static inline uint8_t float_to_fp8_e4m3(float value) noexcept {
+        const uint8_t sign = std::signbit(value) ? 0x80 : 0;
+        const float x = std::fabs(value);
+        if (std::isnan(x)) return 0x7F;    // canonical E4M3 NaN
+        if (x == 0.0f) return sign;         // preserve signed zero
+        if (std::isinf(x) || x >= 448.0f) return sign | 0x7E;
+        if (x < 0.015625f) {               // subnormal step: 2^-9
+            return sign | static_cast<uint8_t>(fp8_round_nearest_even(x * 512.0f));
+        }
+
+        int exp = 0;
+        const float mantissa = std::frexp(x, &exp) * 2.0f;
+        int encoded_exp = exp + 6;         // E4M3 exponent bias = 7
+        int encoded_man = fp8_round_nearest_even((mantissa - 1.0f) * 8.0f);
+        if (encoded_man == 8) {
+            encoded_man = 0;
+            ++encoded_exp;
+        }
+        // Exponent 15 / mantissa 7 is reserved for NaN.
+        if (encoded_exp > 15 || (encoded_exp == 15 && encoded_man > 6))
+            return sign | 0x7E;
+        return sign | static_cast<uint8_t>(encoded_exp << 3) |
+                      static_cast<uint8_t>(encoded_man);
+    }
+
+    static inline float fp8_e4m3_to_float(uint8_t code) noexcept {
+        const uint8_t magnitude = code & 0x7F;
+        if (magnitude == 0x7F) return std::numeric_limits<float>::quiet_NaN();
+        const uint32_t exp = magnitude >> 3;
+        const uint32_t man = magnitude & 7;
+        if (exp == 0) {
+            const float value = float(man) * (1.0f / 512.0f);
+            return (code & 0x80) ? -value : value;
+        }
+        // All normal E4M3 values have an exact FP32 encoding.
+        const uint32_t bits = ((exp + 120) << 23) | (man << 20) |
+                              (uint32_t(code & 0x80) << 24);
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
     static inline uint16_t float_to_half_bits(float f) {
         uint32_t x;
         std::memcpy(&x, &f, sizeof(x));
@@ -350,7 +414,9 @@ private:
     template<StorageType Format>
     static float read_floating(const uint8_t* data, size_t i) {
         // HNSW's packed records need not align the vector to float/uint16_t.
-        if constexpr (Format == StorageType::FLOAT32) {
+        if constexpr (Format == StorageType::FP8_E4M3) {
+            return fp8_e4m3_to_float(data[i]);
+        } else if constexpr (Format == StorageType::FLOAT32) {
             float value;
             std::memcpy(&value, data + i * sizeof(value), sizeof(value));
             return value;
@@ -377,6 +443,8 @@ private:
     static double accumulate_floating(StorageType type, const uint8_t* a,
                                       const uint8_t* b, size_t dim) {
         switch (type) {
+            case StorageType::FP8_E4M3:
+                return accumulate_floating_values<StorageType::FP8_E4M3, SquaredL2>(a, b, dim);
             case StorageType::FP16:
                 return accumulate_floating_values<StorageType::FP16, SquaredL2>(a, b, dim);
             case StorageType::BF16:
@@ -602,6 +670,12 @@ inline void unpack_int6_from(const uint8_t* in, float* dst, size_t dim) const {
     }
 }
 
+
+template<typename T>
+static void pack_fp8_e4m3_to(const T* src, uint8_t* out, size_t dim) {
+    for (size_t i = 0; i < dim; ++i)
+        out[i] = float_to_fp8_e4m3(static_cast<float>(src[i]));
+}
 
 template<typename T>
 static void pack_int8_to(const T* src, uint8_t* out, size_t dim) {

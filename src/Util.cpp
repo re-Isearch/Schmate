@@ -94,6 +94,7 @@ static inline std::string gguf_file_type_name(uint32_t ft) {
         case 24: return "IQ3_S";
         case 25: return "IQ2_S";
         case 26: return "IQ4_XS";
+        case 29: return "F8_E4M3"; // GGUF general.file_type, not ggml tensor type 43
         
         default: return "UNKNOWN(" + std::to_string(ft) + ")";
     }
@@ -115,7 +116,7 @@ namespace {
 // A 4 can be an obsolete 4-bit int or a new 4-bit floating point.
 
     // See ggml/include/ggml.h
-    constexpr std::array<QuantMapping, 34> quant_mappings = {{
+    constexpr std::array<QuantMapping, 35> quant_mappings = {{
         {0, "F32", StorageType::FLOAT32},
         {1, "F16", StorageType::FP16},
         {2, "Q4_0", StorageType::INT4},
@@ -164,7 +165,9 @@ namespace {
         {39, "MXFP4", StorageType::FP4},
         {40, "NVFP4", StorageType::FP4}, //  Nvidia specific E4M3 with block scaling
 
-        {41, "Q1_0", StorageType::BIN1}  // Extremely low-bit quantization
+        {41, "Q1_0", StorageType::BIN1}, // Extremely low-bit quantization
+        {43, "F8_E4M3", StorageType::FP8_E4M3} // GGML_TYPE_F8_E4M3
+
 /*
         Name: "MXFP4" or sometimes "mxfp4-e8m0"
         Microscaling 4-bit Floating Point with 8-bit exponent, 0-bit mantissa

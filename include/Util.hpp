@@ -30,7 +30,7 @@ struct GGUFInfo {
     std::string quant_type;     // Human-readable ("F16", "Q4_0", ...)
 
     uint32_t embedding_length = 0;
-    int32_t f16;              // Quantization type codes: 0=F32, 1=F16, 2=Q4_0, 3=Q4_1, etc.
+    int32_t f16 = -1;         // GGML tensor type inferred from GGUF general.file_type; -1 if absent
 
     // Routing
     int32_t pooling_type = -1; // -1 = unknown, 0 = None, 1 = Mean, 2 = CLS

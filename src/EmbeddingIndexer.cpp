@@ -166,7 +166,9 @@ EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, const STRING& Datatype, bool
 
    // create embedder first
 #if ENABLE_PASSTHROUGH
-   auto q = get_model_quant(model);
+   // Resolve the GGUF filename before reading quantization metadata.
+   // Model names may be found through GGUF_PATH rather than the current directory.
+   auto q = get_model_quant(find_model(model, search_path).first);
    hnswlib::StorageType storage = q.first;
    if (storage != hnswlib::StorageType::FLOAT32) {
      message_log (LOG_INFO, "MODEL is %s (%s)", q.second.c_str(), storage_type_to_string(storage).c_str() );
