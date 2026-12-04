@@ -87,15 +87,20 @@ static void fp8_e4m3_values() {
     const uint8_t one = 0x38;
     for (unsigned code = 0; code < 256; ++code) {
         const uint8_t encoded = static_cast<uint8_t>(code);
-        const double decoded = IntStorage::floating_inner_product(
-            StorageType::FP8_E4M3, &encoded, &one, 1);
+        float decoded = 0;
+        IntStorage::unpack_fp8_e4m3(&encoded, &decoded, 1);
         if ((encoded & 0x7F) == 0x7F) {
             require(std::isnan(decoded), "FP8 NaN bytes must decode to NaN");
         } else {
-            const float value = static_cast<float>(decoded);
             uint8_t back = 0;
-            IntStorage::quantize(StorageType::FP8_E4M3, &value, &back, 1);
+            IntStorage::quantize(StorageType::FP8_E4M3, &decoded, &back, 1);
             require(back == encoded, "every finite FP8 byte round-trips exactly");
+            if ((encoded & 0x7F) == 0)
+                require(std::signbit(decoded) == bool(encoded & 0x80),
+                        "FP8 decoder preserves signed zero");
+            near(IntStorage::floating_inner_product(StorageType::FP8_E4M3,
+                 &encoded, &one, 1), decoded, 0,
+                 "FP8 HNSW floating dot product uses decoded values");
         }
     }
 
