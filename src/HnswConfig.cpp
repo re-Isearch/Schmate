@@ -3,6 +3,8 @@
 #include "IO.hpp"
 #include "Logger.hpp"
 #include <thread>
+#include <algorithm>
+#include <cctype>
 
 
 #ifndef WINDOWS
