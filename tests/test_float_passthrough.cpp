@@ -1,6 +1,7 @@
 #include "unified_hnsw.hpp"
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 
@@ -58,6 +59,59 @@ static void native_distances(StorageType storage, size_t dim) {
     const auto last = encode(l2, b);
     near(distance(l2, qa.data(), last.data()), 1.0 / 1024, 1e-9,
          "floating L2 reads the final component at odd and SIMD-tail dimensions");
+}
+
+static void fp8_e4m3_values() {
+    // OCP E4M3FN: subnormal steps are 1/512, max finite is 448,
+    // and 0x7f/0xff are reserved for NaN. These are byte-level ABI checks.
+    const std::vector<float> input = {
+        0.0f, -0.0f, 1.0f / 512, -1.0f / 512, 7.0f / 512,
+        1.0f / 64, 1.0f / 32, -1.0f / 32, 1.0f, -1.0f,
+        448.0f, -448.0f, 1000.0f, -1000.0f,
+        std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN(), 1.0f / 1024, 3.0f / 1024
+    };
+    const std::vector<uint8_t> expected = {
+        0x00, 0x80, 0x01, 0x81, 0x07, 0x08, 0x10, 0x90, 0x38, 0xB8,
+        0x7E, 0xFE, 0x7E, 0xFE, 0x7E, 0xFE, 0x7F, 0x00, 0x02
+    };
+    std::vector<uint8_t> packed(input.size() + 2, 0xA5);
+    IntStorage::quantize(StorageType::FP8_E4M3, input.data(), packed.data(), input.size());
+    require(std::equal(expected.begin(), expected.end(), packed.begin()),
+            "FP8 E4M3 packing matches ggml's OCP byte values");
+    require(packed[input.size()] == 0xA5 && packed[input.size() + 1] == 0xA5,
+            "FP8 packing writes exactly one byte per dimension");
+
+    // Decode every finite bit-pattern through the same floating IP dispatcher
+    // used by HNSW, then re-encode. This catches INT8 aliasing and sign errors.
+    const uint8_t one = 0x38;
+    for (unsigned code = 0; code < 256; ++code) {
+        const uint8_t encoded = static_cast<uint8_t>(code);
+        const double decoded = IntStorage::floating_inner_product(
+            StorageType::FP8_E4M3, &encoded, &one, 1);
+        if ((encoded & 0x7F) == 0x7F) {
+            require(std::isnan(decoded), "FP8 NaN bytes must decode to NaN");
+        } else {
+            const float value = static_cast<float>(decoded);
+            uint8_t back = 0;
+            IntStorage::quantize(StorageType::FP8_E4M3, &value, &back, 1);
+            require(back == encoded, "every finite FP8 byte round-trips exactly");
+        }
+    }
+
+    require(IntStorage::bits_per_element(StorageType::FP8_E4M3) == 8,
+            "FP8 E4M3 is exactly eight bits per component");
+    require(string_to_storage_type("FP8") == StorageType::FP8_E4M3 &&
+            string_to_storage_type("FP8_E4M3") == StorageType::FP8_E4M3 &&
+            string_to_storage_type("F8_E4M3") == StorageType::FP8_E4M3,
+            "FP8 storage specifications must not silently become INT8");
+    require(storage_type_to_string(StorageType::FP8_E4M3) == "FP8_E4M3",
+            "FP8 storage specification round-trips");
+    SpecificationString spec("L2-PASS-FP8_E4M3");
+    require(spec.storage_type_ == StorageType::FP8_E4M3 &&
+            spec.quantization_ == QuantMode::NONE &&
+            spec.mode_ == OptBinMode::PASS,
+            "FP8 uses PASS, not an FP8 quantization algorithm");
 }
 
 static void half_values() {
@@ -122,7 +176,8 @@ static void search_roundtrip(StorageType storage, Metric metric, size_t dim,
     UnifiedIndex index(meta);
     for (size_t row = 0; row < count; ++row) index.addPoint(vectors[row].data(), row);
     index.setEf(count);
-    const double tolerance = storage == StorageType::BF16 ? 0.03 :
+    const double tolerance = storage == StorageType::FP8_E4M3 ? 0.06 :
+                             storage == StorageType::BF16 ? 0.03 :
                              storage == StorageType::FP16 ? 0.004 : 0.00002;
     auto expected = [&](size_t query, size_t candidate) {
         double value = 0;
@@ -187,9 +242,10 @@ int main() {
         created = std::filesystem::create_directory(directory);
         require(created, "create an isolated floating regression directory");
         half_values();
-        for (auto storage : {StorageType::FP16, StorageType::BF16, StorageType::INT8})
+        fp8_e4m3_values();
+        for (auto storage : {StorageType::FP8_E4M3, StorageType::FP16, StorageType::BF16, StorageType::INT8})
             packed_row_alignment(storage, directory);
-        for (auto storage : {StorageType::FP16, StorageType::BF16, StorageType::FLOAT32}) {
+        for (auto storage : {StorageType::FP8_E4M3, StorageType::FP16, StorageType::BF16, StorageType::FLOAT32}) {
             for (size_t dim : {1, 3, 31, 32, 33, 127, 384, 768, 1024}) native_distances(storage, dim);
             raw_ip_units(storage);
             for (auto metric : {Metric::Cosine, Metric::IP, Metric::L2})
