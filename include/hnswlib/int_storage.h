@@ -129,6 +129,13 @@ public:
         return accumulate_floating<true>(type, a, b, dim);
     }
 
+    // Decode raw FP8 PASS bytes for callers that need the original signs,
+    // including the sign of zero (an accumulated dot product cannot preserve it).
+    static void unpack_fp8_e4m3(const uint8_t* in, float* dst, size_t dim) {
+        for (size_t i = 0; i < dim; ++i)
+            dst[i] = fp8_e4m3_to_float(in[i]);
+    }
+
     // ---------------------------------------------------------------
     // Main API: pack/unpack
     // ---------------------------------------------------------------
@@ -668,11 +675,6 @@ template<typename T>
 static void pack_fp8_e4m3_to(const T* src, uint8_t* out, size_t dim) {
     for (size_t i = 0; i < dim; ++i)
         out[i] = float_to_fp8_e4m3(static_cast<float>(src[i]));
-}
-
-inline void unpack_fp8_e4m3_from(const uint8_t* in, float* dst, size_t dim) const {
-    for (size_t i = 0; i < dim; ++i)
-        dst[i] = fp8_e4m3_to_float(in[i]);
 }
 
 template<typename T>
