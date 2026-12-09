@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -57,6 +58,26 @@ private:
     FILE* fd = nullptr;
     std::string path;
     bool read_only = false;
+    // Serializes the shared FILE* position, buffered I/O, and lifecycle.
+    mutable std::mutex io_mutex;
+
+    void close_unlocked() noexcept {
+        if (fd) {
+            if (!read_only) std::fflush(fd);
+            std::fclose(fd);
+        }
+        fd = nullptr;
+    }
+
+    std::string get_unlocked(off_t start, off_t end) {
+        if (!fd || start < 0 || end <= start) return "";
+        size_t len = static_cast<size_t>(end - start);
+        std::string res(len, '\0');
+        if (std::fseek(fd, start, SEEK_SET) != 0) return "";
+        size_t read_bytes = std::fread(res.data(), 1, len, fd);
+        res.resize(read_bytes);
+        return res;
+    }
 
 public:
     FileSentenceStore() = default;
@@ -73,8 +94,9 @@ public:
     std::string_view backend_id() const noexcept override { return "file"; }
 
     bool open(StoreOpenMode mode) override {
+        std::lock_guard<std::mutex> lock(io_mutex);
         if (path.empty()) return false;
-        close();
+        close_unlocked();
         // Crucially, only Create can create a missing source. Existing HIX
         // files without a local sentence store must be rejected.
         const char* fopen_mode =
@@ -86,16 +108,14 @@ public:
     }
 
     void close() override {
-        if (fd) {
-            if (!read_only) std::fflush(fd);
-            std::fclose(fd);
-        }
-        fd = nullptr;
+        std::lock_guard<std::mutex> lock(io_mutex);
+        close_unlocked();
         // Never unlink an empty source on close. It may belong to a valid
         // standalone index with zero vectors.
     }
 
     int64_t append(std::string_view text) override {
+        std::lock_guard<std::mutex> lock(io_mutex);
         if (!fd || read_only) return -1;
         std::fseek(fd, 0, SEEK_END);
         int64_t start_pos = std::ftell(fd);
@@ -105,19 +125,15 @@ public:
         return start_pos;
     }
 
-    // Low-level retrieval for local byte ranges.
+    // These are byte-exact reads; std::string is a length-bearing octet buffer.
     std::string get(off_t start, off_t end) {
-        if (!fd || start < 0 || end <= start) return "";
-        size_t len = static_cast<size_t>(end - start);
-        std::string res(len, '\0');
-        if (std::fseek(fd, start, SEEK_SET) != 0) return "";
-        size_t read_bytes = std::fread(res.data(), 1, len, fd);
-        res.resize(read_bytes);
-        return res;
+        std::lock_guard<std::mutex> lock(io_mutex);
+        return get_unlocked(start, end);
     }
 
     std::string get(const OffsetEntry& e) override {
-        return get(e.file_start, e.file_end);
+        std::lock_guard<std::mutex> lock(io_mutex);
+        return get_unlocked(e.file_start, e.file_end);
     }
 
     std::string get_source(
@@ -130,13 +146,15 @@ public:
                              return a.start_tok < b.start_tok;
                          });
 
+        // Keep all chunk reads on one consistent FILE* stream snapshot.
+        std::lock_guard<std::mutex> lock(io_mutex);
         std::string result;
         size_t last_end = 0;
         for (const auto& entry : sorted) {
             if (entry.sid != sid)
                 throw std::invalid_argument("Mixed SIDs in FileSentenceStore::get_source");
 
-            std::string chunk = get(entry);
+            std::string chunk = get_unlocked(entry.file_start, entry.file_end);
             if (chunk.empty())
                 throw std::runtime_error("Missing sentence chunk for SID " +
                                          std::to_string(sid));
@@ -144,8 +162,10 @@ public:
             if (result.empty()) {
                 result = std::move(chunk);
             } else {
-                // Preserve the existing standalone reconstruction behavior:
-                // token-position overlap is removed by scanning spaces.
+                // This is a TEXT reconstruction policy for overlapping chunks,
+                // not a general binary-blob join. A single stored chunk is
+                // always returned byte-exact, including embedded NULs.
+                // Token-position overlap is removed by scanning spaces.
                 size_t overlap =
                     last_end > entry.start_tok ? last_end - entry.start_tok : 0;
                 size_t skip_chars = 0;
@@ -165,8 +185,14 @@ public:
 
     int64_t append_from(SentenceStore& source) override {
         auto* src_ptr = dynamic_cast<FileSentenceStore*>(&source);
-        if (!src_ptr || !src_ptr->fd || !fd || read_only)
+        if (!src_ptr || src_ptr == this)
+            throw std::runtime_error("Invalid source store during merge");
+        // Lock both stores without deadlock, even when two merges run opposite ways.
+        std::scoped_lock lock(io_mutex, src_ptr->io_mutex);
+        if (!src_ptr->fd || !fd || read_only)
             throw std::runtime_error("Incompatible or read-only sentence store during merge");
+        if (!src_ptr->read_only && std::fflush(src_ptr->fd) != 0)
+            throw std::runtime_error("Cannot flush source before merge");
 
         std::fseek(fd, 0, SEEK_END);
         int64_t start_offset = std::ftell(fd);
@@ -182,17 +208,20 @@ public:
         if (std::ferror(src_ptr->fd))
             throw std::runtime_error("Critical read failure during shard merge");
 
-        std::fflush(fd);
+        if (std::fflush(fd) != 0)
+            throw std::runtime_error("Cannot flush merged destination");
         return start_offset;
     }
 
     size_t size() const override {
-        if (!fd) return 0;
-        std::fseek(fd, 0, SEEK_END);
-        return static_cast<size_t>(std::ftell(fd));
+        std::lock_guard<std::mutex> lock(io_mutex);
+        if (!fd || std::fseek(fd, 0, SEEK_END) != 0) return 0;
+        const auto pos = std::ftell(fd);
+        return pos < 0 ? 0 : static_cast<size_t>(pos);
     }
 
     void flush() override {
+        std::lock_guard<std::mutex> lock(io_mutex);
         if (fd && !read_only) std::fflush(fd);
     }
 };
