@@ -1,9 +1,12 @@
 #include "SentenceStore.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <vector>
 #include <unistd.h>
 
 static void require(bool condition, const char* message) {
@@ -72,6 +75,54 @@ int main() {
         require(store->get_source(42, {second, first}) ==
                     "alpha beta gamma delta",
                 "source reconstruction must order and de-overlap chunks");
+
+        // This is an octet store, not a C-string store. A single binary blob
+        // must survive append, retrieval, and get_source without interpretation.
+        const std::string blob({char(0), char(1), char(0xff), 'x', '\n', char(0)});
+        OffsetEntry binary{43, 0, 0, 0, 1, 0};
+        binary.file_start = store->append(blob);
+        binary.file_end = binary.file_start + static_cast<int64_t>(blob.size());
+        require(store->get(binary) == blob, "binary get lost embedded NUL/octet values");
+        require(store->get_source(43, {binary}) == blob,
+                "single-chunk binary get_source was not byte-exact");
+
+        // Exercise multiple readers and a writer against the SAME buffered
+        // FILE* to catch shared seek-position races.
+        std::atomic<bool> consistent{true};
+        auto reader = [&] {
+            for (int i = 0; i < 1500; ++i) {
+                if (store->get(first) != "alpha beta gamma" ||
+                    store->get(second) != "gamma delta" ||
+                    store->get_source(42, {second, first}) !=
+                        "alpha beta gamma delta" ||
+                    store->get(binary) != blob)
+                    consistent.store(false);
+            }
+        };
+        auto writer = [&] {
+            for (int i = 0; i < 400; ++i) {
+                const auto offset = store->append(blob);
+                if (offset < 0) { consistent.store(false); break; }
+                OffsetEntry e{44, offset,
+                              offset + static_cast<int64_t>(blob.size()),
+                              0, 1, 0};
+                if (store->get(e) != blob) consistent.store(false);
+            }
+        };
+        std::thread a(reader), b(reader), c(writer);
+        a.join(); b.join(); c.join();
+        require(consistent.load(), "concurrent reads/appends corrupted octets");
+
+        auto destination = SentenceStoreFactory::CreateFileStore(
+            (dir / "merged.txt").string(), StoreOpenMode::Create);
+        require(destination->append("prefix") == 0, "destination prefix append");
+        const auto shift = destination->append_from(*store);
+        require(shift == 6, "append_from returned the wrong initial offset");
+        OffsetEntry shifted = binary;
+        shifted.file_start += shift;
+        shifted.file_end += shift;
+        require(destination->get(shifted) == blob,
+                "append_from did not copy binary content faithfully");
     }
 
     {
