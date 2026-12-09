@@ -308,7 +308,7 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
        if (capacity) max_elements = capacity; 
      }
   }
-  offsets = std::make_unique<OffsetFile>(offsets_path, max_elements);
+  offsets = std::make_unique<OffsetFile>(offsets_path, max_elements, searchOnly);
    if (!searchOnly && !index->has_graph() && UnifiedIndex::index_available(index_path)) {
        // Offset entries provide the reserved labels without loading the graph.
        offsets->for_each([&](size_t label, const OffsetEntry &entry) {
@@ -422,12 +422,14 @@ void BertIndex::clear() {
 
 
 BertIndex::~BertIndex() {
-    search_ctrl.save(name);
-    try {
-        flush(); // Replay queued points and persist before closing the sentence store.
-        remove_lockfile(); // We ignore if it fails since it is probably 0 from another process
-    } catch (...) {
-        // destructor should not throw
+    if (!searchOnly) {
+        try {
+            search_ctrl.save(name);
+            flush(); // Replay queued points and persist before closing.
+            remove_lockfile();
+        } catch (...) {
+            // destructor should not throw
+        }
     }
     close_sentences();
 }
