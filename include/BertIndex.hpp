@@ -127,11 +127,11 @@ public:
     }
 
     void set_opaque_ptr(void *ptr) {
-      if (bool(ptr) ^ bool(opaque_ptr)) {
-	 close_sentences();
-	 open_sentences();
-      }
-      opaque_ptr = ptr;
+      if (ptr == opaque_ptr) return;
+      close_sentences();
+      opaque_ptr = ptr; // Select the new backend before recreating the store.
+      if (!open_sentences())
+          throw std::runtime_error("Cannot switch sentence-store backend");
     }
 
 #if 1
