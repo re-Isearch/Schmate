@@ -254,8 +254,8 @@ When building IB (re-Isearch) make sure that the VECTOR_INDEX is defined..
 Quantization sizes:
 - NONE, BIN1, INT158, INT4, INT8, INT16, FP16, BF16
 
-PASS-only storage also supports FP8_E4M3 (OCP E4M3FN, one byte/dimension);
-this is not an additional Schmate quantization algorithm.
+PASS-only storage supports:
+- BIN1, INT2, INT3, INT4, FP4, INT5, INT6, INT8, INT16, FP16, BF16, FLOAT32, FP8_E4M3 (OCP E4M3FN, one byte/dimension)
 
 Quantization Algorithms:
 - PASS, STANDARD, BETTER, CENTROID, ROTATIONAL, RABITQ, RABITQ_EXTENDED and MRLQ (in development)
