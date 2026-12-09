@@ -90,6 +90,32 @@ int main() {
             "external source was not retrieved");
     require(external.retrievals == 1, "one logical source must produce one fetch");
 
+    // Read-only offset inspection must not create, truncate, or rewrite
+    // the offset sidecar, including during destruction.
+    const auto offset_path = dir / "source.obn";
+    {
+        OffsetFile offsets(offset_path.string(), 4);
+        offsets.set(1, first);
+    }
+    const auto size_before = fs::file_size(offset_path);
+    {
+        OffsetFile offsets(offset_path.string(), 4, true);
+        require(offsets.get(1).sid == 42, "read-only offsets not accessible");
+        try {
+            offsets.set(1, second);
+            require(false, "write succeeded on read-only offsets");
+        } catch (const std::logic_error&) {}
+    }
+    require(fs::file_size(offset_path) == size_before,
+            "read-only offset inspection resized the file");
+    try {
+        OffsetFile missing((dir / "missing.obn").string(), 4, true);
+        require(false, "read-only open created missing offsets");
+    } catch (const std::runtime_error&) {
+        require(!fs::exists(dir / "missing.obn"),
+                "missing read-only offsets were created");
+    }
+
     fs::remove_all(dir);
     std::cout << "Sentence-store regressions passed\n";
 }
