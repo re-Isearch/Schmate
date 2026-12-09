@@ -54,7 +54,7 @@ struct OffsetEntry {
 
 class OffsetFile {
 public:
-    OffsetFile(const std::string &path, size_t max_entries);
+    OffsetFile(const std::string &path, size_t max_entries, bool read_only = false);
     ~OffsetFile();
 
     void resize(size_t new_capacity);
@@ -100,6 +100,7 @@ private:
       if (entries == 0) entries = max_entries;
       return header_size + entries * entry_size;
     }
+    bool read_only = false;
     int fd = -1;
     void *map = nullptr;
     size_t filesize = 0;
