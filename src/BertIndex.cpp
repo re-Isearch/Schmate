@@ -296,7 +296,8 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
 
     if (index && search_ctrl.adaptive_ef) index->setEf(search_ctrl.get_ef());
 
-   open_sentences();
+   if (!open_sentences())
+       throw std::runtime_error("Failed to open sentence-store backend for index: " + name);
 
   // Try to load offsets if they exist
   // was    load_offsets();
@@ -862,6 +863,9 @@ std::vector<float> BertIndex::encode_text(const std::string& text, bool search)
 
 size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, uint32_t span)
 {
+    if (searchOnly)
+        throw std::logic_error("Cannot append to a read-only index: " + name);
+
     // std::cerr << "Append \"" << sentence << "\" span=" << span << std::endl;
 
     if (cfg.lock_on_append && wait_lock()) {
@@ -1726,49 +1730,17 @@ TYPICAL USE CASES:
 }
 
 ///
-// Reconstruct sentence
+// The storage backend owns reconstruction semantics. The standalone backend
+// assembles persisted chunks; the IB backend retrieves the original field.
 std::string BertIndex::reconstruct_sentence(int64_t sid) const {
-    auto entries = offsets->find_by_sid(sid);
-    if (entries.empty()) return "";
+    if (!sentences) return "";
+    auto matches = offsets->find_by_sid(sid);
+    if (matches.empty()) return "";
 
-    std::sort(entries.begin(), entries.end(),
-              [](auto &a, auto &b) { return a.second.start_tok < b.second.start_tok; });
-
-    std::string result;
-    size_t last_end = 0;
-
-    for (auto &[label, e] : entries) {
-        std::string chunk = get_text_by_label(label);
-
-        if (chunk.empty())  LOG_ERROR_S() << "CHUNK is EMPTY in reconstruct sentence";
-
-        if (result.empty()) {
-            result = chunk;
-        } else {
-            // handle overlap
-            size_t overlap = (last_end > e.start_tok) ? (last_end - e.start_tok) : 0;
-            size_t skip_chars = 0;
-
-            for (size_t i = 0; i < overlap && skip_chars < chunk.size(); ++i) {
-                auto pos = chunk.find(' ', skip_chars);
-                if (pos == std::string::npos) {
-                    skip_chars = chunk.size();
-                } else {
-                    skip_chars = pos + 1;
-                }
-            }
-
-            if (skip_chars < chunk.size()) {
-                if (!result.empty()) result += " ";
-                result += chunk.substr(skip_chars);
-            }
-        }
-
-        last_end = e.end_tok;
-    }
-
-//    return util::trim(result);
-   return result;
+    std::vector<OffsetEntry> chunks;
+    chunks.reserve(matches.size());
+    for (const auto& match : matches) chunks.push_back(match.second);
+    return sentences->get_source(sid, chunks);
 }
 
 
@@ -1977,13 +1949,14 @@ int BertIndex::unlink(const std::string &path)
 }
 
 bool BertIndex::open_sentences() {
-  if (sentences_path.empty()) return false; // No path!
-  // The Factory decides which implementation to give us
-
-// std::cerr << "OPAQUE POINTER = " << (long long)opaque_ptr << std::endl;
-  sentences = SentenceStoreFactory::Create(sentences_path, opaque_ptr);
-  if (!sentences) return false;
-  return true;
+  // Source opening is a backend operation. Existing indexes may never create
+  // replacement source content, even when no local .txt exists (IB sidecar).
+  const bool existing_index = hnswlib::UnifiedIndex::index_available(index_path);
+  const auto mode = searchOnly ? StoreOpenMode::ReadOnly :
+                    existing_index ? StoreOpenMode::ExistingReadWrite :
+                                     StoreOpenMode::Create;
+  sentences = SentenceStoreFactory::Create(sentences_path, opaque_ptr, mode);
+  return bool(sentences);
 }
 
 void BertIndex::close_sentences() {
