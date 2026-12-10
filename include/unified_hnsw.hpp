@@ -295,14 +295,16 @@ friend class UnifiedIndex;
             output = (byte == 1);
         };
 
-	uint32_t saved_magic;
-	readBinaryPOD(input, saved_magic);
+        uint32_t saved_magic = 0;
+        readBinaryPOD(input, saved_magic);
+        if (!input) return false;
 	if (saved_magic != magic_) {
          throw std::runtime_error("Invalid index file: bad magic number");
          return false; // We stop here since its not an index!
 	}
-	uint8_t saved_version;
-	readBinaryPOD(input, saved_version);
+        uint8_t saved_version = 0;
+        readBinaryPOD(input, saved_version);
+        if (!input) return false;
 	if (saved_version != version_) {
            if (saved_version > version_) 
 	      throw std::runtime_error("Newer format index file: upgrade this software.!");
