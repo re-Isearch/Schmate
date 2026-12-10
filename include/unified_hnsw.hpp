@@ -322,13 +322,7 @@ friend class UnifiedIndex;
         read_boolean(enable_rescoring_, "rescore");
 	readBinaryPOD(input, quantization_);
 	readBinaryPOD(input, bin_mode_);
-        { auto stype = storage_type_;
-          readBinaryPOD(input, storage_type_); 
-	  if (storage_type_ != stype) 
-	     HNSWINFO << "Storage type in index "
-		<< storage_type_to_string(storage_type_) 
-		<< " overrides " << storage_type_to_string(stype) << "\n";
-        }
+        readBinaryPOD(input, storage_type_);
         read_boolean(quantizer_fitted_, "quantizer fitted");
 	//
         readBinaryPOD(input, matryoshka_dim_);
