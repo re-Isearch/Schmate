@@ -14,6 +14,8 @@
 #include <cassert>
 #include <queue>
 #include <functional>
+#include <string_view>
+#include <stdexcept>
 
 #ifdef __AVX2__
 #include <immintrin.h>
@@ -205,7 +207,7 @@ friend class UnifiedIndex;
         M_(M), ef_construction_(ef_construction), matryoshka_dim_((uint32_t)matryoshka_dim) {;}
 
     UnifiedIndexMeta& operator = (const UnifiedIndexMeta& other) {
-        strcpy(identifier_, other.identifier_);
+        std::memcpy(identifier_, other.identifier_, sizeof(identifier_));
 	dim_    = other.dim_ ;
 	max_elements_ = other.max_elements_;
 	metric_ = other.metric_;
@@ -223,20 +225,32 @@ friend class UnifiedIndex;
 	return *this;
     }
 
-    // We will use this to compare the "signatures" of shards.
-    inline bool operator == (const UnifiedIndexMeta& other) {
-       return  dim_ == other.dim_  &&
-		metric_ == other.metric_ && // Distance match
-		quantization_ == other.quantization_ &&
-		normalize_ == other.normalize_ && // Crucial for IP versus Cosine
-		storage_type_ == other.storage_type_ &&
-		matryoshka_dim_ == other.matryoshka_dim_ &&
-		strcmp(identifier_, other.identifier_) == 0;
+    // Fixed-size on-disk identifier; never assume a foreign buffer is terminated.
+    std::string identifier() const {
+        const char* end = static_cast<const char*>(
+            std::memchr(identifier_, '\0', sizeof(identifier_)));
+        return std::string(identifier_, end ? end : identifier_ + sizeof(identifier_));
     }
 
-   void setIdentifer (const std::string_view name) {
-     strncpy(identifier_, name.data(), sizeof(identifier_));
-   }
+    // Used to compare shard signatures; capacity and search-ef may differ.
+    inline bool operator == (const UnifiedIndexMeta& other) const {
+        return dim_ == other.dim_ &&
+               metric_ == other.metric_ &&
+               quantization_ == other.quantization_ &&
+               bin_mode_ == other.bin_mode_ &&
+               normalize_ == other.normalize_ &&
+               enable_rescoring_ == other.enable_rescoring_ &&
+               storage_type_ == other.storage_type_ &&
+               matryoshka_dim_ == other.matryoshka_dim_ &&
+               identifier() == other.identifier();
+    }
+
+    void setIdentifer(std::string_view name) {
+        if (name.size() >= sizeof(identifier_))
+            throw std::invalid_argument("Model identifier exceeds the 63-byte HIX limit");
+        std::memset(identifier_, 0, sizeof(identifier_));
+        if (!name.empty()) std::memcpy(identifier_, name.data(), name.size());
+    }
 
     bool save(std::ofstream &out) const {
 	if (!out.good()) return false;
@@ -286,13 +300,10 @@ friend class UnifiedIndex;
            return false; // We stop here since its the wrong version!
 	}
         char id[sizeof(identifier_)];
-        input.read(id, sizeof(id));
- 	if (strcmp(id, identifier_) != 0) {
-            if (identifier_[0] != '\0') 
-	       HNSWWARN << "Index Identifier '" << id << "' != '" << identifier_ << "'\n";
-            strcpy(identifier_, id); // Need to install it..
-	} 
-std::cerr << "identifier_ = " << identifier_ << std::endl;
+        if (!input.read(id, sizeof(id))) return false;
+        if (!std::memchr(id, '\0', sizeof(id)))
+            throw std::runtime_error("Invalid HIX model identifier: missing NUL terminator");
+        std::memcpy(identifier_, id, sizeof(id));
 
 	readBinaryPOD(input, metric_);
 	readBinaryPOD(input, dim_);
@@ -329,28 +340,24 @@ private:
 // Look-ahread to get the identifier from an index
 // The identifier is typically the name of the embedding model used.
 inline std::optional<std::string> get_index_identifier(const std::string filepath) {
-  std::ifstream ifs(filepath, std::ios::binary);
-  if (ifs && ifs.good()) {
-    // read magic
-    uint32_t saved_magic;
-    readBinaryPOD(ifs, saved_magic);
-    if (saved_magic ==  0x484E5357 || saved_magic == 0x57534E48) {
-      // Read version
-      uint8_t saved_version;
-      readBinaryPOD(ifs, saved_version);
-      if (saved_version <= 10) { // current version is 1 so this may need to change!!
-        // Now read identify
-        std::string s;
-        s.reserve(HFModelMap::MAX_MODEL_ID_LENGTH);
-        ifs.read(s.data(), HFModelMap::MAX_MODEL_ID_LENGTH);
-        return s;
-      }
-      // This is a bad error!
-      HNSWERR << "In index '" << filepath << "' saw version " << (int)saved_version << ">10\n";
-    }
-  }
-  return std::nullopt;
-}   
+    std::ifstream ifs(filepath, std::ios::binary);
+    if (!ifs) return std::nullopt;
+
+    uint32_t magic = 0;
+    uint8_t version = 0;
+    if (!ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic)) ||
+        !ifs.read(reinterpret_cast<char*>(&version), sizeof(version)))
+        return std::nullopt;
+    const uint32_t expected_magic = sizeof(size_t) == sizeof(uint64_t)
+        ? 0x484E5357 : 0x57534E48;
+    if (magic != expected_magic || version != 2) return std::nullopt;
+
+    char id[HFModelMap::MAX_MODEL_ID_LENGTH];
+    if (!ifs.read(id, sizeof(id))) return std::nullopt;
+    const char* end = static_cast<const char*>(std::memchr(id, '\0', sizeof(id)));
+    if (!end) return std::nullopt;
+    return std::string(id, end);
+}
 
 
 // MOVE THIS LATER TO Util.hpp !!!!!!
@@ -416,7 +423,7 @@ private:
     // set the identifier name
     bool set_identifier(const std::string& identifier) {
       if (identifier.length() < HFModelMap::MAX_MODEL_ID_LENGTH) {
-        strcpy(meta_.identifier_, identifier.data() );
+        meta_.setIdentifer(identifier);
         return true;
       }
       HNSWERR << "Identifier length overflow > " << HFModelMap::MAX_MODEL_ID_LENGTH << "\n";
@@ -430,6 +437,10 @@ private:
 
     void create_float_space();
     void create_quantized_space();
+
+    // Reject model, dimensions, and vector-space mismatches before graph allocation.
+    void require_compatible_metadata(const UnifiedIndexMeta& saved,
+                                     const std::string& path) const;
 
     void addPoint_internal(const float* data, labeltype label);
 
@@ -459,7 +470,7 @@ public:
        return 0;
     } 
     const std::string get_identifier() const {
-      return meta_.identifier_;
+      return meta_.identifier();
     }
 
     void markDelete(labeltype label) {
@@ -545,6 +556,8 @@ public:
     bool saveIndex(const std::string& path);
     bool load(bool SearchOnly = false);
     bool loadIndex(const std::string& path, bool SearchOnly = false, size_t requested_capacity = 0);
+    // Header-only preflight for deferred writers; does not allocate/load HNSW.
+    void require_compatible_index(const std::string& path) const;
 
     static bool index_available(const std::string& path) {
       auto length = file_size(path);
