@@ -706,8 +706,9 @@ void UnifiedIndex::require_compatible_metadata(const UnifiedIndexMeta& saved,
 
     const auto expected_model = meta_.identifier();
     if (!expected_model.empty() && saved.identifier() != expected_model)
-        reject("model identifier mismatch: expected '" + expected_model +
-               "', saved '" + saved.identifier() + "'");
+        // The serialized identifier is untrusted; do not emit its raw bytes
+        // into terminal/log diagnostics (Ihix has bounded escaped printing).
+        reject("model identifier mismatch (requested model differs from saved HIX)");
 
     if (dim_ == 0) return; // Explicit metadata-driven load, not a model-backed index.
 
