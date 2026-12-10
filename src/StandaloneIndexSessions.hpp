@@ -53,6 +53,50 @@ inline hnswlib::HnswConfig config_for_index(
     return defaults;
 }
 
+// A HIX stores a model ID, which is not necessarily the GGUF filename.
+// Prefer the explicit HF mapping or exact file; then common extensions.
+// A loose filename-prefix fallback is safe only when it has one unique match.
+// Ambiguous quantized GGUF variants require an explicit mapping.
+inline std::pair<std::string, GGML_TYPE>
+locate_model(const std::string& id, const std::string& search_paths) {
+    auto found = find_model(id, search_paths);
+    if (found.second != GGML_TYPE::UNKNOWN) return found;
+
+    for (const char* suffix : {".gguf", ".ggml"}) {
+        found = find_ggml_model(id + suffix, search_paths);
+        if (found.second != GGML_TYPE::UNKNOWN) return found;
+    }
+
+    namespace fs = std::filesystem;
+    std::optional<std::pair<std::string, GGML_TYPE>> candidate;
+    for (const auto& raw_dir : splitPath(search_paths)) {
+        try {
+            const auto directory = resolvePath(raw_dir);
+            if (!fs::is_directory(directory)) continue;
+            for (const auto& entry : fs::directory_iterator(directory)) {
+                if (!entry.is_regular_file()) continue;
+                const auto filename = entry.path().filename().string();
+                if (!filename.starts_with(id)) continue;
+                if (filename.size() > id.size() && filename[id.size()] != '.' &&
+                    filename[id.size()] != '-') continue;
+                const auto ext = entry.path().extension();
+                if (ext != ".gguf" && ext != ".ggml") continue;
+                auto match = find_ggml_model(entry.path().string(), search_paths);
+                if (match.second == GGML_TYPE::UNKNOWN) continue;
+                match.first = fs::weakly_canonical(match.first).string();
+                if (candidate && candidate->first != match.first)
+                    throw std::runtime_error(
+                        "Ambiguous GGUF files for HIX model '" + id +
+                        "'; define an explicit HF model mapping");
+                candidate = std::move(match);
+            }
+        } catch (const fs::filesystem_error&) {
+            // Search paths may be absent or inaccessible.
+        }
+    }
+    return candidate.value_or(std::pair{id, GGML_TYPE::UNKNOWN});
+}
+
 // Session member order is important: the manager holds references to both
 // config and embedder. Its destructor must run before either is released.
 struct IndexSession {
@@ -109,7 +153,7 @@ public:
             throw std::runtime_error(
                 "HIX has no model identifier; text search cannot select an embedder: " + name);
 
-        auto located = find_model(id, model_search_paths_);
+        auto located = locate_model(id, model_search_paths_);
         if (located.second == GGML_TYPE::UNKNOWN)
             throw std::runtime_error(
                 "Cannot resolve GGUF/GGML for model '" + id +
@@ -148,6 +192,7 @@ public:
 inline bool changes_index_identity(const hnswlib::HnswConfig& previous,
                                    const hnswlib::HnswConfig& next) {
     return !(previous.specification == next.specification) ||
+           previous.specification.use_storage_ != next.specification.use_storage_ ||
            previous.model_name != next.model_name ||
            previous.matryoshka_dim != next.matryoshka_dim ||
            previous.normalize_embeddings != next.normalize_embeddings ||
