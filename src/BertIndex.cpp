@@ -292,7 +292,8 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
     // An existing HIX must never be treated as a virgin index, even if it is
     // too short to pass index_available(). Validate before opening stores or
     // writing offsets/deferred vectors.
-    if (std::filesystem::exists(index_path)) {
+    if (std::filesystem::exists(index_path) ||
+        std::filesystem::is_symlink(index_path)) {
         if (!UnifiedIndex::index_available(index_path))
             throw std::runtime_error("Incomplete or corrupt HIX: " + index_path);
         if (searchOnly || insertion_policy == InsertionPolicy::Immediate) {
