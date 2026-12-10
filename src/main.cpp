@@ -178,24 +178,49 @@ else cerr << "STORAGE = Fp32" << endl;
 #endif
 
         string current = "default32";
-        manager.getOrCreate(current);
+        try {
+            manager.getOrCreate(current);
+        } catch (const std::exception& ex) {
+            cerr << "Cannot open default32: " << ex.what() << "\n";
+            current.clear(); // The REPL remains usable; no index is selected.
+        }
 
         cout << "Interactive mode. Type 'help' for commands.\n";
         print_help();
 
         string line;
         while (true) {
-            cout << "[" << current << "]> ";
+            cout << "[" << (current.empty() ? "no index" : current) << "]> ";
             if (!getline(cin, line)) break;
             if (line.empty()) continue;
 
+            // Individual command errors must not terminate the interactive tool.
+            try {
             if (line == "quit") break;
             if (line == "help") { print_help(); continue; }
 
+            if (line == "use") {
+                cerr << "Usage: use <index-name>\n";
+                continue;
+            }
             if (line.rfind("use ", 0) == 0) {
-                current = line.substr(4);
-                manager.getOrCreate(current);
+                string requested = line.substr(4);
+                if (requested.empty() ||
+                    requested.find_first_not_of(" \t") == string::npos) {
+                    cerr << "Usage: use <index-name>\n";
+                    continue;
+                }
+                // Validate/open first; keep the previous index on failure.
+                manager.getOrCreate(requested);
+                current = requested;
                 cout << "Switched to index: " << current << "\n";
+                continue;
+            }
+
+            if (current.empty() &&
+                line != "show config" && line != "show version" &&
+                line != "list keys" && line.rfind("set ", 0) != 0) {
+                cerr << "No index selected. Use 'use <index-name>'.\n";
                 continue;
             }
 
@@ -436,6 +461,9 @@ if (line.rfind("epsilon", 0) == 0) {
             }   
 
             cout << "Unknown command. Type 'help'\n";
+            } catch (const std::exception& ex) {
+                cerr << "Error: " << ex.what() << "\n";
+            }
         }
 
     } catch (const std::exception & ex) {
