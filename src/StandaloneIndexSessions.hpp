@@ -94,10 +94,12 @@ gguf_weight_storage(const std::string& path, GGML_TYPE kind) {
 inline std::pair<std::string, GGML_TYPE>
 locate_model(const std::string& id, const std::string& search_paths,
              std::optional<hnswlib::StorageType> weight_storage_hint = std::nullopt) {
-    // Also accepts startup model arguments such as ../models/foo.gguf.
-    auto found = locate_explicit_model(id, search_paths);
+    // The existing find_model() consults the compiled models.bin map first,
+    // then tries an exact filename. Keep that resolver authoritative.
+    auto found = find_model(id, search_paths);
     if (found.second != GGML_TYPE::UNKNOWN) return found;
-    found = find_model(id, search_paths);
+    // Resolve startup paths with tilde/environment expansion as a fallback.
+    found = locate_explicit_model(id, search_paths);
     if (found.second != GGML_TYPE::UNKNOWN) return found;
 
     for (const char* suffix : {".gguf", ".ggml"}) {
