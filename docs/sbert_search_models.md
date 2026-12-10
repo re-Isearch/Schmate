@@ -18,8 +18,24 @@ the model on startup or at the use <index-name> command:
     Switched to index: older-research (model=bge-large-en-v1.5, dim=1024)
 
 The HIX also supplies the index's metric, quantization, optimization mode,
-vector storage, and Matryoshka configuration. **Index vector storage is not
-derived from the weight quantization of its GGUF.**
+vector storage, and Matryoshka configuration. **In the general architecture,
+index vector storage and GGUF weight quantization are independent.** The
+original standalone sbert_search did, however, select its index storage from
+GGUF weight quantization on index creation. For its existing indexes, the
+saved storage is therefore also a practical *model-selection hint*.
+
+For example, if default32.hix records model bge-large-en-v1.5 and storage
+INT8, and both of these files are installed:
+
+    ../models/bge-large-en-v1.5-q4_k_m.gguf
+    ../models/bge-large-en-v1.5-q8_0.gguf
+
+sbert_search reads GGUF general.file_type and automatically selects the Q8_0
+file (INT8). It does not confuse Q4_K_M (INT4) with that index or rewrite
+stored HIX settings. If multiple files share the same saved storage class, or
+none matches, sbert_search refuses to guess. A user can choose a specific
+file using use <index-name> --model <GGUF-path>; the HIX model ID and dimensions
+must still match. Model IDs and storage class are not weight fingerprints.
 
 The use command reads the HIX, resolves its identifier to a GGUF via the
 existing find_model/HF model mapping machinery, loads or reuses the appropriate
@@ -30,8 +46,10 @@ when a switch fails.
 Model lookup searches the current directory, nearby build/library paths,
 ~/.ib/models, the startup model's directory, directories in GGUF_PATH,
 and the platform's conventional models directory. find_model supports the
-compiled HF model mapping. The model identifier must resolve to a file; merely
-matching a dimension is not enough.
+compiled HF model mapping. For ambiguous filename variants, the saved storage
+type breaks ties only where the standalone creation convention applies. The
+model identifier must resolve to a file; merely matching a dimension is not
+enough.
 
 The utility retains a small LRU of index sessions and shared embedder
 instances. Eviction cannot free a model still referenced by an active index.
@@ -62,8 +80,9 @@ Then manually test the **shared-library executable**, not only the
 static-library CTests:
 
 1. Open a MiniLM-created index and search.
-2. Use a BGE-large-created index with its GGUF discoverable; confirm it
-   reports 1024 dimensions and searches with BGE.
+2. With both BGE Q4_K_M and Q8_0 GGUFs installed, use a BGE-large HIX whose
+   saved storage is INT8. Confirm it automatically selects Q8_0, reports 1024
+   dimensions, and searches with BGE.
 3. Switch back to MiniLM; confirm it reuses the model when cached.
 4. Attempt use on an index whose GGUF is unavailable. Verify the old
    selection remains active and no indexed files are changed.
