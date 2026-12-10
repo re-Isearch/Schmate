@@ -162,6 +162,7 @@ int main() {
     auto metric = cfg;
     metric.set_metric(Metric::Cosine);
     reject_open(same, metric, "IP index reopened as cosine");
+    reject_open(same, metric, "read-only metric mismatch accepted", true);
 
     auto storage = cfg;
     storage.set_storage_type(StorageType::FP16);
@@ -193,6 +194,17 @@ int main() {
     require(!get_index_identifier("unterminated.hix"),
             "header helper read an unterminated model identifier");
 
+    const size_t norm_offset = id_offset + id_size +
+                               sizeof(Metric) + sizeof(size_t);
+    require(original_hix.size() > norm_offset,
+            "HIX fixture lacks normalization flag");
+    auto invalid_boolean = original_hix;
+    invalid_boolean[norm_offset] = char(2);
+    reject_corrupt_header(same, cfg, "invalid-boolean", invalid_boolean,
+                          "invalid stored normalization boolean accepted");
+    require(!get_index_identifier("invalid-boolean.hix"),
+            "header helper accepted invalid normalization boolean");
+
     auto truncated = original_hix.substr(0, id_offset + 8);
     reject_corrupt_header(same, cfg, "truncated", truncated,
                           "truncated metadata accepted");
@@ -217,6 +229,17 @@ int main() {
         long_id_rejected = true;
     }
     require(long_id_rejected, "overlong model identifier was truncated");
+    bool embedded_nul_rejected = false;
+    try {
+        FixtureEmbedder invalid_id(2, std::string("model\0hidden", 12));
+        BertIndex index(invalid_id, cfg, "nul-identifier");
+    } catch (const std::exception&) {
+        embedded_nul_rejected = true;
+    }
+    require(embedded_nul_rejected, "embedded NUL model identifier accepted");
+    require(!fs::exists("nul-identifier.hix") &&
+            !fs::exists("nul-identifier.txt"),
+            "embedded NUL model identifier created an index");
     require(!fs::exists("long-identifier.hix") &&
             !fs::exists("long-identifier.txt"),
             "overlong model identifier created an index");
