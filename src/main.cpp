@@ -211,7 +211,7 @@ int main(int argc, char **argv) {
             }
 
             hnswlib::HnswConfig& effective_cfg = active ? active->config : cfg;
-            BertIndexManager* manager = active ? active->manager->get() : nullptr;
+            BertIndexManager* manager = active ? active->manager.get() : nullptr;
 
             if (current.empty() &&
                 line != "show config" && line != "show version" &&
