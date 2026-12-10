@@ -128,6 +128,28 @@ int main() {
     require(rejected && !fs::exists("bad.obn") && !fs::exists("bad.txt"),
             "bad HIX was treated as a virgin index");
 
+    // The HIX name need not be the GGUF filename. A unique filename
+    // variant is resolvable, but two variants must never be guessed at.
+    {
+        std::ofstream out("demo-model-Q4_K_M.gguf", std::ios::binary);
+        out.write("GGUF", 4);
+    }
+    const auto unique = schmate_cli::locate_model("demo-model", ".");
+    require(unique.second == GGML_TYPE::GGUF &&
+            fs::path(unique.first).filename() == "demo-model-Q4_K_M.gguf",
+            "unique model filename variant was not resolved");
+    {
+        std::ofstream out("demo-model-Q8_0.gguf", std::ios::binary);
+        out.write("GGUF", 4);
+    }
+    rejected = false;
+    try {
+        (void)schmate_cli::locate_model("demo-model", ".");
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "ambiguous GGUF variants were silently chosen");
+
     fs::current_path(home);
     fs::remove_all(temp);
     std::cout << "Standalone session policy regressions passed\n";
