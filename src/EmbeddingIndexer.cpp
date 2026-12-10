@@ -550,9 +550,15 @@ private:
 public:
     ReIsearchSentenceStore(IDBOBJ* p) : parent(p) {}
 
-    bool open(const std::string& /*path*/) override {
-        // We ignore the path. The engine is already open.
-        return parent && parent->Ok();
+    std::string_view backend_id() const noexcept override { return "re-Isearch"; }
+
+    bool open(StoreOpenMode /*mode*/) override {
+        // IB owns its source storage and has already supplied the context.
+        // IDBOBJ::Ok() is a database-content readiness test: IDB::Ok()
+        // requires !IsEmpty(), which is false while indexing the first
+        // record into a new database. It cannot be an open prerequisite
+        // for the external sentence-store adapter.
+        return parent != nullptr;
     }
 
     // No-ops: The engine manages its own lifecycle and writes
@@ -577,6 +583,19 @@ public:
         // The engine fetches the content (tags and all)
         STRING res = parent->GetPeerContent(hit);
         return std::string(res.c_str(), res.GetLength());
+    }
+
+    std::string get_source(
+        int64_t sid, const std::vector<OffsetEntry>& chunks) override {
+        if (chunks.empty()) return "";
+        // One call to GetPeerContent for the entire logical IB field. The
+        // caller must group by (SID, span), never by vector label alone.
+        const auto span = chunks.front().span;
+        for (const auto& entry : chunks) {
+            if (entry.sid != sid || entry.span != span)
+                throw std::invalid_argument("Mixed IB field coordinates in get_source");
+        }
+        return get(chunks.front());
     }
 };
 

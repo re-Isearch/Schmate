@@ -105,6 +105,17 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     endforeach()
     # BertIndex references the sentence-store bridge; standalone tests need its fallback.
     target_sources(vector_persistence_test PRIVATE src/StandaloneSentenceStore.cpp)
+    add_executable(sentence_store_test tests/sentence_store.cpp)
+    target_link_libraries(sentence_store_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME sentence_store COMMAND sentence_store_test)
+    add_executable(index_open_safety_test tests/index_open_safety.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(index_open_safety_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME index_open_safety COMMAND index_open_safety_test)
+    add_executable(model_guards_test tests/model_guards.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(model_guards_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME model_guards COMMAND model_guards_test)
     add_executable(header_layout_legacy_test tests/header_layout.cpp)
     target_compile_definitions(header_layout_legacy_test PRIVATE SCHMATE_TEST_LEGACY_HEADERS_FIRST)
     target_link_libraries(header_layout_legacy_test PRIVATE sbert_core Threads::Threads)

@@ -277,8 +277,11 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
     search_ctrl.adaptive_epsilon = cfg.auto_tune_eps;
     if (cfg.ef_search) search_ctrl.set_ef(cfg.ef_search);
 
-    UnifiedIndexMeta meta(emb.embedding_dim(), cfg);
-    meta.setIdentifer(emb.model_name()); 
+    // The configuration may contain a long model path; the persisted identity
+    // must be the embedder's actual (bounded) name, not that path.
+    HnswConfig model_cfg = cfg;
+    model_cfg.model_name = std::string(emb.model_name());
+    UnifiedIndexMeta meta(emb.embedding_dim(), model_cfg);
 
 
     LOG_DEBUG_S() << "BertIndex: Storage is " <<  storage_type_to_string(meta.storage_type_) << "\n";
@@ -286,17 +289,30 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
     LOG_DEBUG_S() << "BertIndex: Bin_mode is " << bin_mode_to_string(meta.bin_mode_) << "\n";
 
     index = std::make_unique<hnswlib::UnifiedIndex>(meta);
-    if (UnifiedIndex::index_available(index_path) &&
-        (searchOnly || insertion_policy == InsertionPolicy::Immediate)) {
-       index->loadIndex(index_path, searchOnly);
-       next_label = size();
-       persisted_count = size();
+    // An existing HIX must never be treated as a virgin index, even if it is
+    // too short to pass index_available(). Validate before opening stores or
+    // writing offsets/deferred vectors.
+    if (std::filesystem::exists(index_path) ||
+        std::filesystem::is_symlink(index_path)) {
+        if (!UnifiedIndex::index_available(index_path))
+            throw std::runtime_error("Incomplete or corrupt HIX: " + index_path);
+        if (searchOnly || insertion_policy == InsertionPolicy::Immediate) {
+            if (!index->loadIndex(index_path, searchOnly))
+                throw std::runtime_error("Cannot load HIX: " + index_path);
+            next_label = size();
+            persisted_count = size();
+        } else {
+            // Deferred/adaptive insertion does not load the graph initially.
+            // Still enforce model/dimension/space compatibility before appends.
+            index->require_compatible_index(index_path);
+        }
     }
     metric = index->get_metric();
 
     if (index && search_ctrl.adaptive_ef) index->setEf(search_ctrl.get_ef());
 
-   open_sentences();
+   if (!open_sentences())
+       throw std::runtime_error("Failed to open sentence-store backend for index: " + name);
 
   // Try to load offsets if they exist
   // was    load_offsets();
@@ -307,7 +323,7 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
        if (capacity) max_elements = capacity; 
      }
   }
-  offsets = std::make_unique<OffsetFile>(offsets_path, max_elements);
+  offsets = std::make_unique<OffsetFile>(offsets_path, max_elements, searchOnly);
    if (!searchOnly && !index->has_graph() && UnifiedIndex::index_available(index_path)) {
        // Offset entries provide the reserved labels without loading the graph.
        offsets->for_each([&](size_t label, const OffsetEntry &entry) {
@@ -421,12 +437,14 @@ void BertIndex::clear() {
 
 
 BertIndex::~BertIndex() {
-    search_ctrl.save(name);
-    try {
-        flush(); // Replay queued points and persist before closing the sentence store.
-        remove_lockfile(); // We ignore if it fails since it is probably 0 from another process
-    } catch (...) {
-        // destructor should not throw
+    if (!searchOnly) {
+        try {
+            search_ctrl.save(name);
+            flush(); // Replay queued points and persist before closing.
+            remove_lockfile();
+        } catch (...) {
+            // destructor should not throw
+        }
     }
     close_sentences();
 }
@@ -862,6 +880,9 @@ std::vector<float> BertIndex::encode_text(const std::string& text, bool search)
 
 size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, uint32_t span)
 {
+    if (searchOnly)
+        throw std::logic_error("Cannot append to a read-only index: " + name);
+
     // std::cerr << "Append \"" << sentence << "\" span=" << span << std::endl;
 
     if (cfg.lock_on_append && wait_lock()) {
@@ -1726,49 +1747,17 @@ TYPICAL USE CASES:
 }
 
 ///
-// Reconstruct sentence
+// The storage backend owns reconstruction semantics. The standalone backend
+// assembles persisted chunks; the IB backend retrieves the original field.
 std::string BertIndex::reconstruct_sentence(int64_t sid) const {
-    auto entries = offsets->find_by_sid(sid);
-    if (entries.empty()) return "";
+    if (!sentences) return "";
+    auto matches = offsets->find_by_sid(sid);
+    if (matches.empty()) return "";
 
-    std::sort(entries.begin(), entries.end(),
-              [](auto &a, auto &b) { return a.second.start_tok < b.second.start_tok; });
-
-    std::string result;
-    size_t last_end = 0;
-
-    for (auto &[label, e] : entries) {
-        std::string chunk = get_text_by_label(label);
-
-        if (chunk.empty())  LOG_ERROR_S() << "CHUNK is EMPTY in reconstruct sentence";
-
-        if (result.empty()) {
-            result = chunk;
-        } else {
-            // handle overlap
-            size_t overlap = (last_end > e.start_tok) ? (last_end - e.start_tok) : 0;
-            size_t skip_chars = 0;
-
-            for (size_t i = 0; i < overlap && skip_chars < chunk.size(); ++i) {
-                auto pos = chunk.find(' ', skip_chars);
-                if (pos == std::string::npos) {
-                    skip_chars = chunk.size();
-                } else {
-                    skip_chars = pos + 1;
-                }
-            }
-
-            if (skip_chars < chunk.size()) {
-                if (!result.empty()) result += " ";
-                result += chunk.substr(skip_chars);
-            }
-        }
-
-        last_end = e.end_tok;
-    }
-
-//    return util::trim(result);
-   return result;
+    std::vector<OffsetEntry> chunks;
+    chunks.reserve(matches.size());
+    for (const auto& match : matches) chunks.push_back(match.second);
+    return sentences->get_source(sid, chunks);
 }
 
 
@@ -1977,13 +1966,32 @@ int BertIndex::unlink(const std::string &path)
 }
 
 bool BertIndex::open_sentences() {
-  if (sentences_path.empty()) return false; // No path!
-  // The Factory decides which implementation to give us
+    // Offset entries, not the mere existence of a HIX, tell us whether
+    // previously indexed content needs an existing backing store.
+    // This preflight is strictly read-only; a failed store open must not
+    // manufacture or alter the index's offset file.
+    bool has_source_entries = false;
+    if (!searchOnly) {
+        const auto offset_bytes = file_size(offsets_path);
+        if (offset_bytes > 0) {
+            OffsetFile probe(offsets_path, cfg.max_elements, /*read_only=*/true);
+            has_source_entries = probe.has_entries();
+        }
+        if (hnswlib::UnifiedIndex::index_available(index_path) &&
+            offset_bytes < 0) {
+            throw std::runtime_error(
+                "Existing HIX has no offset file: " + offsets_path);
+        }
+    }
 
-// std::cerr << "OPAQUE POINTER = " << (long long)opaque_ptr << std::endl;
-  sentences = SentenceStoreFactory::Create(sentences_path, opaque_ptr);
-  if (!sentences) return false;
-  return true;
+    // The chosen backend, not BertIndex, interprets the location/context.
+    // For a virgin index (or empty offsets) a standalone store may be created.
+    // For populated offsets the existing source is required.
+    const auto mode = searchOnly ? StoreOpenMode::ReadOnly :
+                      has_source_entries ? StoreOpenMode::ExistingReadWrite :
+                                           StoreOpenMode::Create;
+    sentences = SentenceStoreFactory::Create(sentences_path, opaque_ptr, mode);
+    return bool(sentences);
 }
 
 void BertIndex::close_sentences() {

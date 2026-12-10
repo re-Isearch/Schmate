@@ -107,13 +107,13 @@ ShardedIndex& BertIndexManager::getOrCreate(const std::string & name, size_t ide
 #endif // LRU_CACHE
 
 void BertIndexManager::append(const std::string & name, const std::string_view sentence) {
-    if (searchOnly) LOG_ERROR_S() << "BertIndexManager::append(" << name << ") called with searchOnly true (1)";
+    if (searchOnly) throw std::logic_error("Cannot append to a read-only index: " + name);
     getOrCreate(name).append(sentence);
 }
 
 void BertIndexManager::append(const std::string & name, const std::string_view sentence, int64_t sentence_id,
 	uint32_t span) {
-    if (searchOnly) LOG_ERROR_S() << "BertIndexManager::append(" << name << ") called with searchOnly true (2)";
+    if (searchOnly) throw std::logic_error("Cannot append to a read-only index: " + name);
     getOrCreate(name).append(sentence, sentence_id, span);
 }
 

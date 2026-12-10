@@ -12,43 +12,70 @@
 
 static const char magic[8] = "SBIDXv2";
 
-OffsetFile::OffsetFile(const std::string &path, size_t max_entries)
-    : max_entries(max_entries)
+OffsetFile::OffsetFile(const std::string &path, size_t requested_entries, bool ro)
+    : read_only(ro), max_entries(requested_entries)
 {
-    fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
+    fd = ::open(path.c_str(), read_only ? O_RDONLY : O_RDWR | O_CREAT, 0644);
     if (fd < 0) throw std::runtime_error("OffsetFile: cannot open " + path);
 
-    // expected size
-    filesize = header_size + max_entries * entry_size;
+    try {
+        struct stat st;
+        if (::fstat(fd, &st) < 0)
+            throw std::runtime_error("OffsetFile: fstat failed");
 
-    struct stat st;
-    if (fstat(fd, &st) < 0) throw std::runtime_error("OffsetFile: fstat failed");
+        if (read_only) {
+            // Search and inspection must never create, resize, or repair offsets.
+            if (st.st_size < static_cast<off_t>(header_size) ||
+                (st.st_size - header_size) % entry_size != 0)
+                throw std::runtime_error("OffsetFile: malformed existing file " + path);
+            filesize = static_cast<size_t>(st.st_size);
+            max_entries = (filesize - header_size) / entry_size;
+        } else {
+            filesize = header_size + max_entries * entry_size;
+            if (st.st_size > static_cast<off_t>(filesize)) {
+                max_entries = capacity(st.st_size);
+                filesize = header_size + max_entries * entry_size;
+            }
+        }
 
-    const off_t length = st.st_size;
+        if (st.st_size < static_cast<off_t>(header_size)) {
+            if (read_only)
+                throw std::runtime_error("OffsetFile: missing existing header " + path);
+            if (::pwrite(fd, magic, 8, 0) != 8 ||
+                ::pwrite(fd, &entry_size, sizeof(entry_size), 8) !=
+                    static_cast<ssize_t>(sizeof(entry_size)))
+                throw std::runtime_error("OffsetFile: cannot write header");
+        } else {
+            char buffer[8];
+            if (::pread(fd, buffer, 8, 0) != 8 ||
+                std::memcmp(buffer, magic, 8) != 0)
+                throw std::runtime_error("OffsetFile: invalid magic " + path);
+            size_t stored_entry_size = 0;
+            if (::pread(fd, &stored_entry_size, sizeof(stored_entry_size), 8) !=
+                    static_cast<ssize_t>(sizeof(stored_entry_size)) ||
+                stored_entry_size != entry_size)
+                throw std::runtime_error("OffsetFile: incompatible entry size " + path);
+        }
 
-    if (length > filesize) {
-      max_entries = capacity(length);
-      filesize = header_size + max_entries * entry_size;
+        if (!read_only && ::ftruncate(fd, filesize) == -1)
+            throw std::runtime_error("Failed to extend OffsetFile");
+
+        map = ::mmap(nullptr, filesize, PROT_READ | (read_only ? 0 : PROT_WRITE),
+                     read_only ? MAP_PRIVATE : MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) throw std::runtime_error("OffsetFile: mmap failed");
+    } catch (...) {
+        ::close(fd);
+        fd = -1;
+        throw;
     }
-    if (length < header_size) {
-        // new file, write header + resize
-        ::pwrite(fd, magic, 8, 0);
-        ::pwrite(fd, &entry_size, sizeof(entry_size), 8);
-    } else {
-	// Have a header.. read and check magic
-        char buffer[8];
-        ::pread(fd, buffer, 8, 0);
-        if (memcmp(buffer, magic, 8) != 0)
-	  LOG_ERROR_S() << "Offset File magic \"" << buffer << "\"!=\"" << magic << "\"";
-    }
-    if (ftruncate(fd, filesize) == -1)
-       throw std::runtime_error("Failed to extend OffsetFile");
-
-    map = ::mmap(nullptr, filesize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) throw std::runtime_error("OffsetFile: mmap failed");
 }
 
 OffsetFile::~OffsetFile() {
+    if (read_only) {
+        if (map && map != MAP_FAILED) ::munmap(map, filesize);
+        if (fd >= 0) ::close(fd);
+        return;
+    }
 #if 1
     size_t shrink_to    = detect_used_entries() ;
     size_t new_filesize = maplen(shrink_to + 1);
@@ -77,6 +104,7 @@ OffsetFile::~OffsetFile() {
 
 
 void OffsetFile::resize(size_t new_capacity) {
+    if (read_only) throw std::logic_error("Cannot resize read-only OffsetFile");
     // std::cerr << "RESIZE\n";
     if (new_capacity <= capacity()) return;
 
@@ -120,6 +148,7 @@ OffsetEntry* OffsetFile::get_mut(size_t label) const {
 }
 
 void OffsetFile::set(size_t label, const OffsetEntry &entry) {
+    if (read_only) throw std::logic_error("Cannot write read-only OffsetFile");
     // Fast path: check capacity under shared lock
     std::shared_lock<std::shared_mutex> rl(rwmutex);
     // std::cout << "LABEL = " << label << std::endl;
@@ -132,6 +161,7 @@ void OffsetFile::set(size_t label, const OffsetEntry &entry) {
 }
 
 void OffsetFile::flush(size_t label) {
+    if (read_only) return;
     if (map && map != MAP_FAILED) {
       if (label >= max_entries || label == 0)
         msync(map, filesize, MS_SYNC);
@@ -141,6 +171,17 @@ void OffsetFile::flush(size_t label) {
 }
 
 
+
+bool OffsetFile::has_entries() const {
+    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    if (!map || map == MAP_FAILED) return false;
+    const char* base = static_cast<const char*>(map) + header_size;
+    for (size_t i = 0; i < max_entries; ++i) {
+        const auto* entry = reinterpret_cast<const OffsetEntry*>(base + i * entry_size);
+        if (entry->is_valid()) return true;
+    }
+    return false;
+}
 
 void OffsetFile::for_each(const std::function<void(size_t, const OffsetEntry &)> &fn) const {
     std::shared_lock<std::shared_mutex> rl(rwmutex);
@@ -242,6 +283,7 @@ size_t OffsetFile::detect_used_entries() const
 }
 
 void OffsetFile::add_offset(off_t offset) {
+    if (read_only) throw std::logic_error("Cannot modify read-only OffsetFile");
     // 1. Acquire exclusive lock for writing
     std::unique_lock<std::shared_mutex> wl(rwmutex);
     // 2. Locate the start of the entries
