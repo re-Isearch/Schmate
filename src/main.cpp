@@ -25,7 +25,7 @@ using namespace hnswlib;
 static void print_help() {
     cout <<
     "Commands:\n"
-    "  use <name>     (load the model recorded in an existing HIX)\n"
+    "  use <name> [--model <GGUF>] (use HIX model; choose GGUF if ambiguous)\n"
     "  append <sentence>\n"
     "  appendid <sid> <sentence>\n"
     "  ingest <file_path>\n"
@@ -196,20 +196,19 @@ int main(int argc, char **argv) {
             if (line == "help") { print_help(); continue; }
 
             if (line == "use") {
-                cerr << "Usage: use <index-name>\n";
+                cerr << "Usage: use <index-name> [--model <GGUF-path>]\n";
                 continue;
             }
             if (line.rfind("use ", 0) == 0) {
-                string requested = line.substr(4);
-                if (requested.empty() ||
-                    requested.find_first_not_of(" \t") == string::npos) {
-                    cerr << "Usage: use <index-name>\n";
+                auto requested = schmate_cli::parse_use_args(line.substr(4));
+                if (!requested) {
+                    cerr << "Usage: use <index-name> [--model <GGUF-path>]\n";
                     continue;
                 }
-                // Resolve, validate and open the next session before changing
-                // the active selection. Old sessions/models remain alive via
-                // shared ownership while used, even after LRU eviction.
-                auto next = sessions.open(requested);
+                // Validate/open a new session before swapping. A selected
+                // GGUF must still match the index model identifier and dim.
+                auto next = sessions.open(requested->index_name,
+                                          requested->model_file);
                 active = std::move(next);
                 current = active->index_name;
                 cout << "Switched to index: " << current
