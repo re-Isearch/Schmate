@@ -37,11 +37,19 @@ none matches, sbert_search refuses to guess. A user can choose a specific
 file using use <index-name> --model <GGUF-path>; the HIX model ID and dimensions
 must still match. Model IDs and storage class are not weight fingerprints.
 
-The use command reads the HIX, resolves its identifier to a GGUF via the
-existing find_model/HF model mapping machinery, loads or reuses the appropriate
-SBertGGML instance, verifies its identity and embedding dimensions, and only
-then switches the active session. Previously selected indexes remain usable
-when a switch fails.
+The use command reads the HIX and first calls the existing find_model()
+resolver, which consults **HFModelMap / the compiled models.bin hash table**.
+The map stores model ID -> repository|GGUF filename, and is preferred over
+filename guessing. ModelMap() currently searches for models.bin in
+/opt/nonmonotonic/schmate/etc, /usr/local/ib/etc, and ~/.ib. Only when no
+mapped/exact file can be found does standalone sbert_search try matching model
+names and GGUF quantization as a fallback.
+
+The selected SBertGGML instance is then loaded or reused, and its identity and
+embedding dimensions are checked before switching. Previously selected indexes
+remain usable when a switch fails. The mmap-backed compiled map is now shared
+safely across value/optional copies, which the existing find_model() loader
+makes when returning a compiled mapping.
 
 Model lookup searches the current directory, nearby build/library paths,
 ~/.ib/models, the startup model's directory, directories in GGUF_PATH,
