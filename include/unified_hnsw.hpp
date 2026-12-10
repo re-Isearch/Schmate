@@ -247,7 +247,9 @@ friend class UnifiedIndex;
 
     void setIdentifer(std::string_view name) {
         if (name.size() >= sizeof(identifier_))
-            throw std::invalid_argument("Model identifier exceeds the 63-byte HIX limit");
+            throw std::invalid_argument("Model identifier exceeds the HIX fixed-width limit");
+        if (name.find('\0') != std::string_view::npos)
+            throw std::invalid_argument("Model identifier contains an embedded NUL");
         std::memset(identifier_, 0, sizeof(identifier_));
         if (!name.empty()) std::memcpy(identifier_, name.data(), name.size());
     }
@@ -359,23 +361,16 @@ private:
 // Look-ahread to get the identifier from an index
 // The identifier is typically the name of the embedding model used.
 inline std::optional<std::string> get_index_identifier(const std::string filepath) {
-    std::ifstream ifs(filepath, std::ios::binary);
-    if (!ifs) return std::nullopt;
-
-    uint32_t magic = 0;
-    uint8_t version = 0;
-    if (!ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic)) ||
-        !ifs.read(reinterpret_cast<char*>(&version), sizeof(version)))
-        return std::nullopt;
-    const uint32_t expected_magic = sizeof(size_t) == sizeof(uint64_t)
-        ? 0x484E5357 : 0x57534E48;
-    if (magic != expected_magic || version != 2) return std::nullopt;
-
-    char id[HFModelMap::MAX_MODEL_ID_LENGTH];
-    if (!ifs.read(id, sizeof(id))) return std::nullopt;
-    const char* end = static_cast<const char*>(std::memchr(id, '\0', sizeof(id)));
-    if (!end) return std::nullopt;
-    return std::string(id, end);
+    std::ifstream input(filepath, std::ios::binary);
+    if (!input) return std::nullopt;
+    try {
+        UnifiedIndexMeta header;
+        if (header.load(input)) return header.identifier();
+    } catch (const std::exception&) {
+        // This is a probe, not a model-backed load. Bad/truncated HIX files
+        // must never turn arbitrary bytes into a purported model identity.
+    }
+    return std::nullopt;
 }
 
 
