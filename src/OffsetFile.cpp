@@ -172,6 +172,17 @@ void OffsetFile::flush(size_t label) {
 
 
 
+bool OffsetFile::has_entries() const {
+    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    if (!map || map == MAP_FAILED) return false;
+    const char* base = static_cast<const char*>(map) + header_size;
+    for (size_t i = 0; i < max_entries; ++i) {
+        const auto* entry = reinterpret_cast<const OffsetEntry*>(base + i * entry_size);
+        if (entry->is_valid()) return true;
+    }
+    return false;
+}
+
 void OffsetFile::for_each(const std::function<void(size_t, const OffsetEntry &)> &fn) const {
     std::shared_lock<std::shared_mutex> rl(rwmutex);
     const char *base = (const char*)map + header_size;
