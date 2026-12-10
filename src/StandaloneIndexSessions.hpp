@@ -12,6 +12,8 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace schmate_cli {
@@ -53,13 +55,28 @@ inline hnswlib::HnswConfig config_for_index(
     return defaults;
 }
 
+// Explicit selection names a file, not a model identity. It is still
+// checked against the HIX identifier and dimensions *after* loading.
+inline std::pair<std::string, GGML_TYPE>
+locate_explicit_model(const std::string& filename, const std::string& search_paths) {
+    if (filename.empty()) throw std::invalid_argument("Empty GGUF model path");
+    const auto resolved = resolvePath(filename);
+    if (std::filesystem::exists(resolved) &&
+        std::filesystem::is_regular_file(resolved))
+        return find_ggml_model(std::filesystem::absolute(resolved).string(), search_paths);
+    return find_ggml_model(filename, search_paths);
+}
+
 // A HIX stores a model ID, which is not necessarily the GGUF filename.
 // Prefer the explicit HF mapping or exact file; then common extensions.
 // A loose filename-prefix fallback is safe only when it has one unique match.
 // Ambiguous quantized GGUF variants require an explicit mapping.
 inline std::pair<std::string, GGML_TYPE>
 locate_model(const std::string& id, const std::string& search_paths) {
-    auto found = find_model(id, search_paths);
+    // Also accepts a startup model argument such as ../models/foo.gguf.
+    auto found = locate_explicit_model(id, search_paths);
+    if (found.second != GGML_TYPE::UNKNOWN) return found;
+    found = find_model(id, search_paths);
     if (found.second != GGML_TYPE::UNKNOWN) return found;
 
     for (const char* suffix : {".gguf", ".ggml"}) {
@@ -87,7 +104,9 @@ locate_model(const std::string& id, const std::string& search_paths) {
                 if (candidate && candidate->first != match.first)
                     throw std::runtime_error(
                         "Ambiguous GGUF files for HIX model '" + id +
-                        "'; define an explicit HF model mapping");
+                        "': '" + candidate->first + "' and '" + match.first +
+                        "'. Use 'use <index> --model <GGUF-path>' to choose, "
+                        "or define an explicit HF model mapping");
                 candidate = std::move(match);
             }
         } catch (const fs::filesystem_error&) {
@@ -101,14 +120,15 @@ locate_model(const std::string& id, const std::string& search_paths) {
 // config and embedder. Its destructor must run before either is released.
 struct IndexSession {
     std::string index_name;
+    std::string model_file; // canonical GGUF path, distinguishes weight variants
     std::shared_ptr<SBertGGML> embedder;
     hnswlib::HnswConfig config;
     std::unique_ptr<BertIndexManager> manager;
 
-    IndexSession(std::string name, std::shared_ptr<SBertGGML> model,
-                 hnswlib::HnswConfig cfg)
-        : index_name(std::move(name)), embedder(std::move(model)),
-          config(std::move(cfg)) {
+    IndexSession(std::string name, std::string path,
+                 std::shared_ptr<SBertGGML> model, hnswlib::HnswConfig cfg)
+        : index_name(std::move(name)), model_file(std::move(path)),
+          embedder(std::move(model)), config(std::move(cfg)) {
         if (!embedder) throw std::invalid_argument("Null session model");
 #if USE_LRUCACHE
         const size_t max_cached =
@@ -131,6 +151,9 @@ class IndexSessions {
     std::string model_search_paths_;
     LRUCache<std::string, SBertGGML> model_cache_;
     LRUCache<std::string, IndexSession> session_cache_;
+    // The active session may outlive LRU residency; do not concurrently
+    // reopen the same index through a different GGUF while it remains alive.
+    std::unordered_map<std::string, std::weak_ptr<IndexSession>> live_sessions_;
 
 public:
     IndexSessions(hnswlib::HnswConfig& defaults,
@@ -143,9 +166,40 @@ public:
           model_cache_(max_models),
           session_cache_(max_sessions) {}
 
-    std::shared_ptr<IndexSession> open(const std::string& name) {
+    std::shared_ptr<IndexSession> open(
+        const std::string& name,
+        const std::optional<std::string>& explicit_model_file = std::nullopt) {
         if (name.empty()) throw std::invalid_argument("Empty index name");
-        if (auto cached = session_cache_.get(name)) return cached;
+
+        // Resolve an explicit path even on a cache hit: the cache key is the
+        // index name, so silently ignoring the requested GGUF would mislead.
+        std::optional<std::string> chosen_path;
+        if (explicit_model_file) {
+            const auto candidate =
+                locate_explicit_model(*explicit_model_file, model_search_paths_);
+            if (candidate.second == GGML_TYPE::UNKNOWN)
+                throw std::runtime_error(
+                    "Cannot read selected GGUF/GGML '" + *explicit_model_file + "'");
+            chosen_path = std::filesystem::weakly_canonical(candidate.first).string();
+        }
+
+        const auto reuse = [&](const std::shared_ptr<IndexSession>& existing) {
+            if (chosen_path && *chosen_path != existing->model_file)
+                throw std::runtime_error(
+                    "Index '" + name + "' is already open with GGUF '" +
+                    existing->model_file +
+                    "'; restart sbert_search to select a different GGUF for it");
+            return existing;
+        };
+        if (auto cached = session_cache_.get(name)) return reuse(cached);
+        if (const auto it = live_sessions_.find(name); it != live_sessions_.end()) {
+            if (auto pinned = it->second.lock()) {
+                auto selected = reuse(pinned);
+                session_cache_.put(name, selected);
+                return selected;
+            }
+            live_sessions_.erase(it);
+        }
 
         const auto saved = read_index_metadata(name);
         const auto id = saved ? saved->identifier() : default_model_;
@@ -153,7 +207,9 @@ public:
             throw std::runtime_error(
                 "HIX has no model identifier; text search cannot select an embedder: " + name);
 
-        auto located = locate_model(id, model_search_paths_);
+        auto located = chosen_path
+            ? std::pair{*chosen_path, GGML_TYPE::GGUF}
+            : locate_model(id, model_search_paths_);
         if (located.second == GGML_TYPE::UNKNOWN)
             throw std::runtime_error(
                 "Cannot resolve GGUF/GGML for model '" + id +
@@ -181,11 +237,50 @@ public:
 
         auto config = config_for_index(defaults_, saved);
         config.model_name = std::string(model->model_name());
-        auto session = std::make_shared<IndexSession>(name, model, std::move(config));
+        auto session = std::make_shared<IndexSession>(name, path, model, std::move(config));
+        // Track the successfully opened session, and only then cache it.
+        live_sessions_[name] = session;
         session_cache_.put(name, session);
         return session;
     }
 };
+
+// Standalone REPL syntax: use <index> [--model <GGUF-path>]. An explicit
+// path can contain spaces; everything after --model is the path.
+struct UseRequest {
+    std::string index_name;
+    std::optional<std::string> model_file;
+};
+
+inline std::optional<UseRequest> parse_use_args(std::string_view args) {
+    const auto trim = [](std::string_view text) -> std::string_view {
+        constexpr std::string_view ws = " \t\r\n";
+        const auto first = text.find_first_not_of(ws);
+        if (first == std::string_view::npos) return {};
+        return text.substr(first, text.find_last_not_of(ws) - first + 1);
+    };
+    args = trim(args);
+    if (args.empty()) return std::nullopt;
+
+    UseRequest request;
+    const auto marker = args.find(" --model ");
+    if (marker == std::string_view::npos) {
+        // Missing argument to --model must not be interpreted as index name.
+        if (args.ends_with(" --model")) return std::nullopt;
+        request.index_name = trim(args);
+    } else {
+        request.index_name = trim(args.substr(0, marker));
+        auto file = trim(args.substr(marker + sizeof(" --model ") - 1));
+        if (file.size() >= 2 &&
+            ((file.front() == '\'' && file.back() == '\'') ||
+             (file.front() == '"' && file.back() == '"')))
+            file.remove_prefix(1), file.remove_suffix(1);
+        if (file.empty()) return std::nullopt;
+        request.model_file = std::string(file);
+    }
+    if (request.index_name.empty()) return std::nullopt;
+    return request;
+}
 
 // 'set' may tune runtime search controls. It must not silently mutate the
 // representation of an already-open graph or change the embedding producer.
