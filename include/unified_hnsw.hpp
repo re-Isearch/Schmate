@@ -282,7 +282,16 @@ friend class UnifiedIndex;
 
 
     bool load(std::ifstream &input) {
-	if (!input.good()) return false;
+        if (!input.good()) return false;
+        static_assert(sizeof(bool) == 1, "HIX v2 serializes one-byte booleans");
+        const auto read_boolean = [&](bool& output, const char* field) {
+            uint8_t byte = 0;
+            if (!input.read(reinterpret_cast<char*>(&byte), sizeof(byte)))
+                throw std::runtime_error(std::string("Truncated HIX boolean: ") + field);
+            if (byte > 1)
+                throw std::runtime_error(std::string("Invalid HIX boolean: ") + field);
+            output = (byte == 1);
+        };
 
 	uint32_t saved_magic;
 	readBinaryPOD(input, saved_magic);
@@ -307,8 +316,8 @@ friend class UnifiedIndex;
 
 	readBinaryPOD(input, metric_);
 	readBinaryPOD(input, dim_);
-	readBinaryPOD(input, normalize_);
-	readBinaryPOD(input, enable_rescoring_);
+        read_boolean(normalize_, "normalize");
+        read_boolean(enable_rescoring_, "rescore");
 	readBinaryPOD(input, quantization_);
 	readBinaryPOD(input, bin_mode_);
         { auto stype = storage_type_;
@@ -318,7 +327,7 @@ friend class UnifiedIndex;
 		<< storage_type_to_string(storage_type_) 
 		<< " overrides " << storage_type_to_string(stype) << "\n";
         }
-	readBinaryPOD(input, quantizer_fitted_);
+        read_boolean(quantizer_fitted_, "quantizer fitted");
 	//
         readBinaryPOD(input, matryoshka_dim_);
 
@@ -327,7 +336,17 @@ friend class UnifiedIndex;
 	readBinaryPOD(input, ef_construction_);
 	readBinaryPOD(input, ef_);
 	readBinaryPOD(input, max_elements_);
-       return input.good() && !input.eof();
+       if (!input.good()) return false;
+       if (dim_ == 0 || max_elements_ == 0 || matryoshka_dim_ > dim_)
+           throw std::runtime_error("Invalid HIX dimension, capacity, or Matryoshka bounds");
+       switch (metric_) {
+           case Metric::L1:
+           case Metric::L2:
+           case Metric::IP:
+           case Metric::Cosine: break;
+           default: throw std::runtime_error("Invalid HIX metric");
+       }
+       return true;
     }
 
 
