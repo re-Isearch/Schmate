@@ -1,0 +1,113 @@
+// Standalone session policy: HIX representation wins, but no implicit rebuild.
+#include "StandaloneIndexSessions.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+
+using namespace hnswlib;
+
+static void require(bool yes, const char* message) {
+    if (!yes) {
+        std::cerr << "standalone index sessions: " << message << '\n';
+        std::exit(1);
+    }
+}
+
+int main() {
+    namespace fs = std::filesystem;
+    const auto home = fs::current_path();
+    auto temp = (home / "standalone-sessions-XXXXXX").string();
+    require(::mkdtemp(temp.data()) != nullptr, "cannot make temp directory");
+    fs::current_path(temp);
+
+    HnswConfig defaults;
+    defaults.model_name = "default-model";
+    defaults.set_metric(Metric::IP);
+    defaults.max_elements = 17;
+    defaults.M = 4;
+    defaults.ef_construction = 40;
+
+    // Virgin indexes inherit the startup configuration and never require
+    // an HIX header or a model-identity override.
+    require(!schmate_cli::read_index_metadata("virgin"),
+            "missing HIX unexpectedly exists");
+    const auto virgin = schmate_cli::config_for_index(defaults, std::nullopt);
+    require(virgin.model_name == "default-model" && virgin.metric() == Metric::IP,
+            "virgin configuration changed");
+
+    UnifiedIndexMeta saved(1024, 100, Metric::Cosine, QuantMode::NONE,
+                           OptBinMode::PASS, StorageType::INT8, false, 16, 200);
+    saved.setIdentifer("bge-large-en-v1.5");
+    saved.matryoshka_dim_ = 512;
+    saved.ef_ = 64;
+    {
+        std::ofstream out("other.hix", std::ios::binary);
+        require(saved.save(out), "could not save HIX fixture");
+    }
+    const auto before = fs::file_size("other.hix");
+    const auto read = schmate_cli::read_index_metadata("other");
+    require(read && read->identifier() == "bge-large-en-v1.5" &&
+            read->dim_ == 1024, "failed to inspect HIX identity");
+
+    const auto restored = schmate_cli::config_for_index(defaults, read);
+    require(restored.model_name == "bge-large-en-v1.5",
+            "model identity not taken from HIX");
+    require(restored.metric() == Metric::Cosine,
+            "metric not taken from HIX");
+    require(restored.storage_type() == StorageType::INT8 &&
+            restored.mode() == OptBinMode::PASS &&
+            restored.quantization() == QuantMode::NONE,
+            "vector representation not taken from HIX");
+    require(restored.specification.use_storage_,
+            "packed pass-through representation disabled");
+    require(restored.matryoshka_dim == 512 &&
+            restored.max_elements == 100 &&
+            restored.M == 16 &&
+            restored.ef_construction == 200,
+            "stored graph configuration not preserved");
+    require(fs::file_size("other.hix") == before,
+            "reading HIX altered its byte length");
+
+    auto next = restored;
+    next.default_k = 15;
+    next.ef_search = 120;
+    require(!schmate_cli::changes_index_identity(restored, next),
+            "search-time settings incorrectly treated as reindex");
+    next = restored;
+    next.set_metric(Metric::IP);
+    require(schmate_cli::changes_index_identity(restored, next),
+            "changed metric not rejected");
+    next = restored;
+    next.model_name = "different-model";
+    require(schmate_cli::changes_index_identity(restored, next),
+            "changed model not rejected");
+    next = restored;
+    next.max_elements = 200;
+    require(schmate_cli::changes_index_identity(restored, next),
+            "changed capacity not rejected");
+    next = restored;
+    next.normalize_embeddings = !restored.normalize_embeddings;
+    require(schmate_cli::changes_index_identity(restored, next),
+            "changed normalization config not rejected");
+
+    {
+        std::ofstream out("bad.hix", std::ios::binary);
+        out << "incomplete";
+    }
+    bool rejected = false;
+    try {
+        (void)schmate_cli::read_index_metadata("bad");
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    require(rejected, "corrupt index metadata treated as virgin");
+
+    fs::current_path(home);
+    fs::remove_all(temp);
+    std::cout << "Standalone session policy regressions passed\n";
+}
