@@ -553,8 +553,12 @@ public:
     std::string_view backend_id() const noexcept override { return "re-Isearch"; }
 
     bool open(StoreOpenMode /*mode*/) override {
-        // The IB engine owns the source and its lifecycle.
-        return parent && parent->Ok();
+        // IB owns its source storage and has already supplied the context.
+        // IDBOBJ::Ok() is a database-content readiness test: IDB::Ok()
+        // requires !IsEmpty(), which is false while indexing the first
+        // record into a new database. It cannot be an open prerequisite
+        // for the external sentence-store adapter.
+        return parent != nullptr;
     }
 
     // No-ops: The engine manages its own lifecycle and writes
