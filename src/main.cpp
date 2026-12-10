@@ -126,11 +126,16 @@ if (it != label_to_entry.end()) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        cerr << "Usage: " << argv[0] << " <sbert.ggml> [--debug] [--metric l2|ip|cos]\n";
+        cerr << "Usage: " << argv[0] << " <default-model-or-GGUF> [--debug] [--metric l2|ip|cos]\n";
         return 1;
     }
     const std::string default_model = argv[1]; // Used only for virgin indexes.
     std::string model_search_paths = "../lib:../bin:lib/:.:$GGUF_PATH:~/.ib/models";
+    // Also search alongside the command-line default model, so alternate
+    // models stored in that directory can be found by their HIX identifiers.
+    const auto model_directory = std::filesystem::path(default_model).parent_path();
+    if (!model_directory.empty())
+        model_search_paths += ":" + model_directory.string();
 #ifdef __APPLE__
     model_search_paths += ":/Users/Shared/Models/gguf";
 #elif defined(__linux__)
