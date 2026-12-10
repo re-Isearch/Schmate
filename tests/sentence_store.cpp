@@ -146,11 +146,17 @@ int main() {
     const auto offset_path = dir / "source.obn";
     {
         OffsetFile offsets(offset_path.string(), 4);
+        require(!offsets.has_entries(),
+                "newly allocated offsets must be recognized as virgin");
         offsets.set(1, first);
+        require(offsets.has_entries(),
+                "populated offsets must require an existing source backend");
     }
     const auto size_before = fs::file_size(offset_path);
     {
         OffsetFile offsets(offset_path.string(), 4, true);
+        require(offsets.has_entries(),
+                "read-only preflight did not find populated offsets");
         require(offsets.get(1).sid == 42, "read-only offsets not accessible");
         try {
             offsets.set(1, second);
