@@ -44,12 +44,69 @@ static void write_test_gguf(const std::string& path, uint32_t file_type) {
     require(bool(out), "failed to write GGUF fixture");
 }
 
+// HFModelMap copies an mmap-backed view through optional/pair return values.
+// The backing map must stay valid after the temporary owning object dies.
+static void test_compiled_model_map(const std::filesystem::path& directory) {
+    namespace fs = std::filesystem;
+    const auto source = directory / "hf_models.txt";
+    const auto binary = directory / "models.bin";
+    {
+        std::ofstream out(source);
+        out << "bge-large-en-v1.5=local/bge|bge-large-en-v1.5-q8_0.gguf\n";
+    }
+    require(HFModelMap::compile(source.string(), binary.string()),
+            "cannot compile models.bin test fixture");
+
+    std::optional<HFModelMap> retained;
+    {
+        HFModelMap original(binary.string());
+        require(original.Ok(), "compiled models.bin did not open");
+        retained.emplace(original); // Copy while temporary owns the mmap.
+        auto resolved = original.getModel("bge-large-en-v1.5");
+        require(resolved && resolved->second == "bge-large-en-v1.5-q8_0.gguf",
+                "compiled mapping does not resolve expected GGUF");
+    } // original destructed; the copy must keep the mapping alive.
+
+    auto mapped = retained->getModel("bge-large-en-v1.5");
+    require(mapped && mapped->first == "local/bge" &&
+            mapped->second == "bge-large-en-v1.5-q8_0.gguf",
+            "copied models.bin mapping has a dangling mmap");
+
+    {
+        HFModelMap owner(binary.string());
+        HFModelMap copy = owner;
+        require(!owner.open((directory / "not-found.bin").string()),
+                "opening nonexistent mapper unexpectedly succeeded");
+        require(!owner.Ok(), "failed reopen retained stale mapper state");
+        auto copied = copy.getModel("bge-large-en-v1.5");
+        require(copied &&
+                copied->second == "bge-large-en-v1.5-q8_0.gguf",
+                "reopening one mapper invalidated a copy");
+    }
+
+    HFModelMap empty((directory / "not-found.bin").string());
+    require(!empty.Ok(), "missing mapper file loaded");
+    require(!empty.getModel("bge-large-en-v1.5"),
+            "invalid mapper returned a model");
+
+    auto returned = [&]() -> std::optional<HFModelMap> {
+        HFModelMap temporary(binary.string());
+        return temporary;
+    }();
+    require(returned && returned->Ok() &&
+            returned->getModel("bge-large-en-v1.5") &&
+            returned->getModel("bge-large-en-v1.5")->second ==
+                "bge-large-en-v1.5-q8_0.gguf",
+            "models.bin result lost backing mmap across optional return");
+}
+
 int main() {
     namespace fs = std::filesystem;
     const auto home = fs::current_path();
     auto temp = (home / "standalone-sessions-XXXXXX").string();
     require(::mkdtemp(temp.data()) != nullptr, "cannot make temp directory");
     fs::current_path(temp);
+    test_compiled_model_map(fs::current_path());
 
     HnswConfig defaults;
     defaults.model_name = "default-model";
