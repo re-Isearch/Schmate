@@ -18,6 +18,32 @@ static void require(bool yes, const char* message) {
     }
 }
 
+// Minimal well-formed GGUF metadata with general.file_type, without weights.
+// The production resolver must inspect the metadata, not trust a filename.
+static void write_test_gguf(const std::string& path, uint32_t file_type) {
+    std::ofstream out(path, std::ios::binary);
+    require(bool(out), "cannot create GGUF fixture");
+    auto u32 = [&](uint32_t n) {
+        for (size_t i = 0; i < 4; ++i) out.put(char((n >> (8 * i)) & 0xff));
+    };
+    auto u64 = [&](uint64_t n) {
+        for (size_t i = 0; i < 8; ++i) out.put(char((n >> (8 * i)) & 0xff));
+    };
+    u32(0x46554747); // "GGUF"
+    u32(3);          // GGUF format v3
+    u64(0);          // no tensors
+    u64(2);          // two metadata keys
+    auto uint32_entry = [&](const std::string& key, uint32_t value) {
+        u64(key.size());
+        out.write(key.data(), key.size());
+        u32(4); // GGUF_MVT_UINT32
+        u32(value);
+    };
+    uint32_entry("general.file_type", file_type);
+    uint32_entry("bert.embedding_length", 1024);
+    require(bool(out), "failed to write GGUF fixture");
+}
+
 int main() {
     namespace fs = std::filesystem;
     const auto home = fs::current_path();
@@ -128,27 +154,60 @@ int main() {
     require(rejected && !fs::exists("bad.obn") && !fs::exists("bad.txt"),
             "bad HIX was treated as a virgin index");
 
-    // The HIX name need not be the GGUF filename. A unique filename
-    // variant is resolvable, but two variants must never be guessed at.
-    {
-        std::ofstream out("demo-model-Q4_K_M.gguf", std::ios::binary);
-        out.write("GGUF", 4);
-    }
-    const auto unique = schmate_cli::locate_model("demo-model", ".");
+    // HIX storage INT8 and BGE model name resolve the Q8_0 GGUF variant,
+    // not the Q4_K_M variant. Metadata, not filenames, drives this choice.
+    write_test_gguf("bge-large-en-v1.5-q4_k_m.gguf", 15); // GGUF Q4_K_M
+    const auto unique = schmate_cli::locate_model("bge-large-en-v1.5", ".");
     require(unique.second == GGML_TYPE::GGUF &&
-            fs::path(unique.first).filename() == "demo-model-Q4_K_M.gguf",
+            fs::path(unique.first).filename() == "bge-large-en-v1.5-q4_k_m.gguf",
             "unique model filename variant was not resolved");
-    {
-        std::ofstream out("demo-model-Q8_0.gguf", std::ios::binary);
-        out.write("GGUF", 4);
-    }
+    write_test_gguf("bge-large-en-v1.5-q8_0.gguf", 7); // GGUF Q8_0
+    require(schmate_cli::gguf_weight_storage(
+                "bge-large-en-v1.5-q4_k_m.gguf", GGML_TYPE::GGUF) ==
+                StorageType::INT4,
+            "GGUF Q4 metadata did not decode as INT4");
+    require(schmate_cli::gguf_weight_storage(
+                "bge-large-en-v1.5-q8_0.gguf", GGML_TYPE::GGUF) ==
+                StorageType::INT8,
+            "GGUF Q8 metadata did not decode as INT8");
     rejected = false;
     try {
-        (void)schmate_cli::locate_model("demo-model", ".");
+        (void)schmate_cli::locate_model("bge-large-en-v1.5", ".");
     } catch (const std::runtime_error&) {
         rejected = true;
     }
-    require(rejected, "ambiguous GGUF variants were silently chosen");
+    require(rejected, "two GGUF variants were silently chosen without HIX hint");
+
+    const auto q8 = schmate_cli::locate_model(
+        "bge-large-en-v1.5", ".", read->storage_type_);
+    require(q8.second == GGML_TYPE::GGUF &&
+            fs::path(q8.first).filename() == "bge-large-en-v1.5-q8_0.gguf",
+            "HIX INT8 did not select the correct Q8 GGUF");
+    const auto q4 = schmate_cli::locate_model(
+        "bge-large-en-v1.5", ".", StorageType::INT4);
+    require(fs::path(q4.first).filename() == "bge-large-en-v1.5-q4_k_m.gguf",
+            "HIX INT4 did not select the Q4 GGUF");
+
+    // If metadata cannot distinguish candidates, fail closed. It must not
+    // select whichever file directory_iterator happened to encounter first.
+    write_test_gguf("bge-large-en-v1.5-alt-q8_0.gguf", 7);
+    rejected = false;
+    try {
+        (void)schmate_cli::locate_model(
+            "bge-large-en-v1.5", ".", StorageType::INT8);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "two same-quantized GGUFs were silently chosen");
+
+    rejected = false;
+    try {
+        (void)schmate_cli::locate_model(
+            "bge-large-en-v1.5", ".", StorageType::FP16);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "unmatched quantization selected an arbitrary GGUF");
 
     fs::current_path(home);
     fs::remove_all(temp);
