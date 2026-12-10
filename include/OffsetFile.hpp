@@ -59,6 +59,9 @@ public:
 
     void resize(size_t new_capacity);
 
+    // Are any source entries populated? An allocated .obn file can be empty.
+    bool has_entries() const;
+
     // iterate through all valid entries
     void for_each(const std::function<void(size_t label, const OffsetEntry &)> &fn) const;
 
