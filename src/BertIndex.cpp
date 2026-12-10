@@ -277,8 +277,11 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
     search_ctrl.adaptive_epsilon = cfg.auto_tune_eps;
     if (cfg.ef_search) search_ctrl.set_ef(cfg.ef_search);
 
-    UnifiedIndexMeta meta(emb.embedding_dim(), cfg);
-    meta.setIdentifer(emb.model_name()); 
+    // The configuration may contain a long model path; the persisted identity
+    // must be the embedder's actual (bounded) name, not that path.
+    HnswConfig model_cfg = cfg;
+    model_cfg.model_name = std::string(emb.model_name());
+    UnifiedIndexMeta meta(emb.embedding_dim(), model_cfg);
 
 
     LOG_DEBUG_S() << "BertIndex: Storage is " <<  storage_type_to_string(meta.storage_type_) << "\n";
@@ -286,11 +289,22 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
     LOG_DEBUG_S() << "BertIndex: Bin_mode is " << bin_mode_to_string(meta.bin_mode_) << "\n";
 
     index = std::make_unique<hnswlib::UnifiedIndex>(meta);
-    if (UnifiedIndex::index_available(index_path) &&
-        (searchOnly || insertion_policy == InsertionPolicy::Immediate)) {
-       index->loadIndex(index_path, searchOnly);
-       next_label = size();
-       persisted_count = size();
+    // An existing HIX must never be treated as a virgin index, even if it is
+    // too short to pass index_available(). Validate before opening stores or
+    // writing offsets/deferred vectors.
+    if (std::filesystem::exists(index_path)) {
+        if (!UnifiedIndex::index_available(index_path))
+            throw std::runtime_error("Incomplete or corrupt HIX: " + index_path);
+        if (searchOnly || insertion_policy == InsertionPolicy::Immediate) {
+            if (!index->loadIndex(index_path, searchOnly))
+                throw std::runtime_error("Cannot load HIX: " + index_path);
+            next_label = size();
+            persisted_count = size();
+        } else {
+            // Deferred/adaptive insertion does not load the graph initially.
+            // Still enforce model/dimension/space compatibility before appends.
+            index->require_compatible_index(index_path);
+        }
     }
     metric = index->get_metric();
 
