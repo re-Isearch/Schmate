@@ -7,6 +7,7 @@
 #include "Util.hpp"
 
 #include <filesystem>
+#include <map>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -67,13 +68,33 @@ locate_explicit_model(const std::string& filename, const std::string& search_pat
     return find_ggml_model(filename, search_paths);
 }
 
-// A HIX stores a model ID, which is not necessarily the GGUF filename.
-// Prefer the explicit HF mapping or exact file; then common extensions.
-// A loose filename-prefix fallback is safe only when it has one unique match.
-// Ambiguous quantized GGUF variants require an explicit mapping.
+// Historically standalone sbert_search initialized its HIX vector storage
+// from the GGUF weight quantization. For indexes made that way, saved HIX
+// storage is a useful candidate-selection hint. This is NOT a general rule
+// equating model weights and vector storage, and must never rewrite the HIX.
+inline std::optional<hnswlib::StorageType>
+gguf_weight_storage(const std::string& path, GGML_TYPE kind) {
+    if (kind == GGML_TYPE::GGUF) {
+        const auto info = read_gguf_info(path);
+        if (!info || info->quant_type.empty() ||
+            info->quant_type.starts_with("UNKNOWN"))
+            return std::nullopt;
+    } else if (kind == GGML_TYPE::GGML) {
+        if (!read_ggml_info(path)) return std::nullopt;
+    } else {
+        return std::nullopt;
+    }
+    return get_model_quant(path).first;
+}
+
+// A HIX records a model ID, which is not necessarily its GGUF filename.
+// Explicit HF mapping/exact filename wins; for multiple name-prefix matches,
+// filter by the quantization-derived storage type recorded by the old CLI.
+// Never guess if no match or more than one candidate remains.
 inline std::pair<std::string, GGML_TYPE>
-locate_model(const std::string& id, const std::string& search_paths) {
-    // Also accepts a startup model argument such as ../models/foo.gguf.
+locate_model(const std::string& id, const std::string& search_paths,
+             std::optional<hnswlib::StorageType> weight_storage_hint = std::nullopt) {
+    // Also accepts startup model arguments such as ../models/foo.gguf.
     auto found = locate_explicit_model(id, search_paths);
     if (found.second != GGML_TYPE::UNKNOWN) return found;
     found = find_model(id, search_paths);
@@ -85,7 +106,7 @@ locate_model(const std::string& id, const std::string& search_paths) {
     }
 
     namespace fs = std::filesystem;
-    std::optional<std::pair<std::string, GGML_TYPE>> candidate;
+    std::map<std::string, GGML_TYPE> matches;  // Canonical paths collapse duplicates.
     for (const auto& raw_dir : splitPath(search_paths)) {
         try {
             const auto directory = resolvePath(raw_dir);
@@ -100,20 +121,41 @@ locate_model(const std::string& id, const std::string& search_paths) {
                 if (ext != ".gguf" && ext != ".ggml") continue;
                 auto match = find_ggml_model(entry.path().string(), search_paths);
                 if (match.second == GGML_TYPE::UNKNOWN) continue;
-                match.first = fs::weakly_canonical(match.first).string();
-                if (candidate && candidate->first != match.first)
-                    throw std::runtime_error(
-                        "Ambiguous GGUF files for HIX model '" + id +
-                        "': '" + candidate->first + "' and '" + match.first +
-                        "'. Use 'use <index> --model <GGUF-path>' to choose, "
-                        "or define an explicit HF model mapping");
-                candidate = std::move(match);
+                matches.emplace(fs::weakly_canonical(match.first).string(),
+                                match.second);
             }
         } catch (const fs::filesystem_error&) {
             // Search paths may be absent or inaccessible.
         }
     }
-    return candidate.value_or(std::pair{id, GGML_TYPE::UNKNOWN});
+
+    if (matches.empty()) return {id, GGML_TYPE::UNKNOWN};
+    if (matches.size() == 1) {
+        const auto& [path, kind] = *matches.begin();
+        return {path, kind};
+    }
+
+    if (weight_storage_hint) {
+        std::optional<std::pair<std::string, GGML_TYPE>> selected;
+        size_t matching = 0;
+        for (const auto& [path, kind] : matches) {
+            const auto type = gguf_weight_storage(path, kind);
+            if (!type || *type != *weight_storage_hint) continue;
+            ++matching;
+            selected = std::pair{path, kind};
+        }
+        if (matching == 1) return *selected;
+        if (matching == 0)
+            throw std::runtime_error(
+                "No GGUF variant for HIX model '" + id +
+                "' has matching weight quantization for saved storage " +
+                hnswlib::storage_type_to_string(*weight_storage_hint) +
+                "; use 'use <index> --model <GGUF-path>' if needed");
+    }
+
+    throw std::runtime_error(
+        "Ambiguous GGUF variants for HIX model '" + id +
+        "'; use 'use <index> --model <GGUF-path>' or an explicit HF mapping");
 }
 
 // Session member order is important: the manager holds references to both
@@ -209,7 +251,8 @@ public:
 
         auto located = chosen_path
             ? std::pair{*chosen_path, GGML_TYPE::GGUF}
-            : locate_model(id, model_search_paths_);
+            : locate_model(id, model_search_paths_,
+                           saved ? std::optional{saved->storage_type_} : std::nullopt);
         if (located.second == GGML_TYPE::UNKNOWN)
             throw std::runtime_error(
                 "Cannot resolve GGUF/GGML for model '" + id +
