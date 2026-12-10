@@ -116,6 +116,12 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                    src/StandaloneSentenceStore.cpp)
     target_link_libraries(model_guards_test PRIVATE sbert_core Threads::Threads)
     add_test(NAME model_guards COMMAND model_guards_test)
+    add_executable(standalone_sessions_test tests/standalone_sessions.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_include_directories(standalone_sessions_test PRIVATE
+                               "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(standalone_sessions_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME standalone_sessions COMMAND standalone_sessions_test)
     add_executable(header_layout_legacy_test tests/header_layout.cpp)
     target_compile_definitions(header_layout_legacy_test PRIVATE SCHMATE_TEST_LEGACY_HEADERS_FIRST)
     target_link_libraries(header_layout_legacy_test PRIVATE sbert_core Threads::Threads)
