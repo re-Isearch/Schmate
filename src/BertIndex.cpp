@@ -1951,14 +1951,32 @@ int BertIndex::unlink(const std::string &path)
 }
 
 bool BertIndex::open_sentences() {
-  // Source opening is a backend operation. Existing indexes may never create
-  // replacement source content, even when no local .txt exists (IB sidecar).
-  const bool existing_index = hnswlib::UnifiedIndex::index_available(index_path);
-  const auto mode = searchOnly ? StoreOpenMode::ReadOnly :
-                    existing_index ? StoreOpenMode::ExistingReadWrite :
-                                     StoreOpenMode::Create;
-  sentences = SentenceStoreFactory::Create(sentences_path, opaque_ptr, mode);
-  return bool(sentences);
+    // Offset entries, not the mere existence of a HIX, tell us whether
+    // previously indexed content needs an existing backing store.
+    // This preflight is strictly read-only; a failed store open must not
+    // manufacture or alter the index's offset file.
+    bool has_source_entries = false;
+    if (!searchOnly) {
+        const auto offset_bytes = file_size(offsets_path);
+        if (offset_bytes > 0) {
+            OffsetFile probe(offsets_path, cfg.max_elements, /*read_only=*/true);
+            has_source_entries = probe.has_entries();
+        }
+        if (hnswlib::UnifiedIndex::index_available(index_path) &&
+            offset_bytes < 0) {
+            throw std::runtime_error(
+                "Existing HIX has no offset file: " + offsets_path);
+        }
+    }
+
+    // The chosen backend, not BertIndex, interprets the location/context.
+    // For a virgin index (or empty offsets) a standalone store may be created.
+    // For populated offsets the existing source is required.
+    const auto mode = searchOnly ? StoreOpenMode::ReadOnly :
+                      has_source_entries ? StoreOpenMode::ExistingReadWrite :
+                                           StoreOpenMode::Create;
+    sentences = SentenceStoreFactory::Create(sentences_path, opaque_ptr, mode);
+    return bool(sentences);
 }
 
 void BertIndex::close_sentences() {
