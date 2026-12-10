@@ -680,15 +680,72 @@ bool UnifiedIndex::load(bool searchOnly) {
    return loadIndex(pathname_, searchOnly) ;
 }
 
+void UnifiedIndex::require_compatible_metadata(const UnifiedIndexMeta& saved,
+                                                const std::string& path) const {
+    const auto reject = [&](const std::string& reason) {
+        throw std::runtime_error("Incompatible HIX '" + path + "': " + reason);
+    };
+
+    if (saved.dim_ == 0 || saved.max_elements_ == 0)
+        reject("invalid saved dimension or capacity");
+    if (saved.matryoshka_dim_ > saved.dim_)
+        reject("saved Matryoshka dimension exceeds the embedding dimension");
+    switch (saved.metric_) {
+        case Metric::L1:
+        case Metric::L2:
+        case Metric::IP:
+        case Metric::Cosine: break;
+        default: reject("unknown saved metric");
+    }
+
+    // A default (dimension-zero) UnifiedIndex can intentionally load the
+    // stored index specification. A model-backed index has a known dimension.
+    if (dim_ != 0 && saved.dim_ != dim_)
+        reject("embedding dimension mismatch: expected " + std::to_string(dim_) +
+               ", saved " + std::to_string(saved.dim_));
+
+    const auto expected_model = meta_.identifier();
+    if (!expected_model.empty() && saved.identifier() != expected_model)
+        reject("model identifier mismatch: expected '" + expected_model +
+               "', saved '" + saved.identifier() + "'");
+
+    if (dim_ == 0) return; // Explicit metadata-driven load, not a model-backed index.
+
+    // These affect graph distance semantics or vector decoding, and cannot
+    // safely be changed merely by loading the graph with another configuration.
+    // Saved capacity, M, ef and optional rescoring remain properties of the file.
+    if (saved.metric_ != metric_)
+        reject("metric mismatch: expected " + metric_to_string(metric_) +
+               ", saved " + metric_to_string(saved.metric_));
+    if (saved.normalize_ != normalize_)
+        reject("index-side normalization mismatch");
+    if (saved.quantization_ != quantization_)
+        reject("quantization mismatch");
+    if (saved.bin_mode_ != bin_mode_)
+        reject("optimization mode mismatch");
+    if (saved.storage_type_ != storage_type_)
+        reject("vector storage type mismatch");
+    if (saved.matryoshka_dim_ != meta_.matryoshka_dim_)
+        reject("Matryoshka dimension mismatch");
+}
+
+void UnifiedIndex::require_compatible_index(const std::string& path) const {
+    std::ifstream input(path, std::ios::binary);
+    if (!input.is_open())
+        throw std::runtime_error("Cannot preflight HIX '" + path + "'");
+    UnifiedIndexMeta saved;
+    if (!saved.load(input))
+        throw std::runtime_error("Truncated or unreadable HIX header: " + path);
+    require_compatible_metadata(saved, path);
+}
+
 bool UnifiedIndex::loadIndex(const std::string& path, bool searchOnly, size_t requested_capacity) {
     if (path.empty()) return false;
 
-    if (pathname_.empty()) pathname_ = path; 
-
     bool changed = false;
 
-    if (file_size(pathname_) < (off_t)sizeof(UnifiedIndexMeta))
-       return false;
+    if (file_size(path) < (off_t)sizeof(UnifiedIndexMeta))
+        return false;
 
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) {
@@ -699,20 +756,11 @@ bool UnifiedIndex::loadIndex(const std::string& path, bool searchOnly, size_t re
     // 1. Load Metadata
     UnifiedIndexMeta loaded_meta;
 
-    if (!loaded_meta.load(ifs)) return false;
-
-    if (loaded_meta.dim_ != dim_) {
-#if DELAY_ALLOC == 1
-	// dim_ == 0 means we wanted to load something
-	if (dim_ != 0) HNSWERR << "Dimension mismatch. Expected " << std::to_string(dim_) <<
-                " but got " << std::to_string(loaded_meta.dim_) << "\n" ;
-	changed = true;
-#else
-	throw std::runtime_error("Dimension mismatch. Expected " + std::to_string(dim_) +
-                " but got " + std::to_string(loaded_meta.dim_));
-	return false;
-#endif
-    }
+    if (!loaded_meta.load(ifs))
+        throw std::runtime_error("Truncated or unreadable HIX header: " + path);
+    // Always check before adopting persisted metadata, even in delayed mode.
+    require_compatible_metadata(loaded_meta, path);
+    if (pathname_.empty()) pathname_ = path;
 
     // By specifying max_elements_ = 0 we get a allocator
     size_t  max_elements = max_elements_;
