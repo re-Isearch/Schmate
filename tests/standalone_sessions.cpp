@@ -107,6 +107,27 @@ int main() {
     }
     require(rejected, "corrupt index metadata treated as virgin");
 
+    // Neither a missing model nor corrupt metadata may create a new index.
+    schmate_cli::IndexSessions sessions(
+        defaults, "missing-model.gguf", ".", 2, 2);
+    bool missing_rejected = false;
+    try {
+        (void)sessions.open("untouched");
+    } catch (const std::exception&) {
+        missing_rejected = true;
+    }
+    require(missing_rejected && !fs::exists("untouched.hix") &&
+            !fs::exists("untouched.obn") && !fs::exists("untouched.txt"),
+            "missing GGUF unexpectedly created a new index");
+    rejected = false;
+    try {
+        (void)sessions.open("bad");
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    require(rejected && !fs::exists("bad.obn") && !fs::exists("bad.txt"),
+            "bad HIX was treated as a virgin index");
+
     fs::current_path(home);
     fs::remove_all(temp);
     std::cout << "Standalone session policy regressions passed\n";
