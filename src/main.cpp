@@ -176,6 +176,8 @@ int main(int argc, char **argv) {
             // reindex it using the command-line default model.
             active = sessions.open("default32");
             current = active->index_name;
+            cout << "Opened index " << current << " with GGUF "
+                 << active->model_file << "\n";
         } catch (const std::exception& ex) {
             cerr << "Cannot open default32: " << ex.what() << "\n";
             // The REPL remains usable; a different 'use' may succeed.
@@ -213,7 +215,8 @@ int main(int argc, char **argv) {
                 current = active->index_name;
                 cout << "Switched to index: " << current
                      << " (model=" << active->embedder->model_name()
-                     << ", dim=" << active->embedder->embedding_dim() << ")\n";
+                     << ", dim=" << active->embedder->embedding_dim()
+                     << ", gguf=" << active->model_file << ")\n";
                 continue;
             }
 
