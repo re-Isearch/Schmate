@@ -130,7 +130,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     const std::string default_model = argv[1]; // Used only for virgin indexes.
-    std::string model_search_paths = "../lib:../bin:lib/:.:$GGUF_PATH:~/.ib/models";
+    std::string model_search_paths = "../lib:../bin:lib/:.:~/.ib/models";
+    // Expand now: GGUF_PATH may itself contain multiple colon-separated dirs.
+    if (const char* gguf_paths = std::getenv("GGUF_PATH"))
+        model_search_paths += ":" + std::string(gguf_paths);
     // Also search alongside the command-line default model, so alternate
     // models stored in that directory can be found by their HIX identifiers.
     const auto model_directory = std::filesystem::path(default_model).parent_path();
