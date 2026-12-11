@@ -72,10 +72,10 @@ public:
     static double signed_scale(int bits, size_t dim) {
         const double root_dim = std::sqrt(static_cast<double>(dim));
         switch (bits) {
-            case 2: return 1.5 * root_dim;
+            case 2: return 0.75 * root_dim;
             case 3: return 1.5 * root_dim;
             case 4: return 64.0;
-            case 5: return 4.0 * root_dim;
+            case 5: return 5.0 * root_dim;
             case 6: return 8.0 * root_dim;
             case 8: return INT8_SCALE;
             default: throw std::invalid_argument("No signed PASS scale for this bit width");
