@@ -1,387 +1,237 @@
-# Hnswlib - fast approximate nearest neighbor search
-Header-only C++ HNSW implementation with insertions and updates.
-
-**NEWS:**
-
-**version 1.5 Schmate Fork
-Support for quantization: SpaceQuantized 
-- 1-bit (Binary), 1.58-bit, INT4, INT8 quantization
-- Standard, Better, Centroid, Rotational and RaBitQ optimization
-Some additional vector instructions.
-
-##Benchmarks: Apple M1
-
-###Dimension: 384    Data points: 50000    Queries: 1000
-###Params: M = 32, ef_construction = 400, ef_search = 400, k = 10
-
-Mode                   | Build (ms)  | Query (ms)  | Recall | Bytes/Vec| Memory (KB)
-------------------------------------------------------------------------------------
-|BASELINE-L2 (FLOAT32) |   23317     |             | 0.9864 |          |
-|INT8-STANDARD         |   18228.4   |  363.46     | 0.9885 |  384     |   18750
-|INT8-CENTROID         |   18483.1   |  375.71     | 0.9864 |  384     |   18750
-|INT8-ROTATIONAL       |   19952.2   |  413.05     | 0.9872 |  384     |   18750
-|INT4-STANDARD         |   77728.5   | 1359.43     | 0.9903 |  192     |    9375
-|INT4-ROTATIONAL       |   81096.9   | 1368.87     | 0.9859 |  192     |    9375
-|BIN1-STANDARD         |    4811.4   |   81.30     | 0.8504 |   48     |    2343
-|BIN1-ROTATIONAL       |    8810.6   |  131.49     | 0.8452 |   48     |    2343
-|BIN1-RABITQ           |    4333.7   |   75.18     | 0.9999 |  112     |    5468
-
-Recommendations:
-
-- ⭐ Use BIN1-RABITQ for production
-- INT8-CENTROID is a good fallback if you need slightly better recall
-- ❌ Skip ROTATIONAL modes - they're maybe slower with no accuracy benefit
-- ❌ Skip INT4 - it's 18× slower than BIN1-RABITQ with similar recall
-
-
-**version 1.0 Schmate Fork
-This version has a number of tweaks as well as support of ARM vector instructions
-
-**version 0.8.0** 
-
-* Multi-vector document search and epsilon search (for now, only in C++)
-* By default, there is no statistic aggregation, which speeds up the multi-threaded search (it does not seem like people are using it anyway: [Issue #495](https://github.com/nmslib/hnswlib/issues/495)). 
-* Various bugfixes and improvements
-* `get_items` now have `return_type` parameter, which can be either 'numpy' or 'list'
-
-Full list of changes: https://github.com/nmslib/hnswlib/pull/523
-
-**version 0.7.0** 
-
-* Added support to filtering (#402, #430) by [@kishorenc](https://github.com/kishorenc)
-* Added python interface for filtering (though note its performance is limited by GIL) (#417) by [@gtsoukas](https://github.com/gtsoukas)
-* Added support for replacing the elements that were marked as delete with newly inserted elements (to control the size of the index, #418) by [@dyashuni](https://github.com/dyashuni)
-* Fixed data races/deadlocks in updates/insertion, added stress test for multithreaded operation (#418) by [@dyashuni](https://github.com/dyashuni)
-* Documentation, tests, exception handling, refactoring (#375, #379, #380, #395, #396, #401, #406, #404, #409, #410, #416, #415, #431, #432, #433) by [@jlmelville](https://github.com/jlmelville), [@dyashuni](https://github.com/dyashuni), [@kishorenc](https://github.com/kishorenc), [@korzhenevski](https://github.com/korzhenevski), [@yoshoku](https://github.com/yoshoku), [@jianshu93](https://github.com/jianshu93), [@PLNech](https://github.com/PLNech)
-* global linkages (#383) by [@MasterAler](https://github.com/MasterAler), USE_SSE usage in MSVC (#408) by [@alxvth](https://github.com/alxvth)
-
-
-### Highlights:
-1) Lightweight, header-only, no dependencies other than C++ 11
-2) Interfaces for C++, Python, external support for Java and R (https://github.com/jlmelville/rcpphnsw).
-3) Has full support for incremental index construction and updating the elements. Has support for element deletions 
-(by marking them in index). Index is picklable.
-4) Can work with custom user defined distances (C++).
-5) Significantly less memory footprint and faster build time compared to current nmslib's implementation.
-
-Description of the algorithm parameters can be found in [ALGO_PARAMS.md](ALGO_PARAMS.md).
-
-
-### Python bindings
-
-#### Supported distances:
-
-| Distance         | parameter       | Equation                |
-| -------------    |:---------------:| -----------------------:|
-|Squared L2        |'l2'             | d = sum((Ai-Bi)^2)      |
-|Inner product     |'ip'             | d = 1.0 - sum(Ai\*Bi)   |
-|Cosine similarity |'cosine'         | d = 1.0 - sum(Ai\*Bi) / sqrt(sum(Ai\*Ai) * sum(Bi\*Bi))|
-
-Note that inner product is not an actual metric. An element can be closer to some other element than to itself. That allows some speedup if you remove all elements that are not the closest to themselves from the index.
-
-For other spaces use the nmslib library https://github.com/nmslib/nmslib. 
-
-#### API description
-* `hnswlib.Index(space, dim)` creates a non-initialized index an HNSW in space `space` with integer dimension `dim`.
-
-`hnswlib.Index` methods:
-* `init_index(max_elements, M = 16, ef_construction = 200, random_seed = 100, allow_replace_deleted = False)` initializes the index from with no elements. 
-    * `max_elements` defines the maximum number of elements that can be stored in the structure(can be increased/shrunk).
-    * `ef_construction` defines a construction time/accuracy trade-off (see [ALGO_PARAMS.md](ALGO_PARAMS.md)).
-    * `M` defines tha maximum number of outgoing connections in the graph ([ALGO_PARAMS.md](ALGO_PARAMS.md)).
-    * `allow_replace_deleted` enables replacing of deleted elements with new added ones.
-    
-* `add_items(data, ids, num_threads = -1, replace_deleted = False)` - inserts the `data`(numpy array of vectors, shape:`N*dim`) into the structure. 
-    * `num_threads` sets the number of cpu threads to use (-1 means use default).
-    * `ids` are optional N-size numpy array of integer labels for all elements in `data`. 
-      - If index already has the elements with the same labels, their features will be updated. Note that update procedure is slower than insertion of a new element, but more memory- and query-efficient.
-    * `replace_deleted` replaces deleted elements. Note it allows to save memory.
-      - to use it `init_index` should be called with `allow_replace_deleted=True`
-    * Thread-safe with other `add_items` calls, but not with `knn_query`.
-    
-* `mark_deleted(label)`  - marks the element as deleted, so it will be omitted from search results. Throws an exception if it is already deleted.
-
-* `unmark_deleted(label)`  - unmarks the element as deleted, so it will be not be omitted from search results.
-
-* `resize_index(new_size)` - changes the maximum capacity of the index. Not thread safe with `add_items` and `knn_query`.
-
-* `set_ef(ef)` - sets the query time accuracy/speed trade-off, defined by the `ef` parameter (
-[ALGO_PARAMS.md](ALGO_PARAMS.md)). Note that the parameter is currently not saved along with the index, so you need to set it manually after loading.
-
-* `knn_query(data, k = 1, num_threads = -1, filter = None)` make a batch query for `k` closest elements for each element of the 
-    * `data` (shape:`N*dim`). Returns a numpy array of (shape:`N*k`).
-    * `num_threads` sets the number of cpu threads to use (-1 means use default).
-    * `filter` filters elements by its labels, returns elements with allowed ids. Note that search with a filter works slow in python in multithreaded mode. It is recommended to set `num_threads=1`
-    * Thread-safe with other `knn_query` calls, but not with `add_items`.
-    
-* `load_index(path_to_index, max_elements = 0, allow_replace_deleted = False)` loads the index from persistence to the uninitialized index.
-    * `max_elements`(optional) resets the maximum number of elements in the structure.
-    * `allow_replace_deleted` specifies whether the index being loaded has enabled replacing of deleted elements.
-      
-* `save_index(path_to_index)` saves the index from persistence.
-
-* `set_num_threads(num_threads)` set the default number of cpu threads used during data insertion/querying.
-  
-* `get_items(ids, return_type = 'numpy')` - returns a numpy array (shape:`N*dim`) of vectors that have integer identifiers specified in `ids` numpy vector (shape:`N`) if `return_type` is `list` return list of lists. Note that for cosine similarity it currently returns **normalized** vectors.
-  
-* `get_ids_list()`  - returns a list of all elements' ids.
-
-* `get_max_elements()` - returns the current capacity of the index
-
-* `get_current_count()` - returns the current number of element stored in the index
-
-Read-only properties of `hnswlib.Index` class:
-
-* `space` - name of the space (can be one of "l2", "ip", or "cosine"). 
-
-* `dim`   - dimensionality of the space. 
-
-* `M` - parameter that defines the maximum number of outgoing connections in the graph. 
-
-* `ef_construction` - parameter that controls speed/accuracy trade-off during the index construction. 
-
-* `max_elements` - current capacity of the index. Equivalent to `p.get_max_elements()`. 
-
-* `element_count` - number of items in the index. Equivalent to `p.get_current_count()`. 
-
-Properties of `hnswlib.Index` that support reading and writing:
-
-* `ef` - parameter controlling query time/accuracy trade-off.
-
-* `num_threads` - default number of threads to use in `add_items` or `knn_query`. Note that calling `p.set_num_threads(3)` is equivalent to `p.num_threads=3`.
-
-  
-        
-  
-#### Python bindings examples
-[See more examples here](examples/python/EXAMPLES.md):
-* Creating index, inserting elements, searching, serialization/deserialization
-* Filtering during the search with a boolean function
-* Deleting the elements and reusing the memory of the deleted elements for newly added elements
-
-An example of creating index, inserting elements, searching and pickle serialization:
-```python
-import hnswlib
-import numpy as np
-import pickle
-
-dim = 128
-num_elements = 10000
-
-# Generating sample data
-data = np.float32(np.random.random((num_elements, dim)))
-ids = np.arange(num_elements)
-
-# Declaring index
-p = hnswlib.Index(space = 'l2', dim = dim) # possible options are l2, cosine or ip
-
-# Initializing index - the maximum number of elements should be known beforehand
-p.init_index(max_elements = num_elements, ef_construction = 200, M = 16)
-
-# Element insertion (can be called several times):
-p.add_items(data, ids)
-
-# Controlling the recall by setting ef:
-p.set_ef(50) # ef should always be > k
-
-# Query dataset, k - number of the closest elements (returns 2 numpy arrays)
-labels, distances = p.knn_query(data, k = 1)
-
-# Index objects support pickling
-# WARNING: serialization via pickle.dumps(p) or p.__getstate__() is NOT thread-safe with p.add_items method!
-# Note: ef parameter is included in serialization; random number generator is initialized with random_seed on Index load
-p_copy = pickle.loads(pickle.dumps(p)) # creates a copy of index p using pickle round-trip
-
-### Index parameters are exposed as class properties:
-print(f"Parameters passed to constructor:  space={p_copy.space}, dim={p_copy.dim}") 
-print(f"Index construction: M={p_copy.M}, ef_construction={p_copy.ef_construction}")
-print(f"Index size is {p_copy.element_count} and index capacity is {p_copy.max_elements}")
-print(f"Search speed/quality trade-off parameter: ef={p_copy.ef}")
-```
-
-An example with updates after serialization/deserialization:
-```python
-import hnswlib
-import numpy as np
-
-dim = 16
-num_elements = 10000
-
-# Generating sample data
-data = np.float32(np.random.random((num_elements, dim)))
-
-# We split the data in two batches:
-data1 = data[:num_elements // 2]
-data2 = data[num_elements // 2:]
-
-# Declaring index
-p = hnswlib.Index(space='l2', dim=dim)  # possible options are l2, cosine or ip
-
-# Initializing index
-# max_elements - the maximum number of elements (capacity). Will throw an exception if exceeded
-# during insertion of an element.
-# The capacity can be increased by saving/loading the index, see below.
-#
-# ef_construction - controls index search speed/build speed tradeoff
-#
-# M - is tightly connected with internal dimensionality of the data. Strongly affects memory consumption (~M)
-# Higher M leads to higher accuracy/run_time at fixed ef/efConstruction
-
-p.init_index(max_elements=num_elements//2, ef_construction=100, M=16)
-
-# Controlling the recall by setting ef:
-# higher ef leads to better accuracy, but slower search
-p.set_ef(10)
-
-# Set number of threads used during batch search/construction
-# By default using all available cores
-p.set_num_threads(4)
-
-print("Adding first batch of %d elements" % (len(data1)))
-p.add_items(data1)
-
-# Query the elements for themselves and measure recall:
-labels, distances = p.knn_query(data1, k=1)
-print("Recall for the first batch:", np.mean(labels.reshape(-1) == np.arange(len(data1))), "\n")
-
-# Serializing and deleting the index:
-index_path='first_half.bin'
-print("Saving index to '%s'" % index_path)
-p.save_index("first_half.bin")
-del p
-
-# Re-initializing, loading the index
-p = hnswlib.Index(space='l2', dim=dim)  # the space can be changed - keeps the data, alters the distance function.
-
-print("\nLoading index from 'first_half.bin'\n")
-
-# Increase the total capacity (max_elements), so that it will handle the new data
-p.load_index("first_half.bin", max_elements = num_elements)
-
-print("Adding the second batch of %d elements" % (len(data2)))
-p.add_items(data2)
-
-# Query the elements for themselves and measure recall:
-labels, distances = p.knn_query(data, k=1)
-print("Recall for two batches:", np.mean(labels.reshape(-1) == np.arange(len(data))), "\n")
-```
-
-#### C++ examples
-[See examples here](examples/cpp/EXAMPLES.md):
-* creating index, inserting elements, searching, serialization/deserialization
-* filtering during the search with a boolean function
-* deleting the elements and reusing the memory of the deleted elements for newly added elements
-* multithreaded usage
-* multivector search
-* epsilon search
-
-
-### Bindings installation
-
-You can install from sources:
-```bash
-apt-get install -y python-setuptools python-pip
-git clone https://github.com/nmslib/hnswlib.git
-cd hnswlib
-pip install .
-```
-
-or you can install via pip:
-`pip install hnswlib`
-
-
-### For developers 
-Contributions are highly welcome!
-
-Please make pull requests against the `develop` branch.
-
-When making changes please run tests (and please add a test to `tests/python` in case there is new functionality):
-```bash
-python -m unittest discover --start-directory tests/python --pattern "bindings_test*.py"
-```
-
-
-### Other implementations
-* Non-metric space library (nmslib) - main library(python, C++), supports exotic distances: https://github.com/nmslib/nmslib
-* Faiss library by facebook, uses own HNSW  implementation for coarse quantization (python, C++):
-https://github.com/facebookresearch/faiss
-* Code for the paper 
-["Revisiting the Inverted Indices for Billion-Scale Approximate Nearest Neighbors"](https://arxiv.org/abs/1802.02422) 
-(current state-of-the-art in compressed indexes, C++):
-https://github.com/dbaranchuk/ivf-hnsw
-* Amazon PECOS https://github.com/amzn/pecos 
-* TOROS N2 (python, C++): https://github.com/kakao/n2 
-* Online HNSW (C++): https://github.com/andrusha97/online-hnsw) 
-* Go implementation: https://github.com/Bithack/go-hnsw
-* Python implementation (as a part of the clustering code by by Matteo Dell'Amico): https://github.com/matteodellamico/flexible-clustering
-* Julia implmentation https://github.com/JuliaNeighbors/HNSW.jl
-* Java implementation: https://github.com/jelmerk/hnswlib
-* Java bindings using Java Native Access: https://github.com/stepstone-tech/hnswlib-jna
-* .Net implementation: https://github.com/curiosity-ai/hnsw-sharp
-* CUDA implementation: https://github.com/js1010/cuhnsw
-* Rust implementation https://github.com/rust-cv/hnsw
-* Rust implementation for memory and thread safety purposes and There is  A Trait to enable the user to implement its own distances. It takes as data slices of types T satisfying T:Serialize+Clone+Send+Sync.: https://github.com/jean-pierreBoth/hnswlib-rs
-
-### 200M SIFT test reproduction 
-To download and extract the bigann dataset (from root directory):
-```bash
-python tests/cpp/download_bigann.py
-```
-To compile:
-```bash
-mkdir build
-cd build
-cmake ..
-make all
-```
-
-To run the test on 200M SIFT subset:
-```bash
-./main
-```
-
-The size of the BigANN subset (in millions) is controlled by the variable **subset_size_millions** hardcoded in **sift_1b.cpp**.
-
-### Updates test
-To generate testing data (from root directory):
-```bash
-cd tests/cpp
-python update_gen_data.py
-```
-To compile (from root directory):
-```bash
-mkdir build
-cd build
-cmake ..
-make 
-```
-To run test **without** updates (from `build` directory)
-```bash
-./test_updates
-```
-
-To run test **with** updates (from `build` directory)
-```bash
-./test_updates update
-```
-
-### HNSW example demos
-
-- Visual search engine for 1M amazon products (MXNet + HNSW): [website](https://thomasdelteil.github.io/VisualSearch_MXNet/), [code](https://github.com/ThomasDelteil/VisualSearch_MXNet), demo by [@ThomasDelteil](https://github.com/ThomasDelteil)
-
-### References
-HNSW paper:
-```
-@article{malkov2018efficient,
-  title={Efficient and robust approximate nearest neighbor search using hierarchical navigable small world graphs},
-  author={Malkov, Yu A and Yashunin, Dmitry A},
-  journal={IEEE transactions on pattern analysis and machine intelligence},
-  volume={42},
-  number={4},
-  pages={824--836},
-  year={2018},
-  publisher={IEEE}
+# HNSWlib in Schmate
+
+This directory contains Schmate's **extended C++ HNSWlib fork**, based on
+[nmslib/hnswlib](https://github.com/nmslib/hnswlib). HNSW (Hierarchical
+Navigable Small World) supplies approximate nearest-neighbor graph search.
+Schmate adds quantized spaces, multiple vector representations, search
+extensions and an application-facing persistent index layer.
+
+**This is not the upstream Python-package README.** The old `pip install
+hnswlib`, `hnswlib.Index` and NumPy examples describe the upstream bindings,
+not Schmate's supported C++ integration. For upstream APIs, releases and
+installation instructions, see
+[nmslib/hnswlib](https://github.com/nmslib/hnswlib). The Schmate repository
+builds its integrated code with **C++20**.
+
+See also the [project README](../../README.md) and [license](LICENSE).
+
+## Where the pieces live
+
+| Layer | Implementation | Responsibility |
+| --- | --- | --- |
+| HNSW graph | [`hnswalg.h`](hnswalg.h), [`hnswlib.h`](hnswlib.h) | Graph construction, approximate kNN search, updates, deletions, filters and search stop conditions |
+| Floating-point spaces | [`space_ip.h`](space_ip.h), [`space_l2.h`](space_l2.h), [`space_l1.h`](space_l1.h) | Native vector distances |
+| Quantized IP/cosine | [`space_quantized_ip.h`](space_quantized_ip.h) | Packed inner products, binary/ternary and higher-level quantizers |
+| Quantized L2 | [`space_quantized.h`](space_quantized.h) | Packed squared-L2 distances and quantizers |
+| Vector encoding | [`int_storage.h`](int_storage.h), [`quantized.h`](quantized.h) | `StorageType`, `QuantMode`, `OptBinMode`, encoding and decoding |
+| Schmate index facade | [`UnifiedIndex`](../unified_hnsw.hpp), [implementation](../../src/unified_hnsw.cpp) | Selects graph/space, persistence, search results and optional rescoring |
+| Original vectors for rescoring | [`LSMVectorStorage`](../LSMVectorStorage.h) | Optional FP32 originals, including memory-mapped storage |
+| Text/model integration | [`BertIndex`](../BertIndex.hpp), [`sbert_search`](../../src/main.cpp) | Sentence embeddings, search sessions and passage retrieval |
+
+The HNSW graph itself is separate from the Schmate `.hix` wrapper, the
+GGUF model reader and the original-text/offset stores.
+
+## Three different choices: model, storage, quantizer
+
+Do **not** conflate the precision of GGUF **model weights** with the
+representation of **embedding vectors** in HNSW.
+
+1. **GGUF weights:** inference may use Q2, Q3, Q4, Q5, Q6, Q8 or floating-point
+   weights. The embedder still returns floating-point embedding components.
+2. **`StorageType`:** the on-graph representation, such as `INT5`, `INT6`,
+   `INT8`, `FP16` or `FLOAT32`.
+3. **`QuantMode` + `OptBinMode`:** whether Schmate uses fixed-format `PASS`
+   encoding or a further quantizer (binary, ternary, trained INT4/INT8, etc.),
+   and the optimization strategy used by that quantizer.
+
+The standalone `sbert_search` utility **defaults newly created indexes**
+to the corresponding low-bit **PASS storage class** for non-F32 GGUF models;
+for example, Q5_K weights → INT5 vectors and Q6_K weights → INT6 vectors.
+This is a **default for new standalone indexes**, not a mathematical claim
+that the tensor format and vector format are identical. An existing HIX's
+saved representation takes precedence, and switching models/indexes never
+silently rebuilds its graph. See
+[model-aware standalone sessions](../../docs/sbert_search_models.md).
+
+For full-precision models, an ordinary FP32 graph or a separately chosen
+RaBitQ graph with original-vector rescoring are distinct options. Schmate
+does not impose a universal INT8/FP32 bucket, nor require one particular
+bit width or quantizer.
+
+## Fixed-format PASS vector storage
+
+`PASS` stores the chosen vector representation directly in the HNSW graph,
+without running a separate trainable quantizer. For integer PASS, normalized
+floating-point embeddings are **encoded into signed fixed-point components**;
+they are not GGUF's block-quantized tensor bytes.
+
+The table shows only the **payload** for a 384-dimensional vector, excluding
+graph links, index metadata, padding and any optional original FP32 vectors:
+
+| PASS storage | Payload at 384D | Encoding / current status |
+| --- | ---: | --- |
+| `INT2` | 96 B | Signed, scaled, 2-bit packed |
+| `INT3` | 144 B | Signed, scaled, 3-bit packed |
+| `INT4` | 192 B | Signed nibbles; original 64× scale retained |
+| `INT5` | 240 B | Signed, scaled, 5-bit packed |
+| `INT6` | 288 B | Signed, scaled, 6-bit packed |
+| `INT8` | 384 B | Signed bytes, 127× scale |
+| `FP16` | 768 B | Half-precision floating values |
+| `BF16` | 768 B | Brain floating-point values |
+| `FLOAT32` | 1,536 B | Ordinary full-precision vectors |
+
+Signed INT2/3/5/6 use two's-complement packed values and a
+dimension-dependent fixed scale; INT4 and INT8 retain their established
+codecs. The low-bit factors are *heuristics for unit-normalized embeddings*,
+not promises of equal precision or equal recall at different bit widths.
+See [signed low-bit PASS and HIX v3](../../docs/LowBitPassStorage.md).
+
+`BIN1` (1-bit) is also a storage/quantization option, but is **not** a
+signed-integer PASS score-calibration case. `QuantMode::INT158` is ternary
+quantization and is **not** synonymous with signed `StorageType::INT2` PASS.
+
+Other names, including `FP4` and `INT16`, exist in the storage enum. An
+enum entry alone is **not** a guarantee that every packer, space, distance
+and persistence combination has the same tested behavior as the PASS
+formats above. `INT32`, `INT64` and `FLOAT64` are explicitly marked
+unsupported in `int_storage.h`.
+
+### Distances and query energy
+
+- **Floating-point IP and L2:** use the decoded floating-point values;
+  cosine requests normalize input vectors.
+- **Signed integer IP/cosine PASS:** insertion and traversal use a fixed
+  native denominator. On returning results, Schmate calibrates by the
+  *query's* packed energy: `distance = 1 - dot(q, x) / dot(q, q)`.
+  This preserves graph ranking; it is **not** full cosine normalization
+  because candidate energy is not in the denominator.
+- A zero-energy integer query has neutral returned distance `1` (the
+  public score is `0.5`), rather than division by zero.
+- **Signed integer L2 PASS:** uses the actual stored bit width and returns
+  squared distances in the dequantized embedding units.
+
+See [query-energy calibration](../../docs/QueryEnergy.md) and
+[floating-point PASS distances](../../docs/FloatingPassThrough.md).
+Score thresholds and retrieval quality must be validated for the chosen
+model, corpus, metric and codec.
+
+## Other quantization and rescoring paths
+
+The quantizer layer includes `BIN1`, `INT158`, `INT4` and `INT8`
+modes; `OptBinMode` includes `STANDARD`, `BETTER`, `CENTROID`,
+`ROTATIONAL`, `RABITQ` and `RABITQ_EXTENDED`. These are **different
+strategies**, not alternative spellings for a low-bit PASS format.
+
+The current Schmate `RaBitQ` modes use a binary HNSW code plus a small
+FP32 residual for selected dimensions. At 384 dimensions, the regular
+mode's binary-plus-residual payload is approximately **112 bytes**;
+the extended mode is approximately **304 bytes**, before graph links.
+These are storage-layout figures, **not quality or latency guarantees**.
+
+For a **non-PASS** quantized index, `UnifiedIndex` can optionally keep
+original FP32 vectors in `LSMVectorStorage`, including memory-mapped
+storage. With rescoring enabled and **requested by the search call**,
+the index fetches additional approximate candidates and reranks them using
+those originals. For example, the closer-first overload accepts
+`use_rescoring = true`. Merely storing original vectors does not mean
+every kNN call automatically reranks.
+
+**PASS deliberately bypasses this FP32-rescoring path.** A Q6_K model
+using INT6 PASS is distinct from a full-precision model using
+binary/RaBitQ approximate search plus FP32 rescoring.
+
+Historical M1 benchmarks and blanket recommendations such as
+“always use RaBitQ” are not a current performance contract. Rebenchmark
+against an FP32 reference and a representative corpus before choosing a
+storage/quantization tradeoff.
+
+## Schmate HIX persistence: version 3
+
+The application-facing `UnifiedIndex` saves a **HIX header** followed by
+its index data. The header records the model identifier, embedding
+dimensions, metric, vector storage type, quantization/optimization mode,
+rescoring configuration, Matryoshka dimension and graph settings.
+
+- The **magic** identifies the format family.
+- The **version** distinguishes incompatible layouts/codecs. It is
+  currently **3**.
+- A mismatched model, dimension, metric or representation is rejected
+  before adopting the graph.
+- A v2 file is rejected with
+  `Obsolete format index file: re-index!`.
+
+The v3 change fixes low-bit signed encodings and PASS distance semantics.
+**Rebuild old HIX indexes from the original source corpus** before using
+the current binary; this applies even to FP32 HIX files, because the
+version is part of every HIX header. There is intentionally no implicit
+migration and no requirement to preserve broken encodings.
+
+A saved model **identifier is not a cryptographic weight/tokenizer
+fingerprint**. Selecting the correct GGUF variant still matters.
+See [HIX/model session behavior](../../docs/sbert_search_models.md).
+This HIX version is the Schmate wrapper; it should not be confused with
+upstream HNSWlib's own standalone serialization format.
+
+## Minimal C++ example
+
+This uses a normalized input vector with **INT6 PASS** and an IP graph.
+`UnifiedIndex` takes original `float` vectors and handles packing:
+
+```cpp
+#include "unified_hnsw.hpp"
+#include <cmath>
+#include <vector>
+
+using namespace hnswlib;
+
+int main() {
+    constexpr size_t dim = 384;
+    std::vector<float> embedding(dim);
+    for (size_t i = 0; i < dim; ++i)
+        embedding[i] = std::sin(0.13 * double(i + 1));
+    normalize_l2(embedding.data(), dim);
+
+    UnifiedIndexMeta meta(dim, 1000, Metric::IP,
+                          QuantMode::NONE, OptBinMode::PASS,
+                          StorageType::INT6, false, 16, 200);
+    meta.storage_mode_ = VectorStorageMode::DISABLED; // No FP32 rescoring
+
+    UnifiedIndex index(meta);
+    index.addPoint(embedding.data(), 42);
+    index.setEf(64);
+    auto hits = index.searchKnnCloserFirst(embedding.data(), 5, false);
+    index.saveIndex("example.hix"); // HIX v3
+
+    return hits.empty() ? 1 : 0;
 }
 ```
 
-The update algorithm supported in this repository is to be published in "Dynamic Updates For HNSW, Hierarchical Navigable Small World Graphs" US Patent 15/929,802 by Apoorv Sharma, Abhishek Tayal and Yury Malkov.
+The snippet illustrates the API, not a standalone one-file build: the
+`UnifiedIndex` implementation links against Schmate's core library.
+For end-to-end text and model selection, use `BertIndex` or `sbert_search`.
+
+## Build and regression checks
+
+The top-level CMake configuration integrates the fork with the
+`bert.cpp`/GGML backend. The focused HNSW/vector checks can run without
+loading a model:
+
+```sh
+# From the repository root
+SANITIZE=address bash tests/run_energy_tests.sh
+
+# Full backend-linked persistence and model/session tests
+cmake -S . -B build -DSCHMATE_BUILD_ENERGY_TESTS=ON
+cmake --build build --target vector_persistence_test standalone_sessions_test -j 4
+ctest --test-dir build -R '^(vector_persistence|standalone_sessions)$' --output-on-failure
+```
+
+The standalone runner checks native and legacy header layouts, energy,
+Q8 PASS, low-bit PASS, floating-point PASS and SIMD/scalar parity.
+The `vector_persistence` CTest exercises FP32 original-vector storage
+and rescoring as well as graph persistence.
+
+This project retains HNSWlib's algorithmic basis and license; see
+[nmslib/hnswlib](https://github.com/nmslib/hnswlib), the local
+[LICENSE](LICENSE), and the original
+[HNSW paper](https://arxiv.org/abs/1603.09320).
