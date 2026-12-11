@@ -286,6 +286,23 @@ int main() {
     require(schmate_cli::gguf_weight_storage(
                 "all-MiniLM-L6-v2-Q6_K.gguf", GGML_TYPE::GGUF) == StorageType::INT6,
             "Q6 GGUF fixture did not decode as INT6");
+    // Regression: the former standalone CLI used GGUF quantization as its
+    // default vector-storage choice when creating an index. The new session
+    // path must preserve that policy for virgin indexes, but never retroactively
+    // reinterpret an FP32 HIX made before this correction.
+    const auto new_minilm = schmate_cli::config_for_index(
+        defaults, std::nullopt, "all-MiniLM-L6-v2-Q6_K.gguf");
+    require(new_minilm.storage_type() == StorageType::INT6 &&
+            new_minilm.mode() == OptBinMode::PASS &&
+            new_minilm.quantization() == QuantMode::NONE &&
+            new_minilm.specification.use_storage_,
+            "virgin MiniLM Q6 GGUF failed to select legacy INT6 PASS storage");
+    const auto existing_minilm = schmate_cli::config_for_index(
+        defaults, minilm_saved, "all-MiniLM-L6-v2-Q6_K.gguf");
+    require(existing_minilm.storage_type() == StorageType::FLOAT32 &&
+            existing_minilm.quantization() == QuantMode::NONE &&
+            !existing_minilm.specification.use_storage_,
+            "existing MiniLM FP32 HIX was incorrectly reinterpreted as INT6");
     const auto chosen = schmate_cli::locate_model(
         "all-MiniLM-L6-v2", ".", minilm_saved->storage_type_,
         "all-MiniLM-L6-v2-Q6_K.gguf");
