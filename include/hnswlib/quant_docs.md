@@ -143,9 +143,29 @@ space->flush_centroid_buffer();  // Retrain after batch
 
 ---
 
-## Performance Comparison
+## Performance Comparison (historical synthetic data)
 
-Based on 384-dimensional normalized vectors with 10 clusters, 50K vectors:
+These archived measurements came from **synthetic clustered vector
+distributions**, not real sentence embeddings or relevance judgments.
+The historical C++ driver
+[`tests/quantization_benchmark25b.cpp`](../../tests/quantization_benchmark25b.cpp)
+generates 10 random cluster centers, adds Gaussian noise and L2-normalizes
+the vectors. It chooses each query **from the indexed corpus** and computes
+ground-truth neighbors **using the evaluated quantizer's own distance**, not
+exact FP32 neighbors. Thus its recall measures HNSW agreement with that
+quantizer's brute-force ranking, **not** loss of semantic recall relative
+to FP32 or a labeled retrieval corpus.
+
+This table is an older **50K-vector synthetic run**, while
+`quantization_benchmark25b.cpp` currently specifies **10K vectors**,
+1K in-corpus queries and different HNSW parameters. It is not a
+reproducible output of that source as currently checked in. Moreover, the
+driver still invokes an obsolete `SpaceQuantized` constructor, so it
+requires an API update before it can compile against current Schmate.
+The memory figures refer to packed vector payloads, **not** total HNSW
+resident memory; timings and rankings should not be used as current
+recommendations.
+
 
 | Mode | Build (ms) | Query (ms) | Recall | Memory (KB) | Recommendation |
 |------|-----------|-----------|--------|-------------|----------------|
