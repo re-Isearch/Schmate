@@ -285,7 +285,7 @@ friend class UnifiedIndex;
 
     bool load(std::ifstream &input) {
         if (!input.good()) return false;
-        static_assert(sizeof(bool) == 1, "HIX v2 serializes one-byte booleans");
+        static_assert(sizeof(bool) == 1, "HIX serializes one-byte booleans");
         const auto read_boolean = [&](bool& output, const char* field) {
             uint8_t byte = 0;
             if (!input.read(reinterpret_cast<char*>(&byte), sizeof(byte)))
@@ -350,7 +350,7 @@ friend class UnifiedIndex;
 
 private:
     inline static constexpr uint32_t magic_  = sizeof(size_t) == sizeof(uint64_t) ?  0x484E5357 : 0x57534E48;
-    inline static constexpr uint8_t version_ = 2;
+    inline static constexpr uint8_t version_ = 3;
 };
 
 
