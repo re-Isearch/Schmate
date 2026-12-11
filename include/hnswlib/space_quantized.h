@@ -71,6 +71,7 @@ public:
     QuantMode qmode;
     OptBinMode bin_mode;
     size_t bytes_per_vector = 0;
+    double inv_pass_scale_sq_ = 1.0; // Precomputed: distance is a hot HNSW path.
 
     std::vector<T> thresholds;
     std::vector<T> scale, minval, scale_sq;
@@ -106,6 +107,18 @@ public:
         : dim(dim_), storage_type(storage_type_), bin_mode(bin_mode_), qmode(qmode_),
           count_(0), buffer_capacity_(buffer_capacity), buffer_count_(0) {
         assert(dim>0);
+
+        switch (storage_type) {
+            case StorageType::INT2: case StorageType::INT3:
+            case StorageType::INT4: case StorageType::INT5:
+            case StorageType::INT6: case StorageType::INT8: {
+                const int bits = static_cast<int>(IntStorage::bits_per_element(storage_type));
+                const double scale = IntStorage::signed_scale(bits, dim);
+                inv_pass_scale_sq_ = 1.0 / (scale * scale);
+                break;
+            }
+            default: break;
+        }
 
         use_rotation_  = (bin_mode_ == OptBinMode::ROTATIONAL);
         use_rabitq_    = (bin_mode_ == OptBinMode::RABITQ || bin_mode_ == OptBinMode::RABITQ_EXTENDED);
@@ -703,8 +716,7 @@ private:
               case StorageType::INT2: case StorageType::INT3:
               case StorageType::INT4: case StorageType::INT5:
               case StorageType::INT6: case StorageType::INT8: {
-                  const double scale = IntStorage::signed_scale(bits, dim);
-                  return static_cast<float>(double(coded_l2) / (scale * scale));
+                  return static_cast<float>(double(coded_l2) * inv_pass_scale_sq_);
               }
               default:
                   return coded_l2;
