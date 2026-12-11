@@ -227,6 +227,18 @@ int main() {
                 "bge-large-en-v1.5-q8_0.gguf", GGML_TYPE::GGUF) ==
                 StorageType::INT8,
             "GGUF Q8 metadata did not decode as INT8");
+    // An explicit GGUF override must not bypass legacy HIX variant identity.
+    schmate_cli::require_explicit_model_variant(
+        "bge-large-en-v1.5-q8_0.gguf", GGML_TYPE::GGUF, *read);
+    bool wrong_variant_rejected = false;
+    try {
+        schmate_cli::require_explicit_model_variant(
+            "bge-large-en-v1.5-q4_k_m.gguf", GGML_TYPE::GGUF, *read);
+    } catch (const std::runtime_error&) {
+        wrong_variant_rejected = true;
+    }
+    require(wrong_variant_rejected,
+            "explicit Q4 GGUF bypassed saved HIX INT8 representation");
     rejected = false;
     try {
         (void)schmate_cli::locate_model("bge-large-en-v1.5", ".");
