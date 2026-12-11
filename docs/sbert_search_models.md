@@ -35,7 +35,10 @@ file (INT8). It does not confuse Q4_K_M (INT4) with that index or rewrite
 stored HIX settings. If multiple files share the same saved storage class, or
 none matches, sbert_search refuses to guess. A user can choose a specific
 file using use <index-name> --model <GGUF-path>; the HIX model ID and dimensions
-must still match. Model IDs and storage class are not weight fingerprints.
+must still match. Since legacy standalone indexes set HIX storage from GGUF
+quantization, explicit overrides also check the selected GGUF quantization
+against that saved storage. No index file is rebuilt or rewritten on mismatch.
+Model IDs and storage class are not weight fingerprints.
 
 The use command reads the HIX and first calls the existing find_model()
 resolver, which consults **HFModelMap / the compiled models.bin hash table**.
