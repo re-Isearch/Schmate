@@ -254,6 +254,9 @@ When building IB (re-Isearch) make sure that the VECTOR_INDEX is defined..
 Quantization sizes:
 - NONE, BIN1, INT158, INT4, INT8, INT16, FP16, BF16
 
+PASS-only storage supports:
+- BIN1, INT2, INT3, INT4, FP4, INT5, INT6, INT8, INT16, FP16, BF16, FLOAT32, FP8_E4M3 (OCP E4M3FN, one byte/dimension)
+
 Quantization Algorithms:
 - PASS, STANDARD, BETTER, CENTROID, ROTATIONAL, RABITQ, RABITQ_EXTENDED and MRLQ (in development)
 
@@ -279,7 +282,7 @@ MRLQ is a special case: Matryoshka Representation Learning (MRL) is a technique 
 Notice the algorithm "PASS". It means "pass-through". Instead of using a quantization algorithm its function is to handle pre-quantized models and using optimized packing algorithms. A 1024d INT4 (4-bit INT) model gets packed into 1/8 of the space:
 512 bytes versus 4096.  This 8:1 compression ratio, for example, allows you to store 8 million vectors in the same 4GB of RAM that would normally hold only 1 million of the same INT4 vectors padded to FP32
 
-For pass-through we support the following storage sizes: BIN1, INT2, INT3, INT4, INT5, INT6, INT8, INT16 INT32, FP16, BF16 and, of course, FLOAT32.  As with our quantization algorithms, the packing code uses SIMD (AVX, NEON, SVE)  whenever beneficial.
+For pass-through we support the following storage sizes: BIN1, INT2, INT3, INT4, INT5, INT6, INT8, FP8_E4M3, INT16 INT32, FP16, BF16 and, of course, FLOAT32.  As with our quantization algorithms, the packing code uses SIMD (AVX, NEON, SVE)  whenever beneficial.
 
 Storage Efficiency: The Power of Packing
 

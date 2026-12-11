@@ -3,6 +3,8 @@
 #include "IO.hpp"
 #include "Logger.hpp"
 #include <thread>
+#include <algorithm>
+#include <cctype>
 
 
 #ifndef WINDOWS
@@ -133,6 +135,7 @@ std::string storage_type_to_string(StorageType type)
     case StorageType::BF16:    return "BF16";   // 16-bit float
     case StorageType::FLOAT32: return "FP32";   // 32-bit float
     case StorageType::FLOAT64: return "FP64";   // 64-bit float
+    case StorageType::FP8_E4M3: return "FP8_E4M3"; // OCP FP8 PASS storage
    }
    // NOT REACHED
    return "";
@@ -212,6 +215,14 @@ inline int parse_storage_bits(const std::string& str) {
 
 StorageType string_to_storage_type(const std::string& s)
 {
+   // FP8 E4M3 is a floating format; never route it through the INT8 fallback.
+   std::string upper = s;
+   std::transform(upper.begin(), upper.end(), upper.begin(),
+                  [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+   if (upper == "FP8" || upper == "FP8_E4M3" || upper == "F8_E4M3")
+       return StorageType::FP8_E4M3;
+   if (upper.rfind("FP8", 0) == 0 || upper.rfind("F8_", 0) == 0)
+       throw std::invalid_argument("Unsupported FP8 format: " + s);
    int bits = parse_storage_bits(s);
    // FP16 or FP32?
    if (s.at(0) == 'F' && bits >= 16) {
