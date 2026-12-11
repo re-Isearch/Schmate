@@ -141,7 +141,7 @@ using INT6 PASS is distinct from a full-precision model using
 binary/RaBitQ approximate search plus FP32 rescoring.
 
 Historical M1 benchmarks and blanket recommendations such as
-“always use RaBitQ” are not a current performance contract. Rebenchmark
+“always use RaBitQ” are not a current performance contract. Re-benchmark
 against an FP32 reference and a representative corpus before choosing a
 storage/quantization tradeoff.
 
