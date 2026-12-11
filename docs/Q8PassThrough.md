@@ -72,8 +72,11 @@ save/reload at 768 and 1024 dimensions. A candidate with twice the query's coded
 magnitude verifies that query-energy calibration is preserved rather than
 replaced by full cosine. Q4, FP16, and FP32 checks guard their byte formats.
 
-`bash tests/run_energy_tests.sh` also runs the Q8 regression alongside the
-October energy, persistence, and header-layout checks. These tests compile
+`bash tests/run_energy_tests.sh` runs the Q8 regression alongside the energy,
+low-bit PASS, floating-point, and header-layout checks. These tests compile
 normally with native headers and SIMD dispatch; no forced standard headers or
-disabled SIMD are required. The INT8 packer itself uses the shared scalar path,
+disabled SIMD are required. The broader `vector_persistence` regression
+requires `BertIndex` and the GGML backend, and runs through the separate
+CMake-linked `vector_persistence_test` target (instructions printed by the
+standalone runner). The INT8 packer itself uses the shared scalar path,
 including on Apple Silicon; the dormant unsigned INT8 SIMD helpers are unused.
