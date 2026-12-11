@@ -19,38 +19,42 @@ This library provides multiple quantization schemes to compress high-dimensional
 
 ## Quantization Modes (QuantMode)
 
-These determine how many bits are used per dimension to represent vectors.
+The following examples compare **stored vector payload bytes** with a 32-bit
+floating-point baseline: a 384D FP32 vector uses **384 × 4 = 1,536 bytes**.
+Ratios exclude HNSW links, allocation/alignment overhead, metadata and any
+original FP32 vectors retained for rescoring. These historical quantizer
+modes should not be confused with the current signed integer **PASS** codecs.
 
 ### BIN1 (1-bit Binary)
 - **Encoding**: Each dimension becomes 1 bit (0 or 1)
-- **Storage**: dim/8 bytes per vector
+- **Storage**: ceil(dim/8) bytes per vector
 - **Distance**: Hamming distance (count of differing bits)
 - **Use case**: Maximum compression when memory is critical
 - **Trade-off**: Lowest accuracy, fastest computation
 
-**Example (384 dims)**: 384 bits = 48 bytes (8× compression vs float32)
+**Example (384 dims)**: 384 bits = 48 bytes (**32× compression vs FP32**)
 
 ---
 
 ### INT158 (1.58-bit Ternary)
 - **Encoding**: Each dimension becomes one of 3 values: {-1, 0, +1}
-- **Storage**: 2 bits per dimension (dim/4 bytes)
+- **Storage**: 2 bits per dimension (ceil(dim/4) bytes). "1.58" refers to the theoretical log₂(3) bits per ternary symbol, not the physical bit packing.
 - **Distance**: Squared differences of ternary values
 - **Use case**: Better than binary while still very compact
 - **Trade-off**: Moderate accuracy, good compression
 
-**Example (384 dims)**: 768 bits = 96 bytes (4× compression)
+**Example (384 dims)**: 768 bits = 96 bytes (**16× compression vs FP32**)
 
 ---
 
 ### INT4 (4-bit Integer)
 - **Encoding**: Each dimension becomes 0-15 integer
-- **Storage**: dim/2 bytes per vector (2 values packed per byte)
+- **Storage**: ceil(dim/2) bytes per vector (2 values packed per byte)
 - **Distance**: Sum of squared integer differences
 - **Use case**: Good balance of accuracy and compression
 - **Trade-off**: High accuracy (~99%), moderate compression
 
-**Example (384 dims)**: 1536 bits = 192 bytes (2× compression)
+**Example (384 dims)**: 1,536 bits = 192 bytes (**8× compression vs FP32**)
 
 ---
 
@@ -61,7 +65,7 @@ These determine how many bits are used per dimension to represent vectors.
 - **Use case**: Near-perfect accuracy with 4× memory savings
 - **Trade-off**: Best accuracy (~99%), least compression of quantized modes
 
-**Example (384 dims)**: 384 bytes (4× compression vs float32)
+**Example (384 dims)**: 3,072 bits = 384 bytes (**4× compression vs FP32**)
 
 ---
 
