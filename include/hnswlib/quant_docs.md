@@ -1,4 +1,15 @@
-# Vector Quantization Documentation
+# Vector Quantization Documentation (historical)
+
+> **Historical quantization notes — not the current Schmate codec contract.**
+> The benchmark figures, unsigned INT4/INT8 descriptions, sample constructor
+> calls and one-size-fits-all recommendations below predate the current
+> **signed PASS** codecs and **HIX v3**. They are retained for historical
+> context, not as implementation instructions or performance guarantees.
+> Read the [current HNSWlib README](README.md),
+> [low-bit PASS specification](../../docs/LowBitPassStorage.md),
+> [query-energy behavior](../../docs/QueryEnergy.md) and
+> [RaBitQ/original-vector discussion](README.md#other-quantization-and-rescoring-paths)
+> for the current design.
 
 ## Overview
 
