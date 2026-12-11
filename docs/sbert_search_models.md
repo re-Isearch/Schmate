@@ -106,27 +106,13 @@ and controlled cutover. It is not implemented here.
 
 ## Focused checks
 
-With SCHMATE_BUILD_ENERGY_TESTS=ON:
+With `SCHMATE_BUILD_ENERGY_TESTS=ON`:
 
-    cmake --build build --target standalone_sessions_test sbert_search -j 6
-    ctest --test-dir build -R '^(standalone_sessions|model_guards|index_open_safety|test_lowbit_pass)
-
-Then manually test the **shared-library executable**, not only the
-static-library CTests:
-
-1. Open a MiniLM-created index and search.
-2. With both BGE Q4_K_M and Q8_0 GGUFs installed, use a BGE-large HIX whose
-   saved storage is INT8. Confirm it automatically selects Q8_0, reports 1024
-   dimensions, and searches with BGE.
-3. Switch back to MiniLM; confirm it reuses the model when cached.
-4. Attempt use on an index whose GGUF is unavailable. Verify the old
-   selection remains active and no indexed files are changed.
-5. Attempt a structural set change while an index is active. Verify it
-   refuses without scheduling a rebuild.
-
-Because sbert_search links **sbert_shared**, remember to build the
-sbert_search target explicitly after changing the standalone source.
+```sh
+cmake --build build --target standalone_sessions_test sbert_search test_lowbit_pass_test -j 6
+ctest --test-dir build -R '^(standalone_sessions|model_guards|index_open_safety|test_lowbit_pass)
  --output-on-failure
+```
 
 Then manually test the **shared-library executable**, not only the
 static-library CTests:
@@ -136,10 +122,10 @@ static-library CTests:
    saved storage is INT8. Confirm it automatically selects Q8_0, reports 1024
    dimensions, and searches with BGE.
 3. Switch back to MiniLM; confirm it reuses the model when cached.
-4. Attempt use on an index whose GGUF is unavailable. Verify the old
-   selection remains active and no indexed files are changed.
-5. Attempt a structural set change while an index is active. Verify it
+4. Attempt `use` on an index whose GGUF is unavailable. Verify the previous
+   selection remains active and no index files are changed.
+5. Attempt a structural `set` change while an index is active. Verify it
    refuses without scheduling a rebuild.
 
-Because sbert_search links **sbert_shared**, remember to build the
-sbert_search target explicitly after changing the standalone source.
+Because `sbert_search` links **sbert_shared**, build the `sbert_search`
+target explicitly after changing standalone or shared-library source.
