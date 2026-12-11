@@ -32,8 +32,20 @@ compile_header_layout() {
 }
 compile_header_layout canonical
 compile_header_layout legacy -DSCHMATE_TEST_LEGACY_HEADERS_FIRST
-for test_name in vector_energy vector_persistence test_q8_passthrough test_lowbit_pass test_float_passthrough test_simd_storage; do
+# This runner links only the core HNSW objects above. vector_persistence
+# also exercises BertIndex/SBertGGML, whose model and GGML symbols must be
+# linked through the full CMake sbert_core target; see instructions below.
+for test_name in vector_energy test_q8_passthrough test_lowbit_pass test_float_passthrough test_simd_storage; do
     TMPDIR="$test_build" "$cxx" "${flags[@]}" -c "$repo/tests/$test_name.cpp" -o "$test_build/$test_name.o"
     "$cxx" "${flags[@]}" "$test_build/$test_name.o" "${objects[@]}" "$linker_flag" -o "$test_build/$test_name"
     (cd "$test_build" && "./$test_name")
 done
+
+printf '\nStandalone vector tests passed.\n'
+printf 'Not run here: vector_persistence (requires full BertIndex/bert.cpp link).\n'
+printf 'Run it with the existing CMake target:\n'
+printf '  cmake -S "%s" -B "%s/build" -DSCHMATE_BUILD_ENERGY_TESTS=ON\n' "$repo" "$repo"
+printf '  cmake --build "%s/build" --target vector_persistence_test\n' "$repo"
+printf '  ctest --test-dir "%s/build" -R "^vector_persistence$" --output-on-failure\n' "$repo"
+printf 'Note: SANITIZE=address here applies to the standalone tests only;\n'
+printf 'the CMake test uses its own configured compiler/sanitizer flags.\n'
