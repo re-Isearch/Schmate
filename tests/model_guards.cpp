@@ -212,7 +212,7 @@ int main() {
             "header helper read truncated metadata");
 
     auto wrong_version = original_hix;
-    wrong_version[sizeof(uint32_t)] = char(3);
+    wrong_version[sizeof(uint32_t)] = char(2);
     reject_corrupt_header(same, cfg, "wrong-version", wrong_version,
                           "unknown metadata version accepted");
 
