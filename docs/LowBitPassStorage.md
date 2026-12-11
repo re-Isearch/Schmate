@@ -95,13 +95,17 @@ bash tests/run_energy_tests.sh
 
 For full `BertIndex`/`SBertGGML`-linked persistence checks, configure the
 normal CMake suite with `-DSCHMATE_BUILD_ENERGY_TESTS=ON`, build its
-`vector_persistence_test` target, and run `ctest -R '^vector_persistence
-The actual-model validation still needed is to rebuild a fresh MiniLM
-Q6_K → INT6 HIX and repeat the related/unrelated query comparisons that
-previously returned only `0.500000`.
-`.
+`vector_persistence_test` target, and run:
+
+```sh
+ctest --test-dir build -R '^vector_persistence
+ --output-on-failure
+```
+
 The standalone runner prints those commands. `SANITIZE=address` instruments
 the standalone checks only; CMake has its own sanitizer configuration.
-The actual-model validation still needed is to rebuild a fresh MiniLM
-Q6_K → INT6 HIX and repeat the related/unrelated query comparisons that
-previously returned only `0.500000`.
+
+The fresh MiniLM Q6_K → INT6 HIX no longer produced the earlier uniform
+`0.500000` results: the author's real 2016-election queries produced
+differentiated, relevant scores. This checks the original failure mode but
+does not establish general model/bit-width recall.
