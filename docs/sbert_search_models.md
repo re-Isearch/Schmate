@@ -11,6 +11,12 @@ Start sbert_search with a default model or GGUF path, as before:
     ./build/sbert_search /path/to/all-MiniLM-L6-v2.gguf
 
 For an index without an HIX, that model is the default for new embeddings.
+As in the original standalone CLI, **virgin index creation** also derives an
+initial PASS vector-storage type from GGUF weight quantization when that type is
+not F32 (Q6_K GGUF → INT6 HIX; Q8_0 GGUF → INT8 HIX). This is a deliberate
+standalone default, **not** a requirement that embedding-vector storage match
+weight quantization. It does not apply when reopening an existing HIX.
+
 For an index with an existing HIX, its persisted **model identifier** selects
 the model on startup or at the use <index-name> command:
 
@@ -23,7 +29,10 @@ weight quantization are independent.** Some original standalone indexes copied
 GGUF quantization into the HIX vector storage configuration, so the recorded
 storage can sometimes help choose between two same-name GGUF variants. This is
 only a legacy heuristic, **not an invariant**: a MiniLM Q6_K GGUF can produce
-an index whose persisted vector storage is FP32.
+an index whose persisted vector storage is FP32 if it was created with an FP32
+configuration (including by an earlier draft of this PR). Such indexes are valid
+and reopen unchanged; to use the restored INT6 creation policy, create a **new,
+separately named index** rather than silently migrating an existing one.
 
 For example, if default32.hix records model bge-large-en-v1.5 and storage
 INT8, and both of these files are installed:
