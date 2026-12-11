@@ -18,11 +18,12 @@ the model on startup or at the use <index-name> command:
     Switched to index: older-research (model=bge-large-en-v1.5, dim=1024)
 
 The HIX also supplies the index's metric, quantization, optimization mode,
-vector storage, and Matryoshka configuration. **In the general architecture,
-index vector storage and GGUF weight quantization are independent.** The
-original standalone sbert_search did, however, select its index storage from
-GGUF weight quantization on index creation. For its existing indexes, the
-saved storage is therefore also a practical *model-selection hint*.
+vector storage, and Matryoshka configuration. **Index vector storage and GGUF
+weight quantization are independent.** Some original standalone indexes copied
+GGUF quantization into the HIX vector storage configuration, so the recorded
+storage can sometimes help choose between two same-name GGUF variants. This is
+only a legacy heuristic, **not an invariant**: a MiniLM Q6_K GGUF can produce
+an index whose persisted vector storage is FP32.
 
 For example, if default32.hix records model bge-large-en-v1.5 and storage
 INT8, and both of these files are installed:
@@ -32,13 +33,17 @@ INT8, and both of these files are installed:
 
 sbert_search reads GGUF general.file_type and automatically selects the Q8_0
 file (INT8). It does not confuse Q4_K_M (INT4) with that index or rewrite
-stored HIX settings. If multiple files share the same saved storage class, or
-none matches, sbert_search refuses to guess. A user can choose a specific
-file using use <index-name> --model <GGUF-path>; the HIX model ID and dimensions
-must still match. Since legacy standalone indexes set HIX storage from GGUF
-quantization, explicit overrides also check the selected GGUF quantization
-against that saved storage. No index file is rebuilt or rewritten on mismatch.
-Model IDs and storage class are not weight fingerprints.
+stored HIX settings. If zero or multiple files match a non-FP32 hint, or the
+HIX stores FP32 and multiple variants exist, model selection needs more context.
+The GGUF supplied at startup is preferred if its filename matches the HIX model
+identifier; otherwise use the compiled models.bin mapping or an explicit
+use <index-name> --model <GGUF-path> selection.
+
+An explicit choice is validated against the HIX model identity, embedding
+dimensions and saved graph representation, **not** by equating weight and vector
+storage. A cached index already open with another GGUF cannot be silently
+reopened with a different file. No rebuild or HIX rewrite occurs. Model IDs
+and storage class are not full weight fingerprints.
 
 The use command reads the HIX and first calls the existing find_model()
 resolver, which consults **HFModelMap / the compiled models.bin hash table**.
@@ -57,10 +62,11 @@ makes when returning a compiled mapping.
 Model lookup searches the current directory, nearby build/library paths,
 ~/.ib/models, the startup model's directory, directories in GGUF_PATH,
 and the platform's conventional models directory. find_model supports the
-compiled HF model mapping. For ambiguous filename variants, the saved storage
-type breaks ties only where the standalone creation convention applies. The
-model identifier must resolve to a file; merely matching a dimension is not
-enough.
+compiled HF model mapping. For ambiguous filename variants, non-FP32 saved
+storage may break ties as a historical heuristic; it is never a mandatory
+compatibility check. FP32 always describes HIX vector storage rather than
+forcing an F32 GGUF. The model identifier must resolve to a file; merely
+matching a dimension is not enough.
 
 The utility retains a small LRU of index sessions and shared embedder
 instances. Eviction cannot free a model still referenced by an active index.
