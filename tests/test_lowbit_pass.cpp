@@ -212,7 +212,7 @@ static void test_fp32_reference_recall() {
                              bits == 6 ? 0.75 : 0.85;
         if (recall < floor)
             std::cerr << "Low-bit " << bits << " recall@5=" << recall
-                      << " (minimum " << floor << ")\\n";
+                      << " (minimum " << floor << ")\n";
         require(recall >= floor, "low-bit PASS lost FP32-neighbor ranking signal");
     }
 }
