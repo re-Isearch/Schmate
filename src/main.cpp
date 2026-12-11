@@ -13,6 +13,7 @@
 #include "StderrCapture.hpp"
 #include "ParseArgs.hpp"
 #include "SentenceStore.hpp"
+#include "StandaloneIndexSessions.hpp"
 
 #include <unistd.h>
 
@@ -24,7 +25,7 @@ using namespace hnswlib;
 static void print_help() {
     cout <<
     "Commands:\n"
-    "  use <name>\n"
+    "  use <name> [--model <GGUF>] (use HIX model; choose GGUF if ambiguous)\n"
     "  append <sentence>\n"
     "  appendid <sid> <sentence>\n"
     "  ingest <file_path>\n"
@@ -125,10 +126,24 @@ if (it != label_to_entry.end()) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        cerr << "Usage: " << argv[0] << " <sbert.ggml> [--debug] [--metric l2|ip|cos]\n";
+        cerr << "Usage: " << argv[0] << " <default-model-or-GGUF> [--debug] [--metric l2|ip|cos]\n";
         return 1;
     }
-    string model = find_ggml_model(argv[1], "../lib:../bin:lib/:.").first;
+    const std::string default_model = argv[1]; // Used only for virgin indexes.
+    std::string model_search_paths = "../lib:../bin:lib/:.:~/.ib/models";
+    // Expand now: GGUF_PATH may itself contain multiple colon-separated dirs.
+    if (const char* gguf_paths = std::getenv("GGUF_PATH"))
+        model_search_paths += ":" + std::string(gguf_paths);
+    // Also search alongside the command-line default model, so alternate
+    // models stored in that directory can be found by their HIX identifiers.
+    const auto model_directory = std::filesystem::path(default_model).parent_path();
+    if (!model_directory.empty())
+        model_search_paths += ":" + model_directory.string();
+#ifdef __APPLE__
+    model_search_paths += ":/Users/Shared/Models/gguf";
+#elif defined(__linux__)
+    model_search_paths += ":/opt/models/gguf";
+#endif
 
     bool debug = false;
     std::optional<Metric> metric = std::nullopt;
@@ -145,44 +160,27 @@ int main(int argc, char **argv) {
     HnswConfig cfg = loader.load(debug);
     if (metric) cfg.set_metric ( *metric );
 
-    cfg.model_name = model;
+    cfg.model_name = default_model;
 
     Logger::instance().setPrefix(program_name(argv[0]));
     if (cfg.debug) Logger::instance().set_level(LogLevel::DEBUG);  // Show everything
 
     //StderrCapture::instance().start(); // redirect stderr 
 
-   auto q = get_model_quant(model);
-   StorageType storage = q.first;
-   if (storage != StorageType::FLOAT32) {
-//   cerr << "MODEL is " << q.second << "(" << storage_type_to_string(storage) << ")" << endl;
-     cfg.set_storage_type(storage);
-     cfg.set_quantization( QuantMode::NONE);
-   }
-else cerr << "STORAGE = Fp32" << endl;
-
-#if 0
-   cfg.print(); 
-#endif
-
     try {
-        // create embedder first
-        SBertGGML embedder(model);
-        // manager uses references to embedder? our manager takes embedder ref in constructor earlier.
-#if USE_LRUCACHE
-        size_t cache_size = determine_optimal_hnsw_cache_size(cfg, embedder.n_embd);
-	if (cfg.debug) LOG_DEBUG_S() << "Optimal Index Cache Size: " << cache_size;
-        BertIndexManager manager(embedder, cfg, cache_size);
-#else
-        BertIndexManager manager(embedder, cfg);
-#endif
-
-        string current = "default32";
+        schmate_cli::IndexSessions sessions(cfg, default_model, model_search_paths);
+        std::shared_ptr<schmate_cli::IndexSession> active;
+        std::string current;
         try {
-            manager.getOrCreate(current);
+            // Existing default32.hix chooses its own model. Do not silently
+            // reindex it using the command-line default model.
+            active = sessions.open("default32");
+            current = active->index_name;
+            cout << "Opened index " << current << " with GGUF "
+                 << active->model_file << "\n";
         } catch (const std::exception& ex) {
             cerr << "Cannot open default32: " << ex.what() << "\n";
-            current.clear(); // The REPL remains usable; no index is selected.
+            // The REPL remains usable; a different 'use' may succeed.
         }
 
         cout << "Interactive mode. Type 'help' for commands.\n";
@@ -200,22 +198,30 @@ else cerr << "STORAGE = Fp32" << endl;
             if (line == "help") { print_help(); continue; }
 
             if (line == "use") {
-                cerr << "Usage: use <index-name>\n";
+                cerr << "Usage: use <index-name> [--model <GGUF-path>]\n";
                 continue;
             }
             if (line.rfind("use ", 0) == 0) {
-                string requested = line.substr(4);
-                if (requested.empty() ||
-                    requested.find_first_not_of(" \t") == string::npos) {
-                    cerr << "Usage: use <index-name>\n";
+                auto requested = schmate_cli::parse_use_args(line.substr(4));
+                if (!requested) {
+                    cerr << "Usage: use <index-name> [--model <GGUF-path>]\n";
                     continue;
                 }
-                // Validate/open first; keep the previous index on failure.
-                manager.getOrCreate(requested);
-                current = requested;
-                cout << "Switched to index: " << current << "\n";
+                // Validate/open a new session before swapping. A selected
+                // GGUF must still match the index model identifier and dim.
+                auto next = sessions.open(requested->index_name,
+                                          requested->model_file);
+                active = std::move(next);
+                current = active->index_name;
+                cout << "Switched to index: " << current
+                     << " (model=" << active->embedder->model_name()
+                     << ", dim=" << active->embedder->embedding_dim()
+                     << ", gguf=" << active->model_file << ")\n";
                 continue;
             }
+
+            hnswlib::HnswConfig& effective_cfg = active ? active->config : cfg;
+            BertIndexManager* manager = active ? active->manager.get() : nullptr;
 
             if (current.empty() &&
                 line != "show config" && line != "show version" &&
@@ -229,7 +235,7 @@ else cerr << "STORAGE = Fp32" << endl;
                 int64_t sid; if (!(iss >> sid)) { cout<<"bad sid\n"; continue; }
                 string rest; getline(iss, rest);
                 if (!rest.empty() && rest[0] == ' ') rest = rest.substr(1);
-                manager.append(current, rest, sid);
+                manager->append(current, rest, sid);
                 cout << "Appended with sid=" << sid << "\n";
                 continue;
             }
@@ -242,13 +248,13 @@ else cerr << "STORAGE = Fp32" << endl;
 		  Logger::instance().set_level(LogLevel::WARN);
 		  for (std::string line; std::getline(ifs, line);) {
 		    if (!line.empty()) {
-		      manager.append(current, line);
+		      manager->append(current, line);
 		      lines++;
 		      if ((lines % 5) == 0) cout << "." << std::flush ;
 		    }
 		  }
 		  cout << ". Processed " << lines << " sentences.\n";
-		  if (cfg.debug) Logger::instance().set_level(LogLevel::DEBUG);  // Show everything
+		  if (effective_cfg.debug) Logger::instance().set_level(LogLevel::DEBUG);  // Show everything
 		} else 
 		  cerr << "Cannot load '" << path << "' for reading: " << strerror(errno) << "\n";
 		continue;
@@ -256,7 +262,7 @@ else cerr << "STORAGE = Fp32" << endl;
 
             if (line.rfind("append ", 0) == 0) {
                 string txt = line.substr(7);
-                manager.append(current, txt);
+                manager->append(current, txt);
 		// cout << "Appended.\n";
                 continue;
             }
@@ -268,21 +274,21 @@ else cerr << "STORAGE = Fp32" << endl;
 
 if (line.rfind("search ", 0) == 0) {
    string txt = line.substr(7);
-   auto res = manager.search(current, txt);
-   printResults(res, cfg.debug);
+   auto res = manager->search(current, txt);
+   printResults(res, effective_cfg.debug);
    continue;
 }
 
 // ---- KNN ----
 if (line.rfind("knn", 0) == 0) {
     auto parsed = parseCommandArgs(line.substr(4), 1);
-    size_t k = cfg.default_k;
+    size_t k = effective_cfg.default_k;
     if (!parsed.args.empty()) parseInt(parsed.args[0], k);
     std::cerr << "[DEBUG] knn k=" << k << " q='" << parsed.query << "'\n";
 
-    auto res = manager.knn(current, parsed.query, k);
+    auto res = manager->knn(current, parsed.query, k);
 
-    printResults(res, cfg.debug);
+    printResults(res, effective_cfg.debug);
 
     continue;
 }
@@ -290,12 +296,12 @@ if (line.rfind("knn", 0) == 0) {
 // ---- RADIUS ----
 if (line.rfind("radius", 0) == 0) {
     auto parsed = parseCommandArgs(line.substr(7), 1);
-    float minScore = cfg.default_radius;
+    float minScore = effective_cfg.default_radius;
     if (!parsed.args.empty()) parseFloat(parsed.args[0], minScore);
     std::cerr << "[DEBUG] radius minScore=" << minScore << " q='" << parsed.query << "'\n";
 
-    auto res = manager.radius(current, parsed.query, minScore);
-    printResults(res, cfg.debug);
+    auto res = manager->radius(current, parsed.query, minScore);
+    printResults(res, effective_cfg.debug);
 
     continue;
 }
@@ -303,22 +309,22 @@ if (line.rfind("radius", 0) == 0) {
 // ---- RELATIVE ----
 if (line.rfind("relative", 0) == 0) {
     auto parsed = parseCommandArgs(line.substr(9), 1);
-    float alpha = cfg.default_alpha;
+    float alpha = effective_cfg.default_alpha;
     if (!parsed.args.empty()) parseFloat(parsed.args[0], alpha);
     std::cerr << "[DEBUG] relative alpha=" << alpha << " q='" << parsed.query << "'\n";
 
-    auto res = manager.relative(current, parsed.query, alpha);
-    printResults(res, cfg.debug);
+    auto res = manager->relative(current, parsed.query, alpha);
+    printResults(res, effective_cfg.debug);
     continue;
 }
 
 // ---- ADAPTIVE ----
 if (line.rfind("adaptive", 0) == 0) {
     auto parsed = parseCommandArgs(line.substr(9), 4);
-    float alpha = cfg.default_alpha;
-    size_t minN = cfg.default_minN;
-    size_t lookahead = cfg.default_lookahead;
-    float gapDelta = cfg.default_gapDelta;
+    float alpha = effective_cfg.default_alpha;
+    size_t minN = effective_cfg.default_minN;
+    size_t lookahead = effective_cfg.default_lookahead;
+    float gapDelta = effective_cfg.default_gapDelta;
 
     if (parsed.args.size() > 0) parseFloat(parsed.args[0], alpha);
     if (parsed.args.size() > 1) parseInt(parsed.args[1], minN);
@@ -329,8 +335,8 @@ if (line.rfind("adaptive", 0) == 0) {
               << " minN=" << minN << " lookahead=" << lookahead
               << " gapDelta=" << gapDelta << " q='" << parsed.query << "'\n";
 
-    auto res = manager.adaptive(current, parsed.query, alpha, minN, lookahead, gapDelta);
-    printResults(res, cfg.debug);
+    auto res = manager->adaptive(current, parsed.query, alpha, minN, lookahead, gapDelta);
+    printResults(res, effective_cfg.debug);
 
     continue;
 }
@@ -342,8 +348,8 @@ if (line.rfind("epsilon", 0) == 0) {
     if (!parsed.args.empty()) parseFloat(parsed.args[0], epsilon);
 //    std::cerr << "[DEBUG] epsilon epsilon=" << epsilon << " q='" << parsed.query << "'\n";
 
-    auto res = manager.epsilon_search(current, parsed.query, epsilon);
-    printResults(res, cfg.debug);
+    auto res = manager->epsilon_search(current, parsed.query, epsilon);
+    printResults(res, effective_cfg.debug);
 
     continue;
 }
@@ -352,10 +358,10 @@ if (line.rfind("epsilon", 0) == 0) {
         // --- New: showfull command ---
         if (line.rfind("showfull ", 0) == 0) {
             std::string q = line.substr(9);
-            auto results = manager.knn(current, q, cfg.default_k);
+            auto results = manager->knn(current, q, effective_cfg.default_k);
             std::cout << "Results for '" << q << "' (full sentences):\n";
             for (auto &r : results) {
-                std::string sentence = manager.get_text(current, r, true); // full sentence
+                std::string sentence = manager->get_text(current, r, true); // full sentence
 
                 std::cout << " - [score=" << r.score
                           << " sid=" << r.sentence_id
@@ -369,7 +375,7 @@ if (line.rfind("epsilon", 0) == 0) {
                 istringstream iss(line.substr(12));
                 int64_t addr; iss>>addr;
                 size_t shard=0; if (iss>>shard) {}
-                manager.delete_byAddress(current, addr, shard);
+                manager->delete_byAddress(current, addr, shard);
                 cout << "delete_addr executed\n";
                 continue;
             }
@@ -377,7 +383,7 @@ if (line.rfind("epsilon", 0) == 0) {
                 istringstream iss(line.substr(14));
                 int64_t addr; iss>>addr;
                 size_t shard=0; if (iss>>shard) {}
-                manager.undelete_byAddress(current, addr, shard);
+                manager->undelete_byAddress(current, addr, shard);
                 cout << "undelete_addr executed\n";
                 continue;
             }
@@ -386,7 +392,7 @@ if (line.rfind("epsilon", 0) == 0) {
                 istringstream iss(line.substr(7));
                 size_t label; iss>>label;
                 size_t shard=0; if (iss>>shard) {}
-                manager.remove(current, label, shard);
+                manager->remove(current, label, shard);
                 cout << "Deleted label\n";
                 continue;
             }
@@ -395,23 +401,23 @@ if (line.rfind("epsilon", 0) == 0) {
                 istringstream iss(line.substr(9));
                 size_t label; iss>>label;
                 size_t shard=0; if (iss>>shard) {}
-                manager.undelete(current, label, shard);
+                manager->undelete(current, label, shard);
                 cout << "Undeleted\n";
                 continue;
             }
 
             if (line == "merge") {
-                manager.merge(current);
+                manager->merge(current);
                 cout << "Merged last two shards (if any).\n";
                 continue;
             }
             if (line == "flush") {
-                manager.flush(current);
+                manager->flush(current);
                 cout << "Flushed.\n";
                 continue;
             }
            if (line == "clear") {
-                manager.clear(current);
+                manager->clear(current);
                 cout << "Cleared!\n";
                 continue;
             }
@@ -419,17 +425,20 @@ if (line.rfind("epsilon", 0) == 0) {
                 istringstream iss(line.substr(11));
                 string index; iss>>index;
 		if (index.empty()) index = current;
-                cout << "Index \"" << index << "\" shard count: " << manager.shard_count(index) << "\n";
+                // A different index may have a different embedder.
+                auto target = index == current ? active : sessions.open(index);
+                cout << "Index \"" << index << "\" shard count: "
+                     << target->manager->shard_count(index) << "\n";
                 continue;
             }
             if (line.rfind("reconstruct_label ",0)==0) {
                 size_t label = stoul(line.substr(18));
-                cout << manager.reconstruct_label(current, label) << "\n";
+                cout << manager->reconstruct_label(current, label) << "\n";
                 continue;
             }
             if (line.rfind("reconstruct_sid ",0)==0) {
                 int64_t sid = stoll(line.substr(16));
-                cout << manager.reconstruct_sid(current, sid) << "\n";
+                cout << manager->reconstruct_sid(current, sid) << "\n";
                 continue;
             }
 
@@ -437,15 +446,27 @@ if (line.rfind("epsilon", 0) == 0) {
                 istringstream iss(line.substr(4));
                 string key; iss>>key;
 		string value; iss >> value;
-		if (cfg.set(key, value))
-		    std::cout << key << "=" << value << std::endl;
-		if (!cfg.validate()) 
-		    std::cout << "Invalid value set" << std::endl;
-		continue;
+                auto candidate = effective_cfg;
+                if (!candidate.set(key, value)) {
+                    cerr << "Unknown or invalid setting: " << key << "\n";
+                    continue;
+                }
+                if (!candidate.validate()) {
+                    cerr << "Invalid value for " << key << "\n";
+                    continue;
+                }
+                if (active && schmate_cli::changes_index_identity(effective_cfg, candidate)) {
+                    cerr << "Index/model configuration cannot be changed while an index "
+                         << "is active. 'use' never rebuilds an index.\n";
+                    continue;
+                }
+                effective_cfg = std::move(candidate);
+                cout << key << "=" << value << "\n";
+                continue;
 	    }
 		
             if (line == "show config") {
-		cfg.print();
+		effective_cfg.print();
                 continue;
             }
 	    if (line == "show version") {
@@ -453,7 +474,7 @@ if (line.rfind("epsilon", 0) == 0) {
 		continue;
 	    }
 	    if (line == "list keys") {
-	        auto keys = cfg.get_all_keys();
+	        auto keys = effective_cfg.get_all_keys();
 		for (string i: keys)
 		    std::cout << "\"" <<  i << "\" ";
 		std::cout << std::endl;

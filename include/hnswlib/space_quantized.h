@@ -71,6 +71,7 @@ public:
     QuantMode qmode;
     OptBinMode bin_mode;
     size_t bytes_per_vector = 0;
+    double inv_pass_scale_sq_ = 1.0; // Precomputed: distance is a hot HNSW path.
 
     std::vector<T> thresholds;
     std::vector<T> scale, minval, scale_sq;
@@ -106,6 +107,18 @@ public:
         : dim(dim_), storage_type(storage_type_), bin_mode(bin_mode_), qmode(qmode_),
           count_(0), buffer_capacity_(buffer_capacity), buffer_count_(0) {
         assert(dim>0);
+
+        switch (storage_type) {
+            case StorageType::INT2: case StorageType::INT3:
+            case StorageType::INT4: case StorageType::INT5:
+            case StorageType::INT6: case StorageType::INT8: {
+                const int bits = static_cast<int>(IntStorage::bits_per_element(storage_type));
+                const double scale = IntStorage::signed_scale(bits, dim);
+                inv_pass_scale_sq_ = 1.0 / (scale * scale);
+                break;
+            }
+            default: break;
+        }
 
         use_rotation_  = (bin_mode_ == OptBinMode::ROTATIONAL);
         use_rabitq_    = (bin_mode_ == OptBinMode::RABITQ || bin_mode_ == OptBinMode::RABITQ_EXTENDED);
@@ -694,13 +707,20 @@ private:
         if (bin_mode == OptBinMode::PASS) {
           if (IntStorage::is_floating_storage(storage_type))
               return float(IntStorage::floating_squared_l2(storage_type, a, b, dim));
-          if (storage_type == StorageType::INT8) {
-              const float distance = compute_dist_L2_pass(8, a, b, dim);
-              return distance / (IntStorage::INT8_SCALE * IntStorage::INT8_SCALE);
+          // Decode the actual stored bit width, not an assumed INT4.
+          // Integer PASS components have a fixed signed scale. Return L2
+          // distance in original embedding units, as for INT8.
+          const int bits = static_cast<int>(IntStorage::bits_per_element(storage_type));
+          const float coded_l2 = compute_dist_L2_pass(bits, a, b, dim);
+          switch (storage_type) {
+              case StorageType::INT2: case StorageType::INT3:
+              case StorageType::INT4: case StorageType::INT5:
+              case StorageType::INT6: case StorageType::INT8: {
+                  return static_cast<float>(double(coded_l2) * inv_pass_scale_sq_);
+              }
+              default:
+                  return coded_l2;
           }
-          size_t bits = 4; // hnswlib::IntStorage::bits_per_element(storage_type);
-//std::cerr << "BITS = " << bits << std::endl;
-	  return compute_dist_L2_pass(bits, a, b, dim);
          }
         if (qmode==QuantMode::BIN1) {
             // Hamming distance

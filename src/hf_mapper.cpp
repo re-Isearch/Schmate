@@ -92,29 +92,38 @@ std::string_view HFModelMapper::lookup(std::string_view key) const {
 
 
 bool HFModelMap::open(const std::string& filepath) {
-    if(data) munmap(data, size);
-    data = NULL;
+    // Drop this instance's reference without invalidating copies holding the
+    // old mmap. A returned ModelMap() value is copied through optionals/pairs.
+    mapper.reset();
+    data.reset();
     size = 0;
-    mapper = std::nullopt;
+    if (filepath.empty()) return false;
 
-    if (!filepath.empty()) { 
-      int fd = ::open(filepath.c_str(), O_RDONLY);
-      if (fd > 0) {
-        size = lseek(fd, 0, SEEK_END); 
-        if (size) data = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-        close(fd);
-        if (data == NULL) size = 0;
-        if (size) mapper = HFModelMapper::load(data, size); 
-      if (mapper) return true;
-      } 
+    const int fd = ::open(filepath.c_str(), O_RDONLY);
+    if (fd < 0) return false; // fd == 0 is a valid descriptor.
+    const off_t length = ::lseek(fd, 0, SEEK_END);
+    if (length <= 0) {
+        ::close(fd);
+        return false;
     }
-    return false; 
-}   
 
-HFModelMap::~HFModelMap() {
-   if(data) munmap(data, size);
+    void* mapped = ::mmap(nullptr, static_cast<size_t>(length),
+                          PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) return false;
+
+    auto shared_mapping = std::shared_ptr<void>(
+        mapped, [n = static_cast<size_t>(length)](void* ptr) {
+            if (ptr) ::munmap(ptr, n);
+        });
+    auto parsed = HFModelMapper::load(mapped, static_cast<size_t>(length));
+    if (!parsed) return false; // shared_mapping releases the failed mapping.
+
+    data = std::move(shared_mapping);
+    size = static_cast<size_t>(length);
+    mapper = std::move(parsed);
+    return true;
 }
-
 
 /*
 # hf_models.txt

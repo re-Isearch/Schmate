@@ -64,6 +64,24 @@ public:
     // Model-weight quantization (for example GGUF Q8_0) is independent of this.
     static constexpr float INT8_SCALE = 127.0f;
 
+
+    // Signed fixed-point PASS codecs for unit-normalized embeddings.
+    // The sqrt(dim) factor keeps low-bit codes useful at 384, 768 and 1024D.
+    // Use symmetric ranges [-max, max] (the extra negative code is reserved).
+    // INT4 and INT8 retain their established scales and byte layouts.
+    static double signed_scale(int bits, size_t dim) {
+        const double root_dim = std::sqrt(static_cast<double>(dim));
+        switch (bits) {
+            case 2: return 0.75 * root_dim;
+            case 3: return 1.5 * root_dim;
+            case 4: return 64.0;
+            case 5: return 5.0 * root_dim;
+            case 6: return 8.0 * root_dim;
+            case 8: return INT8_SCALE;
+            default: throw std::invalid_argument("No signed PASS scale for this bit width");
+        }
+    }
+
     StorageType type;
     size_t dim;
     std::vector<uint8_t> data;
@@ -226,6 +244,28 @@ static void quantize(StorageType type, const T* emb, uint8_t* out, size_t dim) {
     }
 }
 
+
+    // Restore floating-point approximations of signed PASS components.
+    // Unlike the signed dot-product decoder, this also removes the fixed-point
+    // scale. Other storage formats use their own decoding paths.
+    static void unpack(StorageType type, const uint8_t* in, float* dst, size_t dim) {
+        switch (type) {
+            case StorageType::INT2: unpack_signed_from<2>(in, dst, dim); break;
+            case StorageType::INT3: unpack_signed_from<3>(in, dst, dim); break;
+            case StorageType::INT4: unpack_signed_from<4>(in, dst, dim); break;
+            case StorageType::INT5: unpack_signed_from<5>(in, dst, dim); break;
+            case StorageType::INT6: unpack_signed_from<6>(in, dst, dim); break;
+            case StorageType::INT8:
+                for (size_t i = 0; i < dim; ++i)
+                    dst[i] = float(static_cast<int8_t>(in[i])) / INT8_SCALE;
+                break;
+            case StorageType::FLOAT32:
+                std::memcpy(dst, in, dim * sizeof(float));
+                break;
+            default:
+                throw std::invalid_argument("Unsupported PASS unpack storage format");
+        }
+    }
 
 // =====================================================================
 // Static helpers for one-shot packing/unpacking without object instance
@@ -391,6 +431,47 @@ private:
 // -------------------------------------------------------------
 // Stateless packers that write into external buffer
 // -------------------------------------------------------------
+// Shared signed low-bit codec. Bits are packed low-first in a byte stream;
+// negative values use two's complement, as expected by the IP and L2 kernels.
+template<int Bits, typename T>
+static void pack_signed_to(const T* src, uint8_t* out, size_t dim) {
+    static_assert(Bits == 2 || Bits == 3 || Bits == 5 || Bits == 6);
+    constexpr uint32_t mask = (1u << Bits) - 1;
+    constexpr int max_code = (1 << (Bits - 1)) - 1;
+    const double scale = signed_scale(Bits, dim);
+    std::memset(out, 0, (dim * Bits + 7) / 8);
+    for (size_t i = 0; i < dim; ++i) {
+        const double scaled = std::clamp(static_cast<double>(src[i]) * scale,
+                                         -double(max_code), double(max_code));
+        const int q = static_cast<int>(std::round(scaled));
+        const uint32_t code = static_cast<uint32_t>(q) & mask;
+        const size_t bit = i * Bits, byte = bit >> 3;
+        const unsigned offset = static_cast<unsigned>(bit & 7);
+        out[byte] |= static_cast<uint8_t>(code << offset);
+        if (offset + Bits > 8)
+            out[byte + 1] |= static_cast<uint8_t>(code >> (8 - offset));
+    }
+}
+
+template<int Bits>
+static void unpack_signed_from(const uint8_t* in, float* dst, size_t dim) {
+    static_assert(Bits == 2 || Bits == 3 || Bits == 4 || Bits == 5 || Bits == 6);
+    constexpr uint32_t mask = (1u << Bits) - 1;
+    constexpr uint32_t sign = 1u << (Bits - 1);
+    const double scale = signed_scale(Bits, dim);
+    for (size_t i = 0; i < dim; ++i) {
+        const size_t bit = i * Bits, byte = bit >> 3;
+        const unsigned offset = static_cast<unsigned>(bit & 7);
+        uint32_t code = uint32_t(in[byte]) >> offset;
+        if (offset + Bits > 8)
+            code |= uint32_t(in[byte + 1]) << (8 - offset);
+        code &= mask;
+        const int signed_code = (code & sign) ?
+            static_cast<int>(code) - (1 << Bits) : static_cast<int>(code);
+        dst[i] = static_cast<float>(double(signed_code) / scale);
+    }
+}
+
 template<typename T>
 static void pack_bin1_to(const T* src, uint8_t* out, size_t dim) {
     std::fill(out, out + (dim + 7) / 8, 0);
@@ -408,75 +489,21 @@ inline void unpack_bin1_from(const uint8_t* in, float* dst, size_t dim) const {
 
 template<typename T>
 static void pack_int2_to(const T* src, uint8_t* out, size_t dim) {
-    size_t idx = 0;
-    for (size_t i = 0; i < dim; i += 4) {
-        uint8_t val = 0;
-        for (int j = 0; j < 4 && i + j < dim; ++j) {
-            int q = int(std::round(src[i + j]));
-            q = std::clamp(q, 0, 3);
-            val |= (q & 0x3) << (2 * j);
-        }
-        out[idx++] = val;
-    }
+    pack_signed_to<2>(src, out, dim);
 }
 
 inline void unpack_int2_from(const uint8_t* in, float* dst, size_t dim) const {
-    size_t bytepos = 0;
-    for (size_t i = 0; i < dim; i += 4) {
-        uint8_t b = in[bytepos++];
-        for (int j = 0; j < 4 && (i + j) < dim; ++j) {
-            uint8_t v = (b >> (2 * j)) & 0x03;
-            dst[i + j] = float(v);
-        }
-    }
+    unpack_signed_from<2>(in, dst, dim);
 }
-
 
 template<typename T>
 static void pack_int3_to(const T* src, uint8_t* out, size_t dim) {
-    size_t bitpos = 0;
-    size_t bytepos = 0;
-    uint8_t cur = 0;
-
-    for (size_t i = 0; i < dim; ++i) {
-        int q = std::clamp(int(std::round(src[i])), 0, 7);
-
-        // place into current byte
-        cur |= (q & 0x07) << bitpos;
-        bitpos += 3;
-
-        if (bitpos >= 8) {
-            out[bytepos++] = cur;
-            bitpos -= 8;
-
-            // carry leftover bits into the next byte
-            cur = (q >> (3 - bitpos)) & ((1u << bitpos) - 1);
-        }
-    }
-    if (bitpos > 0) out[bytepos++] = cur;
+    pack_signed_to<3>(src, out, dim);
 }
 
 inline void unpack_int3_from(const uint8_t* in, float* dst, size_t dim) const {
-    size_t bitpos = 0;
-    size_t bytepos = 0;
-    uint8_t cur = in[0];
-
-    for (size_t i = 0; i < dim; ++i) {
-        uint32_t v = (cur >> bitpos) & 0x07;
-        bitpos += 3;
-
-        if (bitpos >= 8) {
-            bytepos++;
-            cur = in[bytepos];
-            bitpos -= 8;
-
-            if (bitpos)
-                v |= (cur & ((1u << bitpos) - 1)) << (3 - bitpos);
-        }
-        dst[i] = float(v);
-    }
+    unpack_signed_from<3>(in, dst, dim);
 }
-
 
 template<typename T>
 static void pack_int4_to(const T* src, uint8_t* out, size_t dim) {
@@ -499,109 +526,26 @@ static void pack_int4_to(const T* src, uint8_t* out, size_t dim) {
 }
 
 inline void unpack_int4_from(const uint8_t* in, float* dst, size_t dim) const {
-    size_t bytepos = 0;
-    for (size_t i = 0; i < dim; i += 2) {
-        uint8_t b = in[bytepos++];
-
-        // low nibble
-        dst[i] = float(b & 0x0F);
-
-        // high nibble (if exists)
-        if (i + 1 < dim)
-            dst[i + 1] = float((b >> 4) & 0x0F);
-    }
+    unpack_signed_from<4>(in, dst, dim);
 }
-
 
 template<typename T>
 static void pack_int5_to(const T* src, uint8_t* out, size_t dim) {
-    size_t bitpos = 0;
-    size_t bytepos = 0;
-    uint8_t cur = 0;
-
-    for (size_t i = 0; i < dim; ++i) {
-        int q = std::clamp(int(std::round(src[i])), 0, 31);
-
-        cur |= (q & 0x1F) << bitpos;
-        bitpos += 5;
-
-        if (bitpos >= 8) {
-            out[bytepos++] = cur;
-            bitpos -= 8;
-
-            // carry remainder bits
-            cur = (q >> (5 - bitpos)) & ((1u << bitpos) - 1);
-        }
-    }
-    if (bitpos > 0) out[bytepos++] = cur;
+    pack_signed_to<5>(src, out, dim);
 }
 
 inline void unpack_int5_from(const uint8_t* in, float* dst, size_t dim) const {
-    size_t bitpos = 0;
-    size_t bytepos = 0;
-    uint8_t cur = in[0];
-
-    for (size_t i = 0; i < dim; ++i) {
-        uint32_t v = (cur >> bitpos) & 0x1F;
-        bitpos += 5;
-
-        if (bitpos >= 8) {
-            bytepos++;
-            cur = in[bytepos];
-            bitpos -= 8;
-
-            if (bitpos)
-                v |= (cur & ((1u << bitpos) - 1)) << (5 - bitpos);
-        }
-        dst[i] = float(v);
-    }
+    unpack_signed_from<5>(in, dst, dim);
 }
 
 template<typename T>
 static void pack_int6_to(const T* src, uint8_t* out, size_t dim) {
-    size_t bitpos = 0;
-    size_t bytepos = 0;
-    uint8_t cur = 0;
-
-    for (size_t i = 0; i < dim; ++i) {
-        int q = std::clamp(int(std::round(src[i])), 0, 63);
-
-        cur |= (q & 0x3F) << bitpos;
-        bitpos += 6;
-
-        if (bitpos >= 8) {
-            out[bytepos++] = cur;
-            bitpos -= 8;
-
-            // remainder
-            cur = (q >> (6 - bitpos)) & ((1u << bitpos) - 1);
-        }
-    }
-    if (bitpos > 0) out[bytepos++] = cur;
+    pack_signed_to<6>(src, out, dim);
 }
-
 
 inline void unpack_int6_from(const uint8_t* in, float* dst, size_t dim) const {
-    size_t bitpos = 0;
-    size_t bytepos = 0;
-    uint8_t cur = in[0];
-
-    for (size_t i = 0; i < dim; ++i) {
-        uint32_t v = (cur >> bitpos) & 0x3F;
-        bitpos += 6;
-
-        if (bitpos >= 8) {
-            bytepos++;
-            cur = in[bytepos];
-            bitpos -= 8;
-
-            if (bitpos)
-                v |= (cur & ((1u << bitpos) - 1)) << (6 - bitpos);
-        }
-        dst[i] = float(v);
-    }
+    unpack_signed_from<6>(in, dst, dim);
 }
-
 
 template<typename T>
 static void pack_int8_to(const T* src, uint8_t* out, size_t dim) {

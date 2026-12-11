@@ -4,6 +4,7 @@
 #include <string_view>
 #include <cstdint>
 #include <optional>
+#include <memory>
 #include <utility>
 
 #include "hf_mapper_format.hpp"
@@ -53,7 +54,9 @@ private:
 class HFModelMap {
 private:
     std::optional<HFModelMapper> mapper;
-    void *data            = NULL;
+    // Copies of this class (including ModelMap()'s optional return) share
+    // ownership of the mmap. The mapper contains views into that mapping.
+    std::shared_ptr<void> data;
     size_t size           = 0;
 public:
     // Filenames are 255 bytes on most modern filesystems (ext4, NTFS, FAT32, NFS, CIFS)
@@ -86,7 +89,7 @@ public:
     // Compile from source (text) to dest (binary)
     static bool compile(const std::string& source, const std::string& dest);
         
-    ~HFModelMap();
+    ~HFModelMap() = default;
 };
 
 
