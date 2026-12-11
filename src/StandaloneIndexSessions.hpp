@@ -33,12 +33,25 @@ read_index_metadata(const std::string& index_name) {
     return meta;
 }
 
-// The index's metric and vector encoding are NOT determined by how its GGUF
-// *weights* were quantized. The saved HIX is authoritative for these settings.
+// Existing HIX metadata is authoritative for vector representation. New
+// standalone indexes retain the previous sbert_search convention: if the GGUF
+// has non-FP32 weights, initially select the corresponding PASS vector storage.
+// This is an index-creation default, not an assertion that weights and output
+// embeddings have the same representation or that all clients must do this.
 inline hnswlib::HnswConfig config_for_index(
     hnswlib::HnswConfig defaults,
-    const std::optional<hnswlib::UnifiedIndexMeta>& saved) {
-    if (!saved) return defaults;
+    const std::optional<hnswlib::UnifiedIndexMeta>& saved,
+    const std::string& model_file = {}) {
+    if (!saved) {
+        if (!model_file.empty()) {
+            const auto [storage, _] = get_model_quant(model_file);
+            if (storage != hnswlib::StorageType::FLOAT32) {
+                defaults.set_storage_type(storage);
+                defaults.set_quantization(hnswlib::QuantMode::NONE);
+            }
+        }
+        return defaults;
+    }
     defaults.model_name = saved->identifier();
     defaults.specification.metric_ = saved->metric_;
     defaults.specification.quantization_ = saved->quantization_;
@@ -299,7 +312,9 @@ public:
                     ", index " + std::to_string(saved->dim_));
         }
 
-        auto config = config_for_index(defaults_, saved);
+        // Restore the original standalone creation policy for virgin indexes,
+        // but never reinterpret or migrate an already persisted HIX.
+        auto config = config_for_index(defaults_, saved, path);
         config.model_name = std::string(model->model_name());
         auto session = std::make_shared<IndexSession>(name, path, model, std::move(config));
         // Track the successfully opened session, and only then cache it.
