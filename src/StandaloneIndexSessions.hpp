@@ -87,6 +87,27 @@ gguf_weight_storage(const std::string& path, GGML_TYPE kind) {
     return get_model_quant(path).first;
 }
 
+// Explicit --model choices must not bypass the historical standalone index
+// convention: its saved vector-storage class came from GGUF weight quantization.
+// This check is intentionally scoped to explicit overrides, not to the general
+// distinction between independent HIX vector storage and model weight format.
+inline void require_explicit_model_variant(
+    const std::string& path, GGML_TYPE kind,
+    const hnswlib::UnifiedIndexMeta& saved) {
+    const auto weight_storage = gguf_weight_storage(path, kind);
+    if (!weight_storage)
+        throw std::runtime_error(
+            "Cannot determine GGUF weight quantization for explicit model '" +
+            path + "'; refusing to override existing HIX");
+    if (*weight_storage != saved.storage_type_)
+        throw std::runtime_error(
+            "Explicit GGUF weight quantization " +
+            hnswlib::storage_type_to_string(*weight_storage) +
+            " differs from saved HIX vector storage " +
+            hnswlib::storage_type_to_string(saved.storage_type_) +
+            "; this standalone index expects its original model variant");
+}
+
 // A HIX records a model ID, which is not necessarily its GGUF filename.
 // Explicit HF mapping/exact filename wins; for multiple name-prefix matches,
 // filter by the quantization-derived storage type recorded by the old CLI.
@@ -261,6 +282,11 @@ public:
                 "'; check model mapping and GGUF_PATH");
 
         const auto path = std::filesystem::weakly_canonical(located.first).string();
+        // Unlike regular model resolution, an explicit --model overrides the
+        // HIX's automatic GGUF selection. Validate the variant before loading
+        // weights or touching the index; never silently reopen with Q4 vs Q8.
+        if (saved && explicit_model_file)
+            require_explicit_model_variant(path, located.second, *saved);
         auto model = model_cache_.get(path);
         if (!model) {
             model = std::make_shared<SBertGGML>(path);
