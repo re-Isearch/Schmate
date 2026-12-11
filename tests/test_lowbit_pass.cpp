@@ -145,6 +145,78 @@ static void test_encoding(StorageType type, size_t dim) {
     }
 }
 
+// Model-independent recall floor against exact FP32 dot products. The corpus
+// and queries are unrelated, normalized pseudo-Gaussian vectors so this checks
+// meaningful ranking beyond exact-match vs opposite-vector tests.
+static void test_fp32_reference_recall() {
+    constexpr size_t dim = 384, count = 96, query_count = 24, k = 5;
+    uint32_t state = 0x9e3779b9u;
+    const auto sample = [&]() {
+        double sum = 0;
+        for (int j = 0; j < 12; ++j) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            sum += double(state & 0xffffu) / 65536.0;
+        }
+        return float(sum - 6.0);
+    };
+    std::vector<std::vector<float>> corpus(count, std::vector<float>(dim));
+    std::vector<std::vector<float>> queries(query_count, std::vector<float>(dim));
+    for (auto& vector : corpus) {
+        for (float& x : vector) x = sample();
+        normalize_l2(vector.data(), dim);
+    }
+    for (auto& vector : queries) {
+        for (float& x : vector) x = sample();
+        normalize_l2(vector.data(), dim);
+    }
+
+    std::vector<std::vector<size_t>> reference(query_count);
+    for (size_t qi = 0; qi < query_count; ++qi) {
+        std::vector<std::pair<double, size_t>> ranks;
+        for (size_t i = 0; i < count; ++i) {
+            double dot = 0;
+            for (size_t j = 0; j < dim; ++j)
+                dot += double(queries[qi][j]) * corpus[i][j];
+            ranks.emplace_back(-dot, i);
+        }
+        std::partial_sort(ranks.begin(), ranks.begin() + k, ranks.end());
+        for (size_t j = 0; j < k; ++j) reference[qi].push_back(ranks[j].second);
+    }
+
+    for (auto type : {StorageType::INT2, StorageType::INT3, StorageType::INT4,
+                      StorageType::INT5, StorageType::INT6, StorageType::INT8}) {
+        const int bits = int(IntStorage::bits_per_element(type));
+        std::vector<std::vector<uint8_t>> codes;
+        for (const auto& vector : corpus) codes.push_back(encode(type, vector));
+        size_t overlap = 0;
+        for (size_t qi = 0; qi < query_count; ++qi) {
+            const auto code = encode(type, queries[qi]);
+            std::vector<std::pair<double, size_t>> ranks;
+            for (size_t i = 0; i < count; ++i) {
+                double dot = 0;
+                for (size_t j = 0; j < dim; ++j)
+                    dot += double(signed_component(code, bits, j)) *
+                           signed_component(codes[i], bits, j);
+                ranks.emplace_back(-dot, i);
+            }
+            std::partial_sort(ranks.begin(), ranks.begin() + k, ranks.end());
+            for (size_t j = 0; j < k; ++j)
+                overlap += std::find(reference[qi].begin(), reference[qi].end(),
+                                     ranks[j].second) != reference[qi].end();
+        }
+        const double recall = double(overlap) / double(query_count * k);
+        const double floor = bits == 2 ? 0.20 : bits == 3 ? 0.35 :
+                             bits == 4 ? 0.45 : bits == 5 ? 0.65 :
+                             bits == 6 ? 0.75 : 0.85;
+        if (recall < floor)
+            std::cerr << "Low-bit " << bits << " recall@5=" << recall
+                      << " (minimum " << floor << ")\\n";
+        require(recall >= floor, "low-bit PASS lost FP32-neighbor ranking signal");
+    }
+}
+
 static void test_obsolete_hix_version() {
     UnifiedIndexMeta meta(16, 8, Metric::IP);
     std::ofstream out("version3.hix", std::ios::binary);
@@ -182,6 +254,7 @@ int main() {
                                size_t(385), size_t(768), size_t(1024)})
                 test_encoding(type, dim);
         }
+        test_fp32_reference_recall();
         test_obsolete_hix_version();
         std::cout << "Signed PASS low-bit regressions passed\n";
         return 0;
