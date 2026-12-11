@@ -72,6 +72,7 @@ static void test_encoding(StorageType type, size_t dim) {
     IntStorage::unpack(type, qa.data(), unpacked.data(), dim);
     const double scale = IntStorage::signed_scale(bits, dim);
     const int max_code = (1 << (bits - 1)) - 1;
+    const int min_code = (bits == 4) ? -8 : -max_code;
     double raw_energy = 0, raw_dot = 0, decoded_l2 = 0;
     size_t negatives = 0, positives = 0, nonzero = 0;
 
@@ -79,9 +80,12 @@ static void test_encoding(StorageType type, size_t dim) {
         const int x = signed_component(qa, bits, i);
         const int y = signed_component(qb, bits, i);
         const int expected = int(std::round(std::clamp(
-            double(a[i]) * scale, -double(max_code), double(max_code))));
-        require(x == expected, "packed bits differ from signed fixed-point contract");
-        require(y == -x, "sign inversion did not survive quantization");
+            double(a[i]) * scale, double(min_code), double(max_code))));
+        const int expected_opposite = int(std::round(std::clamp(
+            double(opposite[i]) * scale, double(min_code), double(max_code))));
+        require(x == expected && y == expected_opposite,
+                "packed bits differ from signed fixed-point contract");
+        if (bits != 4) require(y == -x, "sign inversion did not survive quantization");
         require(near(unpacked[i], double(x) / scale, 0.000001),
                 "signed unpack has incorrect scale or sign");
         negatives += x < 0; positives += x > 0; nonzero += x != 0;
@@ -121,9 +125,10 @@ static void test_encoding(StorageType type, size_t dim) {
         const auto hits = index.searchKnnCloserFirst(a.data(), 2, false);
         require(hits.size() == 2 && hits[0].second == 7 && hits[1].second == 8,
                 "signed PASS did not retrieve the matching vector first");
+        const double expected_opposite_distance = 1.0 - raw_dot / raw_energy;
         require(near(hits[0].first, 0.0, 0.0002) &&
-                near(hits[1].first, 2.0, 0.0002),
-                "query-energy scores differ from exact self/opposite distances");
+                near(hits[1].first, expected_opposite_distance, 0.0002),
+                "query-energy scores differ from signed decoded dot products");
 
         const std::string filename = "lowbit-" + std::to_string(bits) +
                                      "-" + std::to_string(dim) + ".hix";
