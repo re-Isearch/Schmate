@@ -31,8 +31,10 @@ storage can sometimes help choose between two same-name GGUF variants. This is
 only a legacy heuristic, **not an invariant**: a MiniLM Q6_K GGUF can produce
 an index whose persisted vector storage is FP32 if it was created with an FP32
 configuration (including by an earlier draft of this PR). Such indexes are valid
-and reopen unchanged; to use the restored INT6 creation policy, create a **new,
-separately named index** rather than silently migrating an existing one.
+and reopen unchanged **when their HIX format version matches the executable**.
+The signed low-bit codec repair deliberately requires HIX v3: all older HIX
+files must be reindexed, including FP32 HIX files, rather than silently migrated.
+To change an existing representation, create a **new, separately named index**.
 
 For example, if default32.hix records model bge-large-en-v1.5 and storage
 INT8, and both of these files are installed:
@@ -79,12 +81,19 @@ matching a dimension is not enough.
 
 The utility retains a small LRU of index sessions and shared embedder
 instances. Eviction cannot free a model still referenced by an active index.
-No full model weights/tokenizer fingerprint is present in HIX v2, so the
+No full model weights/tokenizer fingerprint is present in HIX v3, so the
 stored identifier still cannot independently certify identical model files.
 
 ## No silent reindex
 
 **Neither use nor a configuration change rebuilds an index.**
+
+HIX v3 replaces the previous codec contract (including the signed low-bit
+encoders for INT2/INT3/INT5/INT6 and corrected L2 PASS units). The existing
+HIX loader rejects older files with `Obsolete format index file: re-index!`.
+The magic number and metadata layout are unchanged. Recreate indexes from the
+original corpus before using the updated binary. See
+[LowBitPassStorage.md](LowBitPassStorage.md) for codec and test details.
 
 An existing HIX controls its own representation. Attempts to change
 model/index-structural parameters using the interactive set command are
@@ -100,7 +109,24 @@ and controlled cutover. It is not implemented here.
 With SCHMATE_BUILD_ENERGY_TESTS=ON:
 
     cmake --build build --target standalone_sessions_test sbert_search -j 6
-    ctest --test-dir build -R '^(standalone_sessions|model_guards|index_open_safety)$' --output-on-failure
+    ctest --test-dir build -R '^(standalone_sessions|model_guards|index_open_safety|test_lowbit_pass)
+
+Then manually test the **shared-library executable**, not only the
+static-library CTests:
+
+1. Open a MiniLM-created index and search.
+2. With both BGE Q4_K_M and Q8_0 GGUFs installed, use a BGE-large HIX whose
+   saved storage is INT8. Confirm it automatically selects Q8_0, reports 1024
+   dimensions, and searches with BGE.
+3. Switch back to MiniLM; confirm it reuses the model when cached.
+4. Attempt use on an index whose GGUF is unavailable. Verify the old
+   selection remains active and no indexed files are changed.
+5. Attempt a structural set change while an index is active. Verify it
+   refuses without scheduling a rebuild.
+
+Because sbert_search links **sbert_shared**, remember to build the
+sbert_search target explicitly after changing the standalone source.
+ --output-on-failure
 
 Then manually test the **shared-library executable**, not only the
 static-library CTests:
