@@ -80,6 +80,11 @@ cosine INT4 PASS without indexer boosts.
 embedding model dependency. It covers signed energy decoding, unchanged native
 distance/order, INT4/IP/cosine and INT8/IP searches, heap/ordered/filter/epsilon
 paths, zero-energy queries, concurrent ordinary searches, rescoring, and L2.
+The broader `vector_persistence.cpp` test also exercises `BertIndex` and the
+GGML/BERT backend, so it must run through CMake's `vector_persistence_test`
+target rather than the four-object standalone test linker. The runner prints
+the CMake commands at the end; `SANITIZE=address` on the standalone runner
+does not change CMake's configured sanitizer flags.
 It uses portable kernels to avoid the repository's existing x86 SSE-dispatch
 build issue. Small logger include/string-conversion corrections allow these
 checks to compile with GCC.
