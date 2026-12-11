@@ -227,18 +227,8 @@ int main() {
                 "bge-large-en-v1.5-q8_0.gguf", GGML_TYPE::GGUF) ==
                 StorageType::INT8,
             "GGUF Q8 metadata did not decode as INT8");
-    // An explicit GGUF override must not bypass legacy HIX variant identity.
-    schmate_cli::require_explicit_model_variant(
-        "bge-large-en-v1.5-q8_0.gguf", GGML_TYPE::GGUF, *read);
-    bool wrong_variant_rejected = false;
-    try {
-        schmate_cli::require_explicit_model_variant(
-            "bge-large-en-v1.5-q4_k_m.gguf", GGML_TYPE::GGUF, *read);
-    } catch (const std::runtime_error&) {
-        wrong_variant_rejected = true;
-    }
-    require(wrong_variant_rejected,
-            "explicit Q4 GGUF bypassed saved HIX INT8 representation");
+    // An explicitly selected GGUF is not required to have the same weight
+    // quantization as HIX vector storage. Identity/dim guards apply on load.
     rejected = false;
     try {
         (void)schmate_cli::locate_model("bge-large-en-v1.5", ".");
@@ -277,6 +267,42 @@ int main() {
         rejected = true;
     }
     require(rejected, "unmatched quantization selected an arbitrary GGUF");
+
+    // A MiniLM index can persist FP32 vectors despite using Q6_K GGUF
+    // weights. Reopening must not demand an F32 GGUF variant.
+    UnifiedIndexMeta minilm(384, 10, Metric::Cosine, QuantMode::NONE,
+                            OptBinMode::PASS, StorageType::FLOAT32,
+                            false, 16, 200);
+    minilm.setIdentifer("all-MiniLM-L6-v2");
+    {
+        std::ofstream out("minilm.hix", std::ios::binary);
+        require(minilm.save(out), "could not save MiniLM FP32 HIX fixture");
+    }
+    const auto minilm_saved = schmate_cli::read_index_metadata("minilm");
+    require(minilm_saved && minilm_saved->storage_type_ == StorageType::FLOAT32,
+            "MiniLM FP32 metadata could not be read");
+    write_test_gguf("all-MiniLM-L6-v2-Q6_K.gguf", 18); // GGUF Q6_K
+    write_test_gguf("all-MiniLM-L6-v2-Q8_0.gguf", 7); // GGUF Q8_0
+    require(schmate_cli::gguf_weight_storage(
+                "all-MiniLM-L6-v2-Q6_K.gguf", GGML_TYPE::GGUF) == StorageType::INT6,
+            "Q6 GGUF fixture did not decode as INT6");
+    const auto chosen = schmate_cli::locate_model(
+        "all-MiniLM-L6-v2", ".", minilm_saved->storage_type_,
+        "all-MiniLM-L6-v2-Q6_K.gguf");
+    require(chosen.second == GGML_TYPE::GGUF &&
+            fs::path(chosen.first).filename() == "all-MiniLM-L6-v2-Q6_K.gguf",
+            "FP32 MiniLM index did not reuse the chosen Q6 startup model");
+
+    // With no startup preference and two variants, HIX FP32 cannot identify
+    // which weight quantization was used. Refuse an arbitrary choice.
+    rejected = false;
+    try {
+        (void)schmate_cli::locate_model(
+            "all-MiniLM-L6-v2", ".", minilm_saved->storage_type_);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "HIX FP32 was incorrectly treated as GGUF F32 identity");
 
     fs::current_path(home);
     fs::remove_all(temp);
