@@ -84,7 +84,8 @@ provided.
 `tests/test_lowbit_pass.cpp` exercises all six signed PASS widths at odd and
 standard embedding dimensions, both input float types, negative components,
 guard bytes, independent signed-bit decoding, query-energy calibration,
-native IP and scaled L2 distances, HNSW search, save/reload and v2 rejection.
+native IP and scaled L2 distances, HNSW search, save/reload, v2 rejection,
+and a deterministic 384D synthetic top-5 recall floor against exact FP32 dots.
 
 Run the native checks using either:
 
