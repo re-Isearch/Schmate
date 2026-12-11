@@ -87,34 +87,15 @@ gguf_weight_storage(const std::string& path, GGML_TYPE kind) {
     return get_model_quant(path).first;
 }
 
-// Explicit --model choices must not bypass the historical standalone index
-// convention: its saved vector-storage class came from GGUF weight quantization.
-// This check is intentionally scoped to explicit overrides, not to the general
-// distinction between independent HIX vector storage and model weight format.
-inline void require_explicit_model_variant(
-    const std::string& path, GGML_TYPE kind,
-    const hnswlib::UnifiedIndexMeta& saved) {
-    const auto weight_storage = gguf_weight_storage(path, kind);
-    if (!weight_storage)
-        throw std::runtime_error(
-            "Cannot determine GGUF weight quantization for explicit model '" +
-            path + "'; refusing to override existing HIX");
-    if (*weight_storage != saved.storage_type_)
-        throw std::runtime_error(
-            "Explicit GGUF weight quantization " +
-            hnswlib::storage_type_to_string(*weight_storage) +
-            " differs from saved HIX vector storage " +
-            hnswlib::storage_type_to_string(saved.storage_type_) +
-            "; this standalone index expects its original model variant");
-}
-
 // A HIX records a model ID, which is not necessarily its GGUF filename.
-// Explicit HF mapping/exact filename wins; for multiple name-prefix matches,
-// filter by the quantization-derived storage type recorded by the old CLI.
-// Never guess if no match or more than one candidate remains.
+// Explicit HF mapping and exact filename win. The launch GGUF is a sensible
+// preference when it names the model recorded in the HIX. The HIX vector
+// storage type is not GGUF weight quantization: only use a non-FP32 match as a
+// legacy tie-breaking hint, never a compatibility requirement.
 inline std::pair<std::string, GGML_TYPE>
 locate_model(const std::string& id, const std::string& search_paths,
-             std::optional<hnswlib::StorageType> weight_storage_hint = std::nullopt) {
+             std::optional<hnswlib::StorageType> weight_storage_hint = std::nullopt,
+             const std::string& preferred_model_file = {}) {
     // The existing find_model() consults the compiled models.bin map first,
     // then tries an exact filename. Keep that resolver authoritative.
     auto found = find_model(id, search_paths);
@@ -128,7 +109,20 @@ locate_model(const std::string& id, const std::string& search_paths,
         if (found.second != GGML_TYPE::UNKNOWN) return found;
     }
 
+    // Example: a 384D MiniLM HIX can store FP32 vectors even if it was
+    // indexed using a Q6_K GGUF. When the CLI was started with that exact
+    // MiniLM variant, prefer it instead of comparing unrelated encodings.
     namespace fs = std::filesystem;
+    if (!preferred_model_file.empty()) {
+        const auto filename = fs::path(preferred_model_file).filename().string();
+        if (filename.compare(0, id.size(), id) == 0 &&
+            (filename.size() == id.size() || filename[id.size()] == '-' ||
+             filename[id.size()] == '.')) {
+            found = locate_explicit_model(preferred_model_file, search_paths);
+            if (found.second != GGML_TYPE::UNKNOWN) return found;
+        }
+    }
+
     std::map<std::string, GGML_TYPE> matches;  // Canonical paths collapse duplicates.
     for (const auto& raw_dir : splitPath(search_paths)) {
         try {
@@ -158,7 +152,11 @@ locate_model(const std::string& id, const std::string& search_paths,
         return {path, kind};
     }
 
-    if (weight_storage_hint) {
+    // Legacy standalone indexes sometimes copied GGUF quantization into HIX
+    // storage. That helps distinguish BGE Q4 and Q8, but FP32 is often simply
+    // the configured vector representation (including for MiniLM Q6_K).
+    if (weight_storage_hint &&
+        *weight_storage_hint != hnswlib::StorageType::FLOAT32) {
         std::optional<std::pair<std::string, GGML_TYPE>> selected;
         size_t matching = 0;
         for (const auto& [path, kind] : matches) {
@@ -168,12 +166,8 @@ locate_model(const std::string& id, const std::string& search_paths,
             selected = std::pair{path, kind};
         }
         if (matching == 1) return *selected;
-        if (matching == 0)
-            throw std::runtime_error(
-                "No GGUF variant for HIX model '" + id +
-                "' has matching weight quantization for saved storage " +
-                hnswlib::storage_type_to_string(*weight_storage_hint) +
-                "; use 'use <index> --model <GGUF-path>' if needed");
+        // Zero matching files does not establish incompatibility; HIX vector
+        // storage and model-weight quantization may intentionally differ.
     }
 
     throw std::runtime_error(
@@ -275,18 +269,17 @@ public:
         auto located = chosen_path
             ? std::pair{*chosen_path, GGML_TYPE::GGUF}
             : locate_model(id, model_search_paths_,
-                           saved ? std::optional{saved->storage_type_} : std::nullopt);
+                           saved ? std::optional{saved->storage_type_} : std::nullopt,
+                           default_model_);
         if (located.second == GGML_TYPE::UNKNOWN)
             throw std::runtime_error(
                 "Cannot resolve GGUF/GGML for model '" + id +
                 "'; check model mapping and GGUF_PATH");
 
         const auto path = std::filesystem::weakly_canonical(located.first).string();
-        // Unlike regular model resolution, an explicit --model overrides the
-        // HIX's automatic GGUF selection. Validate the variant before loading
-        // weights or touching the index; never silently reopen with Q4 vs Q8.
-        if (saved && explicit_model_file)
-            require_explicit_model_variant(path, located.second, *saved);
+        // An explicit choice is validated by actual model identity, embedding
+        // dimension, and the HIX representation guards below; it does not have
+        // to use the same encoding for weights as for stored index vectors.
         auto model = model_cache_.get(path);
         if (!model) {
             model = std::make_shared<SBertGGML>(path);
