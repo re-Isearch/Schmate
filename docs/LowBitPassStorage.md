@@ -87,14 +87,21 @@ guard bytes, independent signed-bit decoding, query-energy calibration,
 native IP and scaled L2 distances, HNSW search, save/reload, v2 rejection,
 and a deterministic 384D synthetic top-5 recall floor against exact FP32 dots.
 
-Run the native checks using either:
+Run the standalone vector/quantization checks with:
 
 ```sh
 bash tests/run_energy_tests.sh
 ```
 
-or configure the normal CMake suite with
-`-DSCHMATE_BUILD_ENERGY_TESTS=ON` and run `ctest --output-on-failure`.
+For full `BertIndex`/`SBertGGML`-linked persistence checks, configure the
+normal CMake suite with `-DSCHMATE_BUILD_ENERGY_TESTS=ON`, build its
+`vector_persistence_test` target, and run `ctest -R '^vector_persistence
+The actual-model validation still needed is to rebuild a fresh MiniLM
+Q6_K → INT6 HIX and repeat the related/unrelated query comparisons that
+previously returned only `0.500000`.
+`.
+The standalone runner prints those commands. `SANITIZE=address` instruments
+the standalone checks only; CMake has its own sanitizer configuration.
 The actual-model validation still needed is to rebuild a fresh MiniLM
 Q6_K → INT6 HIX and repeat the related/unrelated query comparisons that
 previously returned only `0.500000`.
