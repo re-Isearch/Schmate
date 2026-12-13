@@ -7,6 +7,7 @@
 #include "int_storage.h"
 #include "quantized.h"
 #include "pearson_corr.h"
+#include "random_rotation.h"
 
 /*
 Performance:
@@ -157,6 +158,15 @@ public:
             }
         }
         
+        // Calibration must use the SAME coordinate system as quantize().
+        // The rotation is chosen offline and applied once per training sample.
+        std::vector<std::vector<T>> rotated_samples;
+        const auto* training_samples = sample_embeddings;
+        if (use_rotation_ && sample_embeddings && !sample_embeddings->empty()) {
+            rotated_samples = rotate_training_samples(*training_samples);
+            training_samples = &rotated_samples;
+        }
+
         // Initialize centroid structures if using CENTROID mode or RaBitQ
         if (bin_mode == OptBinMode::CENTROID || bin_mode == OptBinMode::RABITQ) {
             if (centroid_.empty()) {
@@ -184,18 +194,18 @@ public:
             thresholds.assign(dim,T(0));
             
             if (bin_mode == OptBinMode::CENTROID) {
-                if (sample_embeddings) {
-                    train_centroid(*sample_embeddings);
+                if (training_samples) {
+                    train_centroid(*training_samples);
                 }
             } else if (bin_mode == OptBinMode::RABITQ || bin_mode == OptBinMode::RABITQ_EXTENDED) {
                 // RaBitQ needs thresholds/centroid for reconstruction
                 centroid_.assign(dim, T(0));
                 sum_.assign(dim, T(0));
-                if (sample_embeddings) {
-                    train_centroid(*sample_embeddings);
+                if (training_samples) {
+                    train_centroid(*training_samples);
                 }
             } else {
-                if (sample_embeddings) compute_thresholds(*sample_embeddings);
+                if (training_samples) compute_thresholds(*training_samples);
             }
         } else if (qmode==QuantMode::INT158) {
             // Ternary: 2 bits per value, stored as: 00=-1, 01=0, 10=+1, 11=unused
@@ -204,12 +214,12 @@ public:
             ternary_threshold_high_.assign(dim, T(0));
             ternary_scale_.assign(dim, T(1));
             
-            if (sample_embeddings) {
+            if (training_samples) {
                 if (bin_mode == OptBinMode::CENTROID) {
-                    train_centroid(*sample_embeddings);
+                    train_centroid(*training_samples);
                     compute_ternary_thresholds_from_centroid();
                 } else {
-                    compute_ternary_thresholds(*sample_embeddings);
+                    compute_ternary_thresholds(*training_samples);
                 }
             }
         } else {
@@ -217,13 +227,13 @@ public:
             bytes_per_vector=(qmode==QuantMode::INT8)?dim:(dim+1)/2;
             scale.assign(dim,1); minval.assign(dim,0); scale_sq.assign(dim,1);
             
-            if (sample_embeddings) {
+            if (training_samples) {
                 if (bin_mode == OptBinMode::CENTROID) {
-                    train_centroid(*sample_embeddings);
-                    compute_scale_min_from_centroid(*sample_embeddings, 
+                    train_centroid(*training_samples);
+                    compute_scale_min_from_centroid(*training_samples, 
                                                    (qmode==QuantMode::INT8)?255.0:15.0);
                 } else {
-                    compute_scale_min(*sample_embeddings,
+                    compute_scale_min(*training_samples,
                                      (qmode==QuantMode::INT8)?255.0:15.0);
                 }
             }
@@ -345,72 +355,22 @@ public:
         }
     }
     
+    // Seeded random orthogonal rotation (NOT PCA). We retain this
+    // experiment's original intent and avoid changing to learned PCA.
     void compute_rotation_matrix(const std::vector<std::vector<T>>& samples) {
-        // Compute PCA-based rotation using covariance matrix
-        const size_t n = samples.size();
-        if (n == 0) return;
-        
-        // HNSWDEBUG << "  Computing rotation matrix via PCA...";
-        
-        // 1. Compute mean
-        std::vector<T> mean(dim, 0);
-        for (size_t i = 0; i < n; ++i) {
-            for (size_t d = 0; d < dim; ++d) {
-                mean[d] += samples[i][d];
-            }
-        }
-        for (size_t d = 0; d < dim; ++d) {
-            mean[d] /= n;
-        }
-        
-        // 2. Compute covariance matrix (simplified: use random projection for large dims)
-        // For efficiency, we'll use a Hadamard-like random rotation
-        // In practice, full PCA is too expensive for high dimensions
-        
-        // Initialize with random orthogonal matrix (Gram-Schmidt)
-        std::mt19937 rng(42);
-        std::normal_distribution<T> dist(0, 1);
-        
-        for (size_t i = 0; i < dim; ++i) {
-            // Generate random vector
-            std::vector<T> vec(dim);
-            for (size_t j = 0; j < dim; ++j) {
-                vec[j] = dist(rng);
-            }
-            
-            // Gram-Schmidt orthogonalization
-            for (size_t k = 0; k < i; ++k) {
-                T dot = 0;
-                for (size_t j = 0; j < dim; ++j) {
-                    dot += vec[j] * rotation_matrix_[k * dim + j];
-                }
-                for (size_t j = 0; j < dim; ++j) {
-                    vec[j] -= dot * rotation_matrix_[k * dim + j];
-                }
-            }
-            
-            // Normalize
-            T norm = 0;
-            for (size_t j = 0; j < dim; ++j) {
-                norm += vec[j] * vec[j];
-            }
-            norm = std::sqrt(norm);
-            
-            if (norm > 1e-6) {
-                for (size_t j = 0; j < dim; ++j) {
-                    rotation_matrix_[i * dim + j] = vec[j] / norm;
-                }
-            } else {
-                // Fallback to standard basis
-                for (size_t j = 0; j < dim; ++j) {
-                    rotation_matrix_[i * dim + j] = (i == j) ? T(1) : T(0);
-                }
-            }
-        }
-        
-        // HNSWDEBUG << " done" ;
+        if (samples.empty()) return;
+        generate_random_rotation(dim, rotation_matrix_);
     }
-    
+
+    std::vector<std::vector<T>> rotate_training_samples(
+        const std::vector<std::vector<T>>& samples) const {
+        std::vector<std::vector<T>> rotated(
+            samples.size(), std::vector<T>(dim));
+        for (size_t i = 0; i < samples.size(); ++i)
+            apply_rotation(samples[i].data(), rotated[i].data());
+        return rotated;
+    }
+
     void apply_rotation(const T* input, T* output) const {
         // Matrix-vector multiply: output = rotation_matrix * input
 #if defined(HNSW_SIMD_AVX2)
@@ -634,13 +594,17 @@ public:
         // HNSWDEBUG << "  [SpaceQuantized::fit] Training on " << n << " samples, dim=" << dim;
         
         // Initialize rotation matrix if needed
+        std::vector<std::vector<T>> rotated_samples;
+        const auto* calibration_samples = &sample_embeddings;
         if (use_rotation_) {
             compute_rotation_matrix(sample_embeddings);
+            rotated_samples = rotate_training_samples(sample_embeddings);
+            calibration_samples = &rotated_samples;
         }
         
         // Initialize centroid if using CENTROID or RaBitQ modes
         if (bin_mode == OptBinMode::CENTROID || bin_mode == OptBinMode::RABITQ) {
-            train_centroid(sample_embeddings);
+            train_centroid(*calibration_samples);
         }
         
         // Compute quantization parameters based on mode
@@ -656,12 +620,12 @@ public:
                 if (centroid_.empty()) {
                     centroid_.assign(dim, T(0));
                     sum_.assign(dim, T(0));
-                    train_centroid(sample_embeddings);
+                    train_centroid(*calibration_samples);
                 }
                 // HNSWDEBUG << "  [BIN1-RABITQ] Centroid trained for residual reconstruction";
             } else {
                 // STANDARD or BETTER mode
-                compute_thresholds(sample_embeddings);
+                compute_thresholds(*calibration_samples);
                 // HNSWDEBUG << "  [BIN1] Thresholds computed";
             }
         } else if (qmode == QuantMode::INT158) {
@@ -669,16 +633,16 @@ public:
             if (bin_mode == OptBinMode::CENTROID) {
                 compute_ternary_thresholds_from_centroid();
             } else {
-                compute_ternary_thresholds(sample_embeddings);
+                compute_ternary_thresholds(*calibration_samples);
             }
             // HNSWDEBUG << "  [INT158] Ternary thresholds computed";
         } else if (qmode == QuantMode::INT4 || qmode == QuantMode::INT8) {
             // INT4/INT8 quantization
             double levels = (qmode == QuantMode::INT8) ? 255.0 : 15.0;
             if (bin_mode == OptBinMode::CENTROID) {
-                compute_scale_min_from_centroid(sample_embeddings, levels);
+                compute_scale_min_from_centroid(*calibration_samples, levels);
             } else {
-                compute_scale_min(sample_embeddings, levels);
+                compute_scale_min(*calibration_samples, levels);
             }
             // HNSWDEBUG << "  [" << (qmode == QuantMode::INT8 ? "INT8" : "INT4") << "] Scale/min computed";
         }
@@ -959,7 +923,8 @@ for (size_t i = 0; i < bytes; ++i) {
         std::vector<T> col(n);
         for(size_t d=0;d<dim;++d){
             for(size_t i=0;i<n;++i) col[i]=samples[i][d];
-            if(bin_mode==OptBinMode::STANDARD){
+            if(bin_mode != OptBinMode::BETTER){
+                // ROTATIONAL uses median thresholds in the rotated basis.
                 std::nth_element(col.begin(),col.begin()+n/2,col.end());
                 thresholds[d]=col[n/2];
             }else{ // bin_mode==OptBinMode::BETTER 
