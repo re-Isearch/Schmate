@@ -58,6 +58,26 @@ static std::vector<uint8_t> code(SpaceInterface<float>& space,
     return bytes;
 }
 
+static bool same_codes(const std::vector<uint8_t>& actual,
+                       const std::vector<uint8_t>& reference,
+                       size_t allowed_different_bytes = 1) {
+    if (actual.size() != reference.size()) return false;
+    size_t differences = 0;
+    for (size_t i = 0; i < actual.size(); ++i)
+        differences += actual[i] != reference[i];
+    // Scalar reference rotation and SIMD rotation may differ at a rounding
+    // boundary. A mismatched *coordinate system* differs in many positions.
+    return differences <= allowed_different_bytes;
+}
+
+static bool near_vectors(const std::vector<float>& a,
+                         const std::vector<float>& b, float tolerance = 0.00001f) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (std::abs(a[i] - b[i]) > tolerance) return false;
+    return true;
+}
+
 static void check_l2(QuantMode qmode) {
     constexpr size_t dim = 13;  // Also exercise a packed-vector tail.
     const auto training = samples(dim);
@@ -79,20 +99,20 @@ static void check_l2(QuantMode qmode) {
 
     // BIN1 ROTATIONAL must use median thresholds, not the BETTER heuristic.
     if (qmode == QuantMode::BIN1)
-        require(trained.get_thresholds() == reference.get_thresholds(),
+        require(near_vectors(trained.get_thresholds(), reference.get_thresholds()),
                 "ROTATIONAL L2 thresholds must be rotated medians");
     else if (qmode == QuantMode::INT4 || qmode == QuantMode::INT8) {
-        require(trained.get_scale() == reference.get_scale(),
+        require(near_vectors(trained.get_scale(), reference.get_scale()),
                 "ROTATIONAL L2 scale calibrated in wrong basis");
-        require(trained.get_minval() == reference.get_minval(),
+        require(near_vectors(trained.get_minval(), reference.get_minval()),
                 "ROTATIONAL L2 range calibrated in wrong basis");
     }
 
     for (size_t i = 0; i < training.size(); ++i) {
         const auto expected = code(reference, rotated[i]);
-        require(code(trained, training[i]) == expected,
+        require(same_codes(code(trained, training[i]), expected),
                 "ROTATIONAL L2 disagrees with manually rotated reference");
-        require(code(fitted, training[i]) == expected,
+        require(code(fitted, training[i]) == code(trained, training[i]),
                 "ROTATIONAL L2 fit disagrees with constructor");
     }
 
@@ -137,16 +157,16 @@ static void check_ip(QuantMode qmode) {
                          reference.get_mean()[d]) < 0.00001,
                 "IP mean belongs in rotated coordinate system");
     if (qmode == QuantMode::INT4 || qmode == QuantMode::INT8) {
-        require(trained.get_scale() == reference.get_scale(),
+        require(near_vectors(trained.get_scale(), reference.get_scale()),
                 "ROTATIONAL IP scale calibrated in wrong basis");
-        require(trained.get_offset() == reference.get_offset(),
+        require(near_vectors(trained.get_offset(), reference.get_offset()),
                 "ROTATIONAL IP offset calibrated in wrong basis");
     }
     for (size_t i = 0; i < training.size(); ++i) {
         const auto expected = code(reference, rotated[i]);
-        require(code(trained, training[i]) == expected,
+        require(same_codes(code(trained, training[i]), expected),
                 "ROTATIONAL IP disagrees with manually rotated reference");
-        require(code(fitted, training[i]) == expected,
+        require(code(fitted, training[i]) == code(trained, training[i]),
                 "ROTATIONAL IP fit disagrees with constructor");
     }
 
