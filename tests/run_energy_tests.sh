@@ -35,7 +35,7 @@ compile_header_layout legacy -DSCHMATE_TEST_LEGACY_HEADERS_FIRST
 # This runner links only the core HNSW objects above. vector_persistence
 # also exercises BertIndex/SBertGGML, whose model and GGML symbols must be
 # linked through the full CMake sbert_core target; see instructions below.
-for test_name in vector_energy test_q8_passthrough test_lowbit_pass test_float_passthrough test_simd_storage; do
+for test_name in vector_energy test_q8_passthrough test_lowbit_pass test_float_passthrough test_simd_storage rotational_quantization; do
     TMPDIR="$test_build" "$cxx" "${flags[@]}" -c "$repo/tests/$test_name.cpp" -o "$test_build/$test_name.o"
     "$cxx" "${flags[@]}" "$test_build/$test_name.o" "${objects[@]}" "$linker_flag" -o "$test_build/$test_name"
     (cd "$test_build" && "./$test_name")

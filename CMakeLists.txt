@@ -95,7 +95,7 @@ target_link_libraries(sbert_core
 if(SCHMATE_BUILD_ENERGY_TESTS)
     enable_testing()
     find_package(Threads REQUIRED)
-    foreach(test_name vector_energy vector_persistence search_energy header_layout test_lowbit_pass)
+    foreach(test_name vector_energy vector_persistence search_energy header_layout test_lowbit_pass rotational_quantization)
         add_executable(${test_name}_test tests/${test_name}.cpp)
         target_link_libraries(${test_name}_test PRIVATE sbert_core Threads::Threads)
         add_test(NAME ${test_name} COMMAND ${test_name}_test)
@@ -126,6 +126,11 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     target_compile_definitions(header_layout_legacy_test PRIVATE SCHMATE_TEST_LEGACY_HEADERS_FIRST)
     target_link_libraries(header_layout_legacy_test PRIVATE sbert_core Threads::Threads)
     add_test(NAME header_layout_legacy COMMAND header_layout_legacy_test)
+
+    # Manual performance experiment, intentionally not a CTest.
+    # It runs many full HNSW builds plus exhaustive FP32/codec oracles.
+    add_executable(rotation_comparison tests/rotation_comparison.cpp)
+    target_link_libraries(rotation_comparison PRIVATE sbert_core Threads::Threads)
 endif()
 
 # =========================

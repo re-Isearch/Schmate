@@ -5,6 +5,7 @@
 #include <random>
 
 #include "pearson_corr.h"
+#include "random_rotation.h"
 
 /*
 Inner Product Quantized Space for HNSW
@@ -213,6 +214,8 @@ inline float ip_int8_neon(const uint8_t* a,
 template<typename T=float>
 class SpaceQuantizedIP : public SpaceInterface<float> {
 public:
+    // Test-only inspection of private calibration state.
+    friend struct RotationalQuantizationTestAccess;
     using DISTFUNC_TYPE = DISTFUNC<float>;
     static constexpr double reference_energy = 3932.0;
 
@@ -320,6 +323,14 @@ public:
             }
         }
         
+        // Train and encode in one coordinate system.
+        std::vector<std::vector<T>> rotated_samples;
+        const auto* training_samples = sample_embeddings;
+        if (use_rotation_ && sample_embeddings && !sample_embeddings->empty()) {
+            rotated_samples = rotate_training_samples(*training_samples);
+            training_samples = &rotated_samples;
+        }
+
         if (bin_mode == OptBinModeIP::CENTROID || bin_mode == OptBinModeIP::RABITQ) {
             if (centroid_.empty()) {
                 centroid_.assign(dim_, T(0));
@@ -342,11 +353,11 @@ public:
         } else if (qmode==QuantModeIP::BIN1) {
             bytes_per_vector=(dim_+7)/8;
             
-            if (sample_embeddings) {
-                compute_mean(*sample_embeddings);
+            if (training_samples) {
+                compute_mean(*training_samples);
                 
                 if (bin_mode == OptBinModeIP::CENTROID || bin_mode == OptBinModeIP::RABITQ) {
-                    train_centroid(*sample_embeddings);
+                    train_centroid(*training_samples);
                 }
             }
         } else if (qmode==QuantModeIP::INT158) {
@@ -355,13 +366,13 @@ public:
             ternary_threshold_high_.assign(dim_, T(0));
             ternary_scale_.assign(dim_, T(1));
             
-            if (sample_embeddings) {
-                compute_mean(*sample_embeddings);
+            if (training_samples) {
+                compute_mean(*training_samples);
                 if (bin_mode == OptBinModeIP::CENTROID) {
-                    train_centroid(*sample_embeddings);
+                    train_centroid(*training_samples);
                     compute_ternary_thresholds_from_centroid();
                 } else {
-                    compute_ternary_thresholds(*sample_embeddings);
+                    compute_ternary_thresholds(*training_samples);
                 }
             }
         } else {
@@ -369,14 +380,14 @@ public:
             bytes_per_vector=(qmode==QuantModeIP::INT8)?dim_:(dim_+1)/2;
             scale.assign(dim_,1); offset.assign(dim_,0); scale_rcp.assign(dim_,1);
             
-            if (sample_embeddings) {
-                compute_mean(*sample_embeddings);
+            if (training_samples) {
+                compute_mean(*training_samples);
                 if (bin_mode == OptBinModeIP::CENTROID) {
-                    train_centroid(*sample_embeddings);
-                    compute_scale_offset_from_centroid(*sample_embeddings, 
+                    train_centroid(*training_samples);
+                    compute_scale_offset_from_centroid(*training_samples, 
                                                       (qmode==QuantModeIP::INT8)?255.0:15.0);
                 } else {
-                    compute_scale_offset(*sample_embeddings,
+                    compute_scale_offset(*training_samples,
                                         (qmode==QuantModeIP::INT8)?255.0:15.0);
                 }
             }
@@ -512,54 +523,21 @@ public:
         }
     }
     
+    // Random orthogonal rotation, not PCA.
     void compute_rotation_matrix(const std::vector<std::vector<T>>& samples) {
-        const size_t n = samples.size();
-        if (n == 0) return;
-        
-        // HNSWDEBUG << "  Computing rotation matrix via PCA...";
-        
-        // Random orthogonal matrix using Gram-Schmidt
-        std::mt19937 rng(42);
-        std::normal_distribution<T> dist(0, 1);
-        
-        for (size_t i = 0; i < dim_; ++i) {
-            std::vector<T> vec(dim_);
-            for (size_t j = 0; j < dim_; ++j) {
-                vec[j] = dist(rng);
-            }
-            
-            // Gram-Schmidt orthogonalization
-            for (size_t k = 0; k < i; ++k) {
-                T dot = 0;
-                for (size_t j = 0; j < dim_; ++j) {
-                    dot += vec[j] * rotation_matrix_[k * dim_ + j];
-                }
-                for (size_t j = 0; j < dim_; ++j) {
-                    vec[j] -= dot * rotation_matrix_[k * dim_ + j];
-                }
-            }
-            
-            // Normalize
-            T norm = 0;
-            for (size_t j = 0; j < dim_; ++j) {
-                norm += vec[j] * vec[j];
-            }
-            norm = std::sqrt(norm);
-            
-            if (norm > 1e-6) {
-                for (size_t j = 0; j < dim_; ++j) {
-                    rotation_matrix_[i * dim_ + j] = vec[j] / norm;
-                }
-            } else {
-                for (size_t j = 0; j < dim_; ++j) {
-                    rotation_matrix_[i * dim_ + j] = (i == j) ? T(1) : T(0);
-                }
-            }
-        }
-        
-        // HNSWDEBUG << " done";
+        if (samples.empty()) return;
+        generate_random_rotation(dim_, rotation_matrix_);
     }
-    
+
+    std::vector<std::vector<T>> rotate_training_samples(
+        const std::vector<std::vector<T>>& samples) const {
+        std::vector<std::vector<T>> rotated(
+            samples.size(), std::vector<T>(dim_));
+        for (size_t i = 0; i < samples.size(); ++i)
+            apply_rotation(samples[i].data(), rotated[i].data());
+        return rotated;
+    }
+
     void apply_rotation(const T* input, T* output) const {
 #if defined(HNSW_SIMD_AVX2)
         for (size_t i = 0; i < dim_; ++i) {
@@ -754,17 +732,19 @@ public:
     const size_t n = sample_embeddings.size();
     // HNSWDEBUG << "  [SpaceQuantizedIP::fit] Training on " << n << " samples, dim=" << dim_;
     
-    // Compute mean
-    compute_mean(sample_embeddings);
-    
-    // Initialize rotation matrix if needed
+    // The rotated data determines the same mean and scaling used by quantize().
+    std::vector<std::vector<T>> rotated_samples;
+    const auto* calibration_samples = &sample_embeddings;
     if (use_rotation_) {
         compute_rotation_matrix(sample_embeddings);
+        rotated_samples = rotate_training_samples(sample_embeddings);
+        calibration_samples = &rotated_samples;
     }
+    compute_mean(*calibration_samples);
     
     // Initialize centroid if using CENTROID or RaBitQ modes
     if (bin_mode_ == OptBinModeIP::CENTROID || bin_mode_ == OptBinModeIP::RABITQ) {
-        train_centroid(sample_embeddings);
+        train_centroid(*calibration_samples);
     }
     
     // Compute quantization parameters based on mode
@@ -776,16 +756,16 @@ public:
         if (bin_mode_ == OptBinModeIP::CENTROID) {
             compute_ternary_thresholds_from_centroid();
         } else {
-            compute_ternary_thresholds(sample_embeddings);
+            compute_ternary_thresholds(*calibration_samples);
         }
         // HNSWDEBUG << "  [INT158] Ternary thresholds computed";
     } else if (qmode_ == QuantModeIP::INT4 || qmode_ == QuantModeIP::INT8) {
         // INT4/INT8 quantization
         double levels = (qmode_ == QuantModeIP::INT8) ? 255.0 : 15.0;
         if (bin_mode_ == OptBinModeIP::CENTROID) {
-            compute_scale_offset_from_centroid(sample_embeddings, levels);
+            compute_scale_offset_from_centroid(*calibration_samples, levels);
         } else {
-            compute_scale_offset(sample_embeddings, levels);
+            compute_scale_offset(*calibration_samples, levels);
         }
         // HNSWDEBUG << "  [" << (qmode_ == QuantModeIP::INT8 ? "INT8" : "INT4") << "] Scale/offset computed";
     }
