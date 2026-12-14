@@ -874,8 +874,10 @@ bool SpecificationString::parse(const std::string& s) {
         auto mode = string_to_bin_mode(tokens[2]);
         if (mode) mode_ = *mode;
 	if (mode_ == OptBinMode::RABITQ || mode_ == OptBinMode::RESIDUAL_BIN ||
-            mode_ == OptBinMode::RESIDUAL_BIN_EXTENDED)
+            mode_ == OptBinMode::RESIDUAL_BIN_EXTENDED) {
 	  quantization_ = QuantMode::BIN1;
+          storage_type_ = StorageType::BIN1;
+        }
         use_storage_ = false;
     }
 
