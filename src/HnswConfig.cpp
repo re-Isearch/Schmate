@@ -94,8 +94,11 @@ std::optional<OptBinMode>  string_to_bin_mode(const std::string& s) {
    if (s == "Better")     return OptBinMode::BETTER;
    if (s == "Centroid")   return OptBinMode::CENTROID;
    if (s == "Rotational") return OptBinMode::ROTATIONAL;
-   if (s == "RaBitQ")     return OptBinMode::RABITQ;
-   if (s == "RaBitQ-Ex")  return OptBinMode::RABITQ_EXTENDED; 
+   if (s == "RaBitQ")                    return OptBinMode::RABITQ;
+   if (s == "ResidualBinLegacy" ||
+       s == "RaBitQLegacy")               return OptBinMode::RESIDUAL_BIN_LEGACY;
+   if (s == "ResidualBinExtendedLegacy" ||
+       s == "RaBitQ-Ex")                  return OptBinMode::RESIDUAL_BIN_EXTENDED_LEGACY;
    LOG_ERROR_S() << "Unknown/unsupported bin_mode: " << s << "\n";
    return std::nullopt;
 }
@@ -108,8 +111,9 @@ std::string bin_mode_to_string(OptBinMode mode)
       case OptBinMode::BETTER:          return "Better";
       case OptBinMode::CENTROID:        return "Centroid";
       case OptBinMode::ROTATIONAL:      return "Rotational";
-      case OptBinMode::RABITQ:          return "RaBitQ";
-      case OptBinMode::RABITQ_EXTENDED: return "RaBitQ-Ex";
+      case OptBinMode::RABITQ:                       return "RaBitQ";
+      case OptBinMode::RESIDUAL_BIN_LEGACY:          return "ResidualBinLegacy";
+      case OptBinMode::RESIDUAL_BIN_EXTENDED_LEGACY: return "ResidualBinExtendedLegacy";
    }
   // NOT REACHED
   return "";
