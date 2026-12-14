@@ -1030,7 +1030,8 @@ std::optional<OptBinMode>  string_to_bin_mode(const std::string& s) {
    if (s == "centroid")   return OptBinMode::CENTROID;
    if (s == "rotational") return OptBinMode::ROTATIONAL;
    if (s == "RaBitQ")     return OptBinMode::RABITQ;
-   if (s == "RaBitQ-Ex")  return OptBinMode::RABITQ_EXTENDED; 
+   if (s == "ResidualBin") return OptBinMode::RESIDUAL_BIN;
+   if (s == "ResidualBinEx")  return OptBinMode::RESIDUAL_BIN_EXTENDED; 
    LOG_ERROR_S() << "Unknown/unsupported bin_mode: " << s << "\n";
    return std::nullopt;
 }
@@ -1044,7 +1045,8 @@ std::string bin_mode_to_string(OptBinMode mode)
       case OptBinMode::CENTROID:        return "centroid";
       case OptBinMode::ROTATIONAL:      return "rotational";
       case OptBinMode::RABITQ:          return "RaBitQ";
-      case OptBinMode::RABITQ_EXTENDED: return "RaBitQ-Ex";
+      case OptBinMode::RESIDUAL_BIN_EXTENDED: return "ResidualBinEx";
+   case OptBinMode::RESIDUAL_BIN: return "ResidualBin";
    }
   // NOT REACHED
   return "";
