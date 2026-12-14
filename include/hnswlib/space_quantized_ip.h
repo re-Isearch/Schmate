@@ -281,6 +281,11 @@ public:
           qmode_(qmode), use_normalization_(normalize) {
 
         assert(dim>0);
+        // RaBitQ uses an asymmetric query code and a different payload.
+        // Construct SpaceRaBitQ through UnifiedIndex, never this legacy space.
+        if (bin_mode_ == OptBinMode::RABITQ)
+            throw std::invalid_argument("RaBitQ requires SpaceRaBitQ, not the legacy residual quantizer");
+
 
 	count_         = 0;
 	buffer_count_  = 0;
