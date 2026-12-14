@@ -150,13 +150,13 @@ static void check_l2(QuantMode qmode) {
     const std::string file = "rotation-l2-" + std::to_string(int(qmode)) + ".params";
     {
         std::ofstream out(file, std::ios::binary);
-        require(trained.save_quantization_params(out),
+        require(static_cast<const SpaceInterface<float>&>(trained).save_quantization_params(out),
                 "cannot write rotational L2 parameters");
     }
     SpaceQuantized<float> loaded(dim, storage, qmode, OptBinMode::ROTATIONAL);
     {
         std::ifstream in(file, std::ios::binary);
-        require(loaded.load_quantization_params(in),
+        require(static_cast<SpaceInterface<float>&>(loaded).load_quantization_params(in),
                 "cannot read rotational L2 parameters");
     }
     std::filesystem::remove(file);
@@ -204,13 +204,13 @@ static void check_ip(QuantMode qmode) {
     const std::string file = "rotation-ip-" + std::to_string(int(qmode)) + ".params";
     {
         std::ofstream out(file, std::ios::binary);
-        require(trained.save_quantization_params(out),
+        require(static_cast<const SpaceInterface<float>&>(trained).save_quantization_params(out),
                 "cannot write rotational IP parameters");
     }
     SpaceQuantizedIP<float> loaded(dim, storage, qmode, OptBinMode::ROTATIONAL);
     {
         std::ifstream in(file, std::ios::binary);
-        require(loaded.load_quantization_params(in),
+        require(static_cast<SpaceInterface<float>&>(loaded).load_quantization_params(in),
                 "cannot read rotational IP parameters");
     }
     std::filesystem::remove(file);
