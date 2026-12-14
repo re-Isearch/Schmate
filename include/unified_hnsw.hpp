@@ -350,7 +350,10 @@ friend class UnifiedIndex;
 
 private:
     inline static constexpr uint32_t magic_  = sizeof(size_t) == sizeof(uint64_t) ?  0x484E5357 : 0x57534E48;
-    inline static constexpr uint8_t version_ = 3;
+    // V4 introduces a distinct RaBitQ payload, an asymmetric query codec,
+    // and remaps the former residual-binary quantization modes.
+    // V3 indexes must be rebuilt; the loader rejects incompatible versions.
+    inline static constexpr uint8_t version_ = 4;
 };
 
 
