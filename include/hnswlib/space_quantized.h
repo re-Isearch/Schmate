@@ -65,6 +65,8 @@ namespace hnswlib {
 template<typename T=float>
 class SpaceQuantized : public SpaceInterface<float> {
 public:
+    // Test-only inspection of private calibration state.
+    friend struct RotationalQuantizationTestAccess;
     using DISTFUNC_TYPE = DISTFUNC<float>;
 
     size_t dim;
