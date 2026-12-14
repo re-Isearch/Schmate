@@ -1,0 +1,116 @@
+# One-bit RaBitQ experiment (HIX v4)
+
+This branch adds an experimental zero-centroid variant of the one-bit RaBitQ
+estimator described by Gao and Long, *RaBitQ: Quantizing High-Dimensional
+Vectors with a Theoretical Error Bound for Approximate Nearest Neighbor Search*
+(SIGMOD 2024). It replaces the former `RaBitQ` label with two **distinct
+modes**. It is not a claim to reproduce the full reference indexing system.
+
+## Names and compatibility
+
+| Option | Meaning | 384D payload |
+| --- | --- | --- |
+| `RABITQ` | One-bit sign code, per-vector alignment factor, asymmetric FP32 query | 60 B |
+| `RESIDUAL_BIN` | Original experimental binary + top-16 residual heuristic | 112 B |
+| `RESIDUAL_BIN_EXTENDED` | Original binary + top-64 heuristic | 304 B |
+
+Stored `RABITQ` payload: four-byte data marker; `ceil(dim/8)` sign bytes;
+stored squared norm (FP32); alignment scale (FP32).
+
+Transient query payload: four-byte query marker; squared query norm (FP32);
+`dim` rotated FP32 coordinates. A 384D query is therefore 1544 bytes, **not**
+a 60-byte data code. This is intentional and necessary to preserve query
+amplitude information.
+
+The header version is **HIX v4**. A v3 index cannot be opened, regardless of
+which quantizer it used. Rebuild indexes from source vectors; renaming an
+existing v3 HIX file does not convert it.
+
+## Zero-centroid estimator
+
+With common, seeded orthogonal transform `R`, data vector `x` and query
+`q` (which need not have unit norm), store:
+
+- `bits_i = sign((R*x)_i)`
+- `n2 = ||x||²`
+- `scale = n2 / sum_i abs((R*x)_i)`
+
+Encode the query as `R*q` and retain `||q||²`. The asymmetric estimator is
+
+```text
+dot_est(x, q) = scale * sum_i bits_i * (R*q)_i
+L2_est        = n2 + ||q||² - 2*dot_est
+IP_est        = 1 - dot_est
+```
+
+The self-dot identity `dot_est(x,x)=||x||²` provides a deterministic
+regression test. The estimator is the **zero-centroid specialization** of
+one-bit RaBitQ, so it does not yet include center selection, the paper's
+high-probability error-bound candidate pruning or query 4-bit compression.
+Zero-centroid is a reasonable starting point on unit-normalized semantic
+embeddings but may be suboptimal on clustered or non-centered datasets.
+
+## Important HNSW qualification
+
+Schmate's HNSW API currently uses a single distance callback for both index
+construction and query traversal. In this experiment, that callback
+distinguishes stored data from encoded queries via a small payload marker:
+
+- data/data: symmetric random-hyperplane sign-correlation distance proxy
+  (used during graph construction and graph maintenance);
+- query/data: actual asymmetric, alignment-corrected RaBitQ estimator;
+- data/query: same asymmetric estimator after swapping argument order.
+
+**Graph construction is not faithful to the paper's FP32 graph-construction
+route.** The data/data proxy is explicitly approximate, so HNSW recall may
+be lower even when exhaustive RaBitQ estimator recall is good. A second
+experiment should build graph edges from original FP32 values while storing
+RaBitQ codes for search. That change will require separating the HNSW
+construction distance from the query distance or using a temporary FP32
+graph-build representation.
+
+This experiment should therefore report both exhaustive quantized-estimator
+recall versus FP32 and HNSW recall versus the estimator's own oracle.
+
+## Running
+
+Enable `SCHMATE_BUILD_ENERGY_TESTS` at CMake configure time and build:
+
+```bash
+cmake --build build --target rabitq_v1_test rotation_comparison
+ctest --test-dir build -R '^rabitq_v1$' --output-on-failure
+./build/rotation_comparison 5000 100 10 200 l2
+./build/rotation_comparison 5000 100 10 200 ip
+```
+
+The comparison benchmark is deliberately **not** registered with CTest. It
+runs multiple HNSW builds plus exhaustive FP32 and codec-native scans. Its
+held-out, normalized 384D synthetic queries are not a substitute for real
+semantic passages or production-query evaluation.
+
+### Research code and old residual heuristic
+
+`RESIDUAL_BIN` and `RESIDUAL_BIN_EXTENDED` were previously named
+`RABITQ` and `RABITQ_EXTENDED`. They do not use the paper's correction
+factor, and have known quality limitations:
+
+- L2: residuals are selected by differing dimension IDs, but the original
+  heuristic compares their positions without storing those IDs. Their
+  reconstruction threshold also differs from the bit-encoding threshold.
+- IP: the original reconstruction error is identically zero when the bit
+  follows the sign of the mean-centered original value.
+
+These legacy heuristics are retained separately for comparison. Their
+behavior must not be used to validate the Gao/Long RaBitQ algorithm.
+
+The HIX format bump alone does not fix those issues. Fixing and independently
+benchmarking a dimension-aware sparse-residual alternative is a separate
+engineering change.
+
+## Interpretation
+
+Be especially wary of high **HNSW/oracle** agreement: that demonstrates the
+graph is finding neighbors according to the *codec's own metric*, not that
+the metric is a good approximation to FP32 or that retrieved text is relevant.
+Use exact FP32 ground truth, top-k candidate coverage, and representative
+semantic retrieval quality before enabling the new mode by default.
