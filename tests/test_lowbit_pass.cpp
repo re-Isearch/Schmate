@@ -227,8 +227,8 @@ static void test_obsolete_hix_version() {
     file.seekg(sizeof(uint32_t));
     char version = 0;
     file.read(&version, 1);
-    require(version == 3, "new indexes must use HIX v3");
-    version = 2;
+    require(version == 4, "new indexes must use HIX v4");
+    version = 3;
     file.seekp(sizeof(uint32_t));
     file.write(&version, 1);
     file.close();
