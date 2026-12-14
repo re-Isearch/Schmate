@@ -78,6 +78,17 @@ void UnifiedIndex::create_float_space() {
 }
 
 void UnifiedIndex::create_quantized_space() {
+    if (bin_mode_ == OptBinMode::RABITQ) {
+        if (quantization_ != QuantMode::BIN1 || storage_type_ != StorageType::BIN1)
+            throw std::invalid_argument("RaBitQ v1 requires BIN1 storage");
+        if (metric_ != Metric::L2 && metric_ != Metric::IP &&
+            metric_ != Metric::Cosine)
+            throw std::invalid_argument("RaBitQ v1 supports L2, IP or cosine");
+        if (metric_ == Metric::Cosine) normalize_ = true;
+        space_ = std::make_unique<SpaceRaBitQ>(
+            dim_, metric_ == Metric::IP || metric_ == Metric::Cosine);
+        return;
+    }
     switch (metric_) {
         case Metric::L1:
            throw std::runtime_error ("L1 Space Quantization is NOT SUPPORTED!");
@@ -362,8 +373,8 @@ std::vector<std::pair<float, labeltype>>
 
 
     std::vector<uint8_t> quantized;
-    quantized.resize(space_->get_data_size()); // was get_bytes_per_vector());
-    space_->quantize(query, quantized.data());
+    quantized.resize(space_->get_query_data_size()); // was get_bytes_per_vector());
+    space_->quantize_query(query, quantized.data());
 
     // With PASS (pass-through we NEVER rescore)
     const double score_scale = query_similarity_scale(quantized.data());
@@ -414,8 +425,8 @@ std::priority_queue<std::pair<float, labeltype>> UnifiedIndex::searchKnn_interna
    }
 
     std::vector<uint8_t> quantized;
-    quantized.resize(space_->get_data_size()); // was get_bytes_per_vector());
-    space_->quantize(query, quantized.data());
+    quantized.resize(space_->get_query_data_size()); // was get_bytes_per_vector());
+    space_->quantize_query(query, quantized.data());
 
     const double score_scale = query_similarity_scale(quantized.data());
     if (!use_rescoring || !enable_rescoring_ || bin_mode_ == OptBinMode::PASS) {
@@ -532,8 +543,8 @@ std::vector<std::pair<float, labeltype>> UnifiedIndex::searchWithStopCondition(
         
     } else {
         std::vector<uint8_t> quantized;
-        quantized.resize(space_->get_data_size());
-        space_->quantize(query_ptr, quantized.data());
+        quantized.resize(space_->get_query_data_size());
+        space_->quantize_query(query_ptr, quantized.data());
         const double score_scale = query_similarity_scale(quantized.data());
         
         auto candidates = index_->searchKnn(quantized.data(), max_cand, isIdAllowed);
