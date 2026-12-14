@@ -79,7 +79,7 @@ void UnifiedIndex::create_float_space() {
 
 void UnifiedIndex::create_quantized_space() {
     if (bin_mode_ == OptBinMode::RABITQ) {
-        if (quantization_ != QuantMode::BIN1 || storage_type_ != StorageType::BIN1)
+        if (quantization_ != QuantMode::BIN1)
             throw std::invalid_argument("RaBitQ v1 requires BIN1 storage");
         if (metric_ != Metric::L2 && metric_ != Metric::IP &&
             metric_ != Metric::Cosine)
