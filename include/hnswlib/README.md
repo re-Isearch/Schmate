@@ -118,15 +118,25 @@ model, corpus, metric and codec.
 ## Other quantization and rescoring paths
 
 The quantizer layer includes `BIN1`, `INT158`, `INT4` and `INT8`
-modes; `OptBinMode` includes `STANDARD`, `BETTER`, `CENTROID`,
-`ROTATIONAL`, `RABITQ` and `RABITQ_EXTENDED`. These are **different
-strategies**, not alternative spellings for a low-bit PASS format.
+modes. Under **HIX v4** the modes `RABITQ`, `RESIDUAL_BIN`, and
+`RESIDUAL_BIN_EXTENDED` are distinct:
 
-The current Schmate `RaBitQ` modes use a binary HNSW code plus a small
-FP32 residual for selected dimensions. At 384 dimensions, the regular
-mode's binary-plus-residual payload is approximately **112 bytes**;
-the extended mode is approximately **304 bytes**, before graph links.
-These are storage-layout figures, **not quality or latency guarantees**.
+- `RABITQ` is a new, experimental one-bit RaBitQ implementation with a
+  zero centroid, a seeded random orthogonal transform, a per-data-vector
+  alignment factor, and an **asymmetric floating-point query code**. At
+  384D the stored code occupies 60 bytes (48 sign bytes, 8 bytes of
+  factors, 4 bytes of type tag). The query code is transient, 1544 bytes.
+  Graph construction currently uses a symmetric sign-correlation
+  **proxy**, unlike the paper's original-vector graph construction.
+  This implementation has not yet been benchmark-validated.
+- `RESIDUAL_BIN` and `RESIDUAL_BIN_EXTENDED` are the original Schmate
+  experimental binary-plus-sparse-residual codecs, formerly called
+  `RABITQ` and `RABITQ_EXTENDED`. Their original 384D payloads are
+  112 and 304 bytes. They are **not implementations of the Gao–Long
+  RaBitQ estimator** and retain known residual-coordinate limitations.
+
+The HIX v4 loader explicitly refuses v3 files. Rebuild existing indexes
+before using this branch. See [RaBitQ HIX v4](../../docs/RaBitQ_HIX4.md).
 
 For a **non-PASS** quantized index, `UnifiedIndex` can optionally keep
 original FP32 vectors in `LSMVectorStorage`, including memory-mapped
@@ -145,7 +155,7 @@ Historical M1 benchmarks and blanket recommendations such as
 against an FP32 reference and a representative corpus before choosing a
 storage/quantization tradeoff.
 
-## Schmate HIX persistence: version 3
+## Schmate HIX persistence: version 4
 
 The application-facing `UnifiedIndex` saves a **HIX header** followed by
 its index data. The header records the model identifier, embedding
@@ -154,7 +164,7 @@ rescoring configuration, Matryoshka dimension and graph settings.
 
 - The **magic** identifies the format family.
 - The **version** distinguishes incompatible layouts/codecs. It is
-  currently **3**.
+  currently **4**.
 - A mismatched model, dimension, metric or representation is rejected
   before adopting the graph.
 - A v2 file is rejected with
@@ -200,7 +210,7 @@ int main() {
     index.addPoint(embedding.data(), 42);
     index.setEf(64);
     auto hits = index.searchKnnCloserFirst(embedding.data(), 5, false);
-    index.saveIndex("example.hix"); // HIX v3
+    index.saveIndex("example.hix"); // HIX v4
 
     return hits.empty() ? 1 : 0;
 }
