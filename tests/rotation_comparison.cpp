@@ -198,7 +198,9 @@ static Result run_quant(const Dataset& dataset, const Neighbors& exact,
 
     const auto t0 = Clock::now();
     std::unique_ptr<Space> space;
-    if (ip)
+    if (mode.bin == hnswlib::OptBinMode::RABITQ)
+        space = std::make_unique<hnswlib::SpaceRaBitQ>(dim, ip);
+    else if (ip)
         space = std::make_unique<hnswlib::SpaceQuantizedIP<float>>(
             dim, mode.storage, mode.quant, mode.bin, &training);
     else
@@ -217,10 +219,10 @@ static Result run_quant(const Dataset& dataset, const Neighbors& exact,
     r.corpus_encode_ms = millis(t2, t3);
 
     std::vector<std::vector<uint8_t>> query_codes(
-        dataset.queries.size(), std::vector<uint8_t>(r.bytes));
+        dataset.queries.size(), std::vector<uint8_t>(space->get_query_data_size()));
     const auto t4 = Clock::now();
     for (size_t q = 0; q < query_codes.size(); ++q)
-        space->quantize(dataset.queries[q].data(), query_codes[q].data());
+        space->quantize_query(dataset.queries[q].data(), query_codes[q].data());
     const auto t5 = Clock::now();
     r.query_encode_us = 1000.0 * millis(t4, t5) / query_codes.size();
 
@@ -306,7 +308,9 @@ int main(int argc, char** argv) {
                 hnswlib::OptBinMode::ROTATIONAL, hnswlib::StorageType::BIN1},
             {"BIN1 better", hnswlib::QuantMode::BIN1,
                 hnswlib::OptBinMode::BETTER, hnswlib::StorageType::BIN1},
-            {"BIN1 RaBitQ exp", hnswlib::QuantMode::BIN1,
+            {"BIN1 residual OLD", hnswlib::QuantMode::BIN1,
+                hnswlib::OptBinMode::RESIDUAL_BIN_LEGACY, hnswlib::StorageType::BIN1},
+            {"BIN1 RaBitQ v1", hnswlib::QuantMode::BIN1,
                 hnswlib::OptBinMode::RABITQ, hnswlib::StorageType::BIN1},
             {"INT158 standard", hnswlib::QuantMode::INT158,
                 hnswlib::OptBinMode::STANDARD, hnswlib::StorageType::INT2},
@@ -350,7 +354,7 @@ int main(int argc, char** argv) {
                   << " (averaged across held-out queries).\n"
                   << "B/vec is payload only. Search excludes query encoding.\n"
                   << "HNSW/oracle is tie-sensitive, particularly for BIN1.\n"
-                  << "RaBitQ exp is Schmate's historical experimental codec, "
+                  << "Residual OLD is Schmate's historical residual-binary codec, "
                   << "not a reference implementation of the published algorithm.\n";
         return 0;
     } catch (const std::exception& e) {
