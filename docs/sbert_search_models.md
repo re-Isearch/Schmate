@@ -81,19 +81,21 @@ matching a dimension is not enough.
 
 The utility retains a small LRU of index sessions and shared embedder
 instances. Eviction cannot free a model still referenced by an active index.
-No full model weights/tokenizer fingerprint is present in HIX v3, so the
+No full model weights/tokenizer fingerprint is present in HIX v4, so the
 stored identifier still cannot independently certify identical model files.
 
 ## No silent reindex
 
 **Neither use nor a configuration change rebuilds an index.**
 
-HIX v3 replaces the previous codec contract (including the signed low-bit
-encoders for INT2/INT3/INT5/INT6 and corrected L2 PASS units). The existing
-HIX loader rejects older files with `Obsolete format index file: re-index!`.
-The magic number and metadata layout are unchanged. Recreate indexes from the
-original corpus before using the updated binary. See
-[LowBitPassStorage.md](LowBitPassStorage.md) for codec and test details.
+**HIX v4** replaces the v3 representation to separate actual one-bit RaBitQ
+from Schmate's prior residual-binary heuristic and to support asymmetric query
+encoding. The v3 signed low-bit PASS encoders and corrected L2 PASS distances
+are retained unchanged. The loader rejects v3 and older HIX files with
+`Obsolete format index file: re-index!`; reindex the original corpus rather
+than attempting an in-place rename. See
+[LowBitPassStorage.md](LowBitPassStorage.md) and
+[RaBitQ_HIX4.md](RaBitQ_HIX4.md).
 
 An existing HIX controls its own representation. Attempts to change
 model/index-structural parameters using the interactive set command are
