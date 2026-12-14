@@ -11,7 +11,7 @@ extern "C" {
 }
 #endif
 
-static const uint16_t config_version = 2;
+static const uint16_t config_version = 3;
 
 
 namespace hnswlib {
@@ -395,10 +395,29 @@ StorageType string_to_storage_type(const std::string& s)
         // Read version
         uint16_t version;
         read_value(version);
-        if (version != 1 && version != config_version) {
+        if (version != 1 && version != 2 && version != config_version) {
             throw std::runtime_error("Unsupported config version");
         }
-        specification = read_string(is); // Get the specification
+        std::string serialized_spec = read_string(is);
+        // HIX v4 repurposes the textual "RaBitQ" name for the actual
+        // asymmetric estimator. Old .hyp files must retain their original
+        // residual-binary meaning when loaded and rewritten as config v3.
+        if (version < 3) {
+            const std::string old_extended = "-RaBitQ-Ex";
+            const std::string old_regular = "-RaBitQ";
+            if (serialized_spec.size() >= old_extended.size() &&
+                serialized_spec.compare(serialized_spec.size() - old_extended.size(),
+                                        old_extended.size(), old_extended) == 0) {
+                serialized_spec.replace(serialized_spec.size() - old_extended.size(),
+                                        old_extended.size(), "-ResidualBinEx");
+            } else if (serialized_spec.size() >= old_regular.size() &&
+                       serialized_spec.compare(serialized_spec.size() - old_regular.size(),
+                                               old_regular.size(), old_regular) == 0) {
+                serialized_spec.replace(serialized_spec.size() - old_regular.size(),
+                                        old_regular.size(), "-ResidualBin");
+            }
+        }
+        specification = serialized_spec; // Get the specification
         model_name = read_string(is); // Get the model name
         // Read each field individually
         read_value(default_search_mode);
