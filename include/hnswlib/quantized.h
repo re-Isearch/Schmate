@@ -11,18 +11,18 @@ enum class QuantMode {
 };
 
 // PASS means the Float32 vectors were already quantized!
-// Numeric values 5 and 6 are already persisted in HIX v3 files and MUST
-// continue to mean the original residual-binary codec, including its legacy
-// metric behavior. Real one-bit RaBitQ gets a fresh ID (7).
+// HIX v4: the original, experimental residual-binary codec has its own
+// identity, separate from the RaBitQ paper's asymmetric 1-bit estimator.
+// HIX v3 rejects loading under v4 so these IDs may be reassigned.
 enum class OptBinMode : int {
     PASS=0, STANDARD=1, BETTER=2, CENTROID=3, ROTATIONAL=4,
-    RESIDUAL_BIN_LEGACY=5, RESIDUAL_BIN_EXTENDED_LEGACY=6,
-    RABITQ=7
+    RABITQ=5,
+    RESIDUAL_BIN=6, RESIDUAL_BIN_EXTENDED=7
 };
-static_assert(static_cast<int>(OptBinMode::RESIDUAL_BIN_LEGACY) == 5,
-              "Old on-disk residual codec ID must not change");
-static_assert(static_cast<int>(OptBinMode::RESIDUAL_BIN_EXTENDED_LEGACY) == 6,
-              "Old on-disk extended residual codec ID must not change");
+static_assert(static_cast<int>(OptBinMode::RABITQ) == 5,
+              "HIX v4 RaBitQ mode ID must be stable");
+static_assert(static_cast<int>(OptBinMode::RESIDUAL_BIN) == 6,
+              "HIX v4 residual-binary mode ID must be stable");
 
 // hnswlib.h imports SpaceQuantized while this header is still being read.
 // Make the PASS decoder visible before that include cycle reaches its caller.
