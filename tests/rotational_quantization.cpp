@@ -11,6 +11,37 @@
 #include <vector>
 #include "hnswlib/hnswlib.h"
 
+namespace hnswlib {
+// Keep quantizer inspection private.  Only this test helper can inspect the
+// calibration state; no new public API or runtime behavior is introduced.
+struct RotationalQuantizationTestAccess {
+    template <typename Space>
+    static const std::vector<float>& rotation(const Space& s) {
+        return s.get_rotation_matrix();
+    }
+    template <typename Space>
+    static const std::vector<float>& thresholds(const Space& s) {
+        return s.get_thresholds();
+    }
+    template <typename Space>
+    static const std::vector<float>& scale(const Space& s) {
+        return s.get_scale();
+    }
+    template <typename Space>
+    static const std::vector<float>& minval(const Space& s) {
+        return s.get_minval();
+    }
+    template <typename Space>
+    static const std::vector<float>& mean(const Space& s) {
+        return s.get_mean();
+    }
+    template <typename Space>
+    static const std::vector<float>& offset(const Space& s) {
+        return s.get_offset();
+    }
+};
+}  // namespace hnswlib
+
 using namespace hnswlib;
 
 static void require(bool test, const char* message) {
@@ -84,7 +115,7 @@ static void check_l2(QuantMode qmode) {
     const StorageType storage = toStorageType(qmode);
     SpaceQuantized<float> trained(dim, storage, qmode, OptBinMode::ROTATIONAL,
                                   &training);
-    const auto matrix = trained.get_rotation_matrix();
+    const auto matrix = RotationalQuantizationTestAccess::rotation(trained);
     check_rotation(matrix, dim);
 
     std::vector<std::vector<float>> rotated;
@@ -94,17 +125,17 @@ static void check_l2(QuantMode qmode) {
                                     &rotated);
     SpaceQuantized<float> fitted(dim, storage, qmode, OptBinMode::ROTATIONAL);
     fitted.fit(training);
-    require(fitted.get_rotation_matrix() == matrix,
+    require(RotationalQuantizationTestAccess::rotation(fitted) == matrix,
             "fit and constructor chose different rotations");
 
     // BIN1 ROTATIONAL must use median thresholds, not the BETTER heuristic.
     if (qmode == QuantMode::BIN1)
-        require(near_vectors(trained.get_thresholds(), reference.get_thresholds()),
+        require(near_vectors(RotationalQuantizationTestAccess::thresholds(trained), RotationalQuantizationTestAccess::thresholds(reference)),
                 "ROTATIONAL L2 thresholds must be rotated medians");
     else if (qmode == QuantMode::INT4 || qmode == QuantMode::INT8) {
-        require(near_vectors(trained.get_scale(), reference.get_scale()),
+        require(near_vectors(RotationalQuantizationTestAccess::scale(trained), RotationalQuantizationTestAccess::scale(reference)),
                 "ROTATIONAL L2 scale calibrated in wrong basis");
-        require(near_vectors(trained.get_minval(), reference.get_minval()),
+        require(near_vectors(RotationalQuantizationTestAccess::minval(trained), RotationalQuantizationTestAccess::minval(reference)),
                 "ROTATIONAL L2 range calibrated in wrong basis");
     }
 
@@ -139,7 +170,7 @@ static void check_ip(QuantMode qmode) {
     const StorageType storage = toStorageType(qmode);
     SpaceQuantizedIP<float> trained(dim, storage, qmode, OptBinMode::ROTATIONAL,
                                     &training);
-    const auto matrix = trained.get_rotation_matrix();
+    const auto matrix = RotationalQuantizationTestAccess::rotation(trained);
     check_rotation(matrix, dim);
 
     std::vector<std::vector<float>> rotated;
@@ -149,17 +180,17 @@ static void check_ip(QuantMode qmode) {
                                       &rotated);
     SpaceQuantizedIP<float> fitted(dim, storage, qmode, OptBinMode::ROTATIONAL);
     fitted.fit(training);
-    require(fitted.get_rotation_matrix() == matrix,
+    require(RotationalQuantizationTestAccess::rotation(fitted) == matrix,
             "IP fit and constructor chose different rotations");
 
     for (size_t d = 0; d < dim; ++d)
-        require(std::abs(double(trained.get_mean()[d]) -
-                         reference.get_mean()[d]) < 0.00001,
+        require(std::abs(double(RotationalQuantizationTestAccess::mean(trained)[d]) -
+                         RotationalQuantizationTestAccess::mean(reference)[d]) < 0.00001,
                 "IP mean belongs in rotated coordinate system");
     if (qmode == QuantMode::INT4 || qmode == QuantMode::INT8) {
-        require(near_vectors(trained.get_scale(), reference.get_scale()),
+        require(near_vectors(RotationalQuantizationTestAccess::scale(trained), RotationalQuantizationTestAccess::scale(reference)),
                 "ROTATIONAL IP scale calibrated in wrong basis");
-        require(near_vectors(trained.get_offset(), reference.get_offset()),
+        require(near_vectors(RotationalQuantizationTestAccess::offset(trained), RotationalQuantizationTestAccess::offset(reference)),
                 "ROTATIONAL IP offset calibrated in wrong basis");
     }
     for (size_t i = 0; i < training.size(); ++i) {
