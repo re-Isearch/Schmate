@@ -214,6 +214,8 @@ inline float ip_int8_neon(const uint8_t* a,
 template<typename T=float>
 class SpaceQuantizedIP : public SpaceInterface<float> {
 public:
+    // Test-only inspection of private calibration state.
+    friend struct RotationalQuantizationTestAccess;
     using DISTFUNC_TYPE = DISTFUNC<float>;
     static constexpr double reference_energy = 3932.0;
 
