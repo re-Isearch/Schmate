@@ -114,3 +114,68 @@ graph is finding neighbors according to the *codec's own metric*, not that
 the metric is a good approximation to FP32 or that retrieved text is relevant.
 Use exact FP32 ground truth, top-k candidate coverage, and representative
 semantic retrieval quality before enabling the new mode by default.
+
+
+## Recall and scaling acceptance benchmark
+
+The 5K-vector \`rotation_comparison\` is an algorithm diagnostic, not sufficient
+to establish performance on commodity hardware at real index sizes.
+\`rabitq_scale\` is a **manual** benchmark (not CTest) that runs only one
+space at a time: RaBitQ or FP32. It reports exact-FP32 truth,
+quantized HNSW recall@k, recall@k after exact FP32 reranking of the top
+candidate pool, build time, mean search/query-encode/rerank latency,
+single-thread effective QPS and peak process RSS.
+
+Build with:
+
+\`\`\`bash
+cmake -S . -B build -DSCHMATE_BUILD_ENERGY_TESTS=ON
+cmake --build build --target rabitq_scale
+\`\`\`
+
+Staged experiments on held-out *synthetic* Gaussian-cluster vectors
+(unit-normalized, 384D):
+
+\`\`\`bash
+./build/rabitq_scale 5000    100 10 400 200 l2 rabitq
+./build/rabitq_scale 100000   50 10 400 200 l2 rabitq
+./build/rabitq_scale 1000000  20 10 400 200 l2 rabitq
+\`\`\`
+
+Run \`fp32\` in place of \`rabitq\` for a separately allocated FP32-index
+baseline at the same N/Q/ef; each invocation builds one index only.
+The manual exact-FP32 oracle scans the full base per held-out query,
+so keep Q modest at million-vector sizes. \`efSearch\` is effectively
+at least \`candidates\`.
+
+**Prefer real held-out semantic embeddings** before making any claim about
+retrieval quality. Pass base and query \`.fvecs\` files as the final two
+arguments (each record has a little-endian 32-bit dimension followed by
+that many FP32 values):
+
+\`\`\`bash
+./build/rabitq_scale 100000 50 10 400 200 l2 rabitq \
+  /path/to/base.fvecs /path/to/queries.fvecs
+\`\`\`
+
+The benchmark reads the **first N base vectors and first Q held-out query
+vectors**, requires consistent dimensions, and unit-normalizes both before
+indexing/truth evaluation. Query records must not duplicate items in the
+base corpus. Candidate reranking uses exact FP32 distances against original
+base vectors; its cost is included in query latency and QPS.
+
+For clean comparisons, hold the model, normalization, query set, data
+distribution, hardware, M=16, efConstruction=200, k, candidate pool and
+efSearch constant while changing N or codec. Report the FP32 baseline,
+direct RaBitQ recall@10, and rescored recall@10 separately. Synthetic
+ten-cluster data is useful to isolate algorithms but cannot validate
+semantic retrieval quality.
+
+**Memory caveat:** the test retains the entire FP32 base in RAM for
+ground truth and reranking. Peak RSS includes those original vectors,
+HNSW allocations, shared rotation, and temporary memory. The printed
+60 bytes/vector is *payload only*: it excludes links, IDs, rotation,
+input vectors and all other index overhead. A standalone compressed-only
+production memory benchmark is still required before making total-RAM
+claims at 1M+ scale. This harness does not measure embedding generation,
+concurrent QPS, production storage IO, or multi-shard search.
