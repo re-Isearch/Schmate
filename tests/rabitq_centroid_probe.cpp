@@ -11,7 +11,7 @@
 // Usage:
 //   ./rabitq_centroid_probe [N=100000] [Q=50] [k=10]
 //                           [max_pool=5000] [centroids=10] [l2|ip]
-//                           [base.fvecs query.fvecs]
+//                           [base.fvecs query.fvecs] [--graph]
 //
 // The synthetic corpus and queries use the fixed, independent seeds of
 // rabitq_scale.cpp. All vectors are L2-normalized. For normalized vectors,
@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -50,6 +51,7 @@ struct Options {
     size_t max_pool = 5000;
     size_t centroid_count = 10;
     bool ip = false;
+    bool graph = false;
     std::string base_file, query_file;
 };
 
@@ -434,9 +436,13 @@ static Results evaluate(
 }
 
 static Options parse(int argc, char** argv) {
+    Options cfg;
+    if (argc > 1 && std::string(argv[argc - 1]) == "--graph") {
+        cfg.graph = true;
+        --argc;
+    }
     if (argc > 9)
         throw std::invalid_argument("too many arguments");
-    Options cfg;
     if (argc > 1) cfg.n = std::stoull(argv[1]);
     if (argc > 2) cfg.nq = std::stoull(argv[2]);
     if (argc > 3) cfg.k = std::stoull(argv[3]);
@@ -507,7 +513,8 @@ int main(int argc, char** argv) {
                   << " residual mean norm2=" << zero_codes.mean_residual_norm2
                   << '\n' << std::flush;
         // Keep only one encoded base in memory at a time.
-        zero_codes = Encoded{};
+        if (!cfg.graph)
+            zero_codes = Encoded{};
 
         const auto start_training = Clock::now();
         auto learned_centers = train_centroids(
@@ -557,12 +564,16 @@ int main(int argc, char** argv) {
                      "This is a candidate-recall experiment, not a "
                      "claim of real semantic retrieval quality.\n";
 
+        if (cfg.graph)
+            run_graph_probe(cfg, data, truth, space,
+                            zero_codes, learned_codes,
+                            learned_centers, zero, learned);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "rabitq_centroid_probe: " << e.what() << '\n'
                   << "Usage: rabitq_centroid_probe [N=100000] [Q=50] [k=10] "
                      "[max_pool=5000] [centroids=10] [l2|ip] "
-                     "[base.fvecs query.fvecs]\n";
+                     "[base.fvecs query.fvecs] [--graph]\n";
         return 1;
     }
 }
