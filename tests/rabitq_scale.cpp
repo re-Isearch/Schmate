@@ -3,7 +3,7 @@
 // Usage:
 //   ./rabitq_scale [N=100000] [Q=50] [k=10] [efSearch=400]
 //                  [candidates=200] [l2|ip] [rabitq|fp32]
-//                  [base.fvecs query.fvecs]
+//                  [base.fvecs query.fvecs] [--diagnose]
 //
 // With no input files, uses held-out normalized 384D Gaussian clusters.
 // With both files, reads at most N and Q records respectively, and L2-normalizes
@@ -48,6 +48,7 @@ struct Options {
     size_t candidates = 200;
     bool ip = false;
     bool rabitq = true;
+    bool diagnose = false;
     std::string base_file, query_file;
 };
 
@@ -128,20 +129,29 @@ static Dataset make_dataset(const Options& cfg) {
         for (auto& coordinate : center)
             coordinate = gaussian(rng);
 
-    const auto generate = [&](Matrix& matrix, size_t count) {
+    // Keep base prefixes AND held-out query prefixes fixed across N.
+    // Previously, changing N also advanced the RNG before query generation.
+    std::mt19937 query_rng(424242);
+    std::normal_distribution<float> query_gaussian(0.0f, 1.0f);
+    std::uniform_int_distribution<int> query_cluster_pick(0, 9);
+    const auto generate = [&](Matrix& matrix, size_t count,
+                              std::mt19937& engine,
+                              std::normal_distribution<float>& normal,
+                              std::uniform_int_distribution<int>& pick) {
         matrix.dim = dim;
         matrix.count = count;
         matrix.values.resize(count * dim);
         for (size_t i = 0; i < count; ++i) {
-            const auto& center = centers[size_t(cluster_pick(rng))];
+            const auto& center = centers[size_t(pick(engine))];
             float* output = matrix.row(i);
             for (size_t j = 0; j < dim; ++j)
-                output[j] = center[j] + 0.45f * gaussian(rng);
+                output[j] = center[j] + 0.45f * normal(engine);
             normalize(output, dim);
         }
     };
-    generate(dataset.base, cfg.n);
-    generate(dataset.queries, cfg.nq);
+    generate(dataset.base, cfg.n, rng, gaussian, cluster_pick);
+    generate(dataset.queries, cfg.nq, query_rng,
+             query_gaussian, query_cluster_pick);
     return dataset;
 }
 
@@ -213,9 +223,13 @@ static double peak_rss_gib() {
 }
 
 static Options parse(int argc, char** argv) {
+    Options cfg;
+    if (argc > 1 && std::string(argv[argc - 1]) == "--diagnose") {
+        cfg.diagnose = true;
+        --argc;
+    }
     if (argc > 10)
         throw std::invalid_argument("too many arguments (see file usage)");
-    Options cfg;
     if (argc > 1) cfg.n = std::stoull(argv[1]);
     if (argc > 2) cfg.nq = std::stoull(argv[2]);
     if (argc > 3) cfg.k = std::stoull(argv[3]);
@@ -258,7 +272,10 @@ int main(int argc, char** argv) {
                   << " k=" << cfg.k << " candidates=" << cfg.candidates
                   << " efSearch=" << cfg.ef
                   << " effectiveEf>=" << std::max(cfg.ef, cfg.candidates)
-                  << " M=16 efConstruction=200\n";
+                  << " M=16 efConstruction=200"
+                   << " diagnose=" << (cfg.diagnose ? "true" : "false")
+                   << " querySeed=" << (data.real_embeddings ? "from-fvecs" : "424242")
+                   << "\n";
 
         const auto truth_start = Clock::now();
         const Neighbors truth = exact_truth(data, cfg.k, cfg.ip);
@@ -283,11 +300,22 @@ int main(int argc, char** argv) {
         hnswlib::HierarchicalNSW<float> index(space.get(), n, 16, 200);
         const auto build_start = Clock::now();
         std::vector<uint8_t> scratch(cfg.rabitq ? payload : 0);
+        // Keep a second copy of the encoded corpus only in diagnostic mode.
+        // This lets us evaluate exhaustive codec rankings without re-rotating
+        // every base vector; it is NOT included in the payload-only figure.
+        std::vector<uint8_t> corpus_codes;
+        if (cfg.rabitq && cfg.diagnose) {
+            if (n > std::numeric_limits<size_t>::max() / payload)
+                throw std::length_error("diagnostic code storage overflows");
+            corpus_codes.resize(n * payload);
+        }
         for (size_t i = 0; i < n; ++i) {
             const void* input = data.base.row(i);
             if (cfg.rabitq) {
-                space->quantize(data.base.row(i), scratch.data());
-                input = scratch.data();
+                uint8_t* output = cfg.diagnose
+                    ? corpus_codes.data() + i * payload : scratch.data();
+                space->quantize(data.base.row(i), output);
+                input = output;
             }
             index.addPoint(input, i);
         }
@@ -388,12 +416,17 @@ int main(int argc, char** argv) {
                      "RSS is NOT the compressed-index footprint. "
                      "Results are single-thread and without embedding generation. "
                      "Synthetic 10-cluster recall is not a semantic-embedding benchmark.\n";
+        if (cfg.diagnose && cfg.rabitq)
+            run_diagnostics(cfg, data, truth, *space, index, corpus_codes);
+        else if (cfg.diagnose)
+            std::cout << "FP32 ground truth is already exhaustive; "
+                         "the RaBitQ diagnostic scan is skipped.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "rabitq_scale: " << e.what() << '\n'
                   << "Usage: rabitq_scale [N=100000] [Q=50] [k=10] "
                      "[ef=400] [candidates=200] [l2|ip] [rabitq|fp32] "
-                     "[base.fvecs query.fvecs]\n";
+                     "[base.fvecs query.fvecs] [--diagnose]\n";
         return 1;
     }
 }
