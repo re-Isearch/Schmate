@@ -360,3 +360,66 @@ so it is deliberately not a production compressed index or QPS result.
 The standalone estimator probe remains the quality baseline. Tests on
 real semantic embeddings are still required. The graph probe source
 is committed but **not yet compiled on the user's Mac**.
+
+
+### Centroid HNSW graph control: Mac results and compact-node experiment
+
+At N=100K, Q=50, D=384, M=16, efConstruction=200,
+K=10 centroids, the **FP32-built** common graph control yielded:
+
+| Candidate pool | zero-centroid exhaustive | zero-centroid FP32 graph | centered exhaustive | centered FP32 graph |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | .096 | .052 | .284 | .292 |
+| 50 | .276 | .148 | .616 | .598 |
+| 200 | .548 | .224 | **.870** | **.844** |
+| 1000 | .814 | .734 | **.980** | **.982** |
+
+The 200-candidate centered HNSW result is 84.4% of exact FP32
+top-10 neighbors, only 2.6 points below the centered exhaustive-codec
+candidate ceiling. At 1,000 candidates, HNSW finds 98.2%, with a
+small favorable difference from exhaustive 98.0% due to different
+candidate sets.
+
+**Important inference:** merely building on FP32 does not cure the
+zero-centroid retrieval problem: its HNSW/FP32 top-200 coverage remains
+.224. Centering improves both the estimator's ranking and the
+effectiveness of HNSW traversal under that ranking. A full-FP32
+constructed graph can support the centered asymmetric estimator,
+but is not a compressed production graph.
+
+The next benchmark-only option is `--compact`, which constructs a
+**centroid-aware compact HNSW graph**, with no FP32 originals in the
+graph's node payload. At 384 dimensions each graph record is 66 bytes:
+60-byte residual RaBitQ code + 2-byte centroid ID + 4-byte experimental
+marker, excluding graph links and metadata. No HIX serialization,
+production codec or compatibility format is changed.
+
+For graph **construction**, stored data-data comparisons use the existing
+RaBitQ symmetric *residual* sign-proxy and add the squared distance
+between the stored vectors' centroids. This intentionally omits
+residual/centroid cross terms and is only a provisional symmetric
+graph metric, **not an accurate FP32 L2 estimator**. Query-data
+comparisons use the same centered asymmetric RaBitQ estimator already
+validated by exhaustive scans.
+
+```bash
+git pull
+cmake --build build --target rabitq_centroid_probe
+./build/rabitq_centroid_probe 100000 50 10 1000 10 l2 --compact
+```
+
+The compact control reports at k/50/200/1000 candidates (1) the
+exhaustive centered-codec FP32-neighbor coverage, (2) compact-HNSW
+candidate coverage after exact FP32 rescoring, (3) the corresponding
+graph loss, and (4) diagnostic search/rerank latency and single-thread
+effective QPS. Query preprocessing still rotates each centroid
+residual separately; the QPS is not optimized.
+
+**Decision gate:** if compact graph HNSW approaches .844 at 200
+candidates and .982 at 1000, the cheaper graph construction proxy
+is viable for follow-up production engineering and real semantic
+embeddings. If it falls far short of the FP32-built graph, investigate
+a better centroid-aware symmetric proxy or a temporary FP32 graph
+build followed by safe compact graph repacking, without changing
+the now validated query estimator. Neither alternative has yet been
+implemented. The compact benchmark has **not** been run on the Mac.
