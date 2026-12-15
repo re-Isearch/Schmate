@@ -242,3 +242,64 @@ Do not compare diagnostic-process peak RSS to non-diagnostic-process RSS.
 The diagnostic sweep timings are not concurrent QPS or production timings.
 Do not paste bare shell comment lines (starting with `#`) into an
 interactive zsh prompt unless `setopt interactivecomments` is enabled.
+
+
+## Centroid-aware RaBitQ: estimator-only experiment
+
+The 100K fixed-query diagnostic showed that ordinary zero-centroid RaBitQ
+had exhaustive top-200 FP32-neighbor coverage of **0.548** and top-1000
+coverage **0.814**. HNSW retrieval was lower still (0.224 / 0.640).
+Before modifying graph construction or production storage, evaluate a
+centroid-aware one-bit estimator **without HNSW**.
+
+`rabitq_centroid_probe` compares the actual, unchanged `SpaceRaBitQ`
+data and query encoding in two modes, using **the same deterministic
+rotation** and the **same corpus/query and FP32 ground truth**:
+
+- **Zero centroid**: encode `x` and `q` exactly as in the current codec.
+- **Learned centroids**: fit deterministic K-means++ followed by six Lloyd
+  iterations on at most 4,096 *corpus* samples, assign each corpus vector
+  `x` to its nearest centroid `c`, encode residual `x-c`, and for
+  candidate scoring encode query residual `q-c` against the same
+  centroid. The squared L2 identity `||q-x||²=||(q-c)-(x-c)||²`
+  ensures the nonquantized distances are unchanged by centering.
+  For L2-normalized embeddings, IP and squared L2 give the same rankings.
+
+The learned-centroid code currently costs **60 data bytes plus a
+two-byte centroid ID per vector** at D=384, and a shared
+`K * D * sizeof(float)` centroid table. These values exclude any graph
+or original-vector storage. Query residuals are encoded independently per
+centroid in this experiment; that is deliberately **not an optimized
+query path**. The production RaBitQ codec and index format are unchanged.
+
+```bash
+git pull
+cmake -S . -B build -DSCHMATE_BUILD_ENERGY_TESTS=ON
+cmake --build build --target rabitq_centroid_probe
+
+./build/rabitq_centroid_probe 5000 100 10 200 10 l2
+./build/rabitq_centroid_probe 100000 50 10 5000 10 l2
+./build/rabitq_centroid_probe 100000 50 10 5000 32 l2
+```
+
+Compare the two lines/columns of candidate coverage at top-10, top-50,
+top-200, top-1000 and top-5000, using the same fixed held-out queries.
+The **200 and 1000** candidate depths are the most important given
+Schmate's candidate-rescoring budget. A large gain establishes that
+centering helps the *estimator* before changing HNSW. If centering fails
+to improve these exhaustive rankings, a new graph cannot rescue the
+one-bit accuracy limit.
+
+Use real held-out normalized semantic embeddings when available:
+
+```bash
+./build/rabitq_centroid_probe 100000 50 10 5000 10 l2 \
+  /path/to/base.fvecs /path/to/queries.fvecs
+```
+
+The `.fvecs` layout and normalization are identical to the
+`rabitq_scale` tool. Training is strictly on the base dataset;
+held-out queries do not influence centroids. All measurements in this
+probe are **exhaustive** and intentionally do not claim HNSW latency,
+QPS, or correctness on real semantic data. This probe has not yet been
+compiled on the user's Mac.
