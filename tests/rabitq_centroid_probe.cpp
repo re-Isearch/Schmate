@@ -11,7 +11,7 @@
 // Usage:
 //   ./rabitq_centroid_probe [N=100000] [Q=50] [k=10]
 //                           [max_pool=5000] [centroids=10] [l2|ip]
-//                           [base.fvecs query.fvecs] [--graph]
+//                           [base.fvecs query.fvecs] [--graph|--compact]
 //
 // The synthetic corpus and queries use the fixed, independent seeds of
 // rabitq_scale.cpp. All vectors are L2-normalized. For normalized vectors,
@@ -52,6 +52,7 @@ struct Options {
     size_t centroid_count = 10;
     bool ip = false;
     bool graph = false;
+    bool compact = false;
     std::string base_file, query_file;
 };
 
@@ -663,6 +664,9 @@ static Options parse(int argc, char** argv) {
     if (argc > 1 && std::string(argv[argc - 1]) == "--graph") {
         cfg.graph = true;
         --argc;
+    } else if (argc > 1 && std::string(argv[argc - 1]) == "--compact") {
+        cfg.compact = true;
+        --argc;
     }
     if (argc > 9)
         throw std::invalid_argument("too many arguments");
@@ -703,7 +707,8 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(3);
         std::cout << "RaBitQ centroid probe: estimator-only comparison"
                   << (cfg.graph ? " + optional FP32-graph control\n"
-                                : " (NO HNSW)\n")
+                         : cfg.compact ? " + experimental compact HNSW control\n"
+                                       : " (NO HNSW)\n")
                   << "Dataset=" << (data.real_embeddings ? "fvecs" : "10-cluster synthetic")
                   << " normalized=true N=" << data.base.count
                   << " Q=" << data.queries.count
@@ -793,12 +798,15 @@ int main(int argc, char** argv) {
             run_graph_probe(cfg, data, truth, space,
                             zero_codes, learned_codes,
                             learned_centers, zero, learned);
+        else if (cfg.compact)
+            run_compact_probe(cfg, data, truth, space,
+                              learned_codes, learned_centers, learned);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "rabitq_centroid_probe: " << e.what() << '\n'
                   << "Usage: rabitq_centroid_probe [N=100000] [Q=50] [k=10] "
                      "[max_pool=5000] [centroids=10] [l2|ip] "
-                     "[base.fvecs query.fvecs] [--graph]\n";
+                     "[base.fvecs query.fvecs] [--graph|--compact]\n";
         return 1;
     }
 }
