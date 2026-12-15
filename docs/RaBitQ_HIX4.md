@@ -118,9 +118,9 @@ semantic retrieval quality before enabling the new mode by default.
 
 ## Recall and scaling acceptance benchmark
 
-The 5K-vector \`rotation_comparison\` is an algorithm diagnostic, not sufficient
+The 5K-vector `rotation_comparison` is an algorithm diagnostic, not sufficient
 to establish performance on commodity hardware at real index sizes.
-\`rabitq_scale\` is a **manual** benchmark (not CTest) that runs only one
+`rabitq_scale` is a **manual** benchmark (not CTest) that runs only one
 space at a time: RaBitQ or FP32. It reports exact-FP32 truth,
 quantized HNSW recall@k, recall@k after exact FP32 reranking of the top
 candidate pool, build time, mean search/query-encode/rerank latency,
@@ -128,35 +128,35 @@ single-thread effective QPS and peak process RSS.
 
 Build with:
 
-\`\`\`bash
+```bash
 cmake -S . -B build -DSCHMATE_BUILD_ENERGY_TESTS=ON
 cmake --build build --target rabitq_scale
-\`\`\`
+```
 
 Staged experiments on held-out *synthetic* Gaussian-cluster vectors
 (unit-normalized, 384D):
 
-\`\`\`bash
+```bash
 ./build/rabitq_scale 5000    100 10 400 200 l2 rabitq
 ./build/rabitq_scale 100000   50 10 400 200 l2 rabitq
 ./build/rabitq_scale 1000000  20 10 400 200 l2 rabitq
-\`\`\`
+```
 
-Run \`fp32\` in place of \`rabitq\` for a separately allocated FP32-index
+Run `fp32` in place of `rabitq` for a separately allocated FP32-index
 baseline at the same N/Q/ef; each invocation builds one index only.
 The manual exact-FP32 oracle scans the full base per held-out query,
-so keep Q modest at million-vector sizes. \`efSearch\` is effectively
-at least \`candidates\`.
+so keep Q modest at million-vector sizes. `efSearch` is effectively
+at least `candidates`.
 
 **Prefer real held-out semantic embeddings** before making any claim about
-retrieval quality. Pass base and query \`.fvecs\` files as the final two
+retrieval quality. Pass base and query `.fvecs` files as the final two
 arguments (each record has a little-endian 32-bit dimension followed by
 that many FP32 values):
 
-\`\`\`bash
+```bash
 ./build/rabitq_scale 100000 50 10 400 200 l2 rabitq \
   /path/to/base.fvecs /path/to/queries.fvecs
-\`\`\`
+```
 
 The benchmark reads the **first N base vectors and first Q held-out query
 vectors**, requires consistent dimensions, and unit-normalizes both before
