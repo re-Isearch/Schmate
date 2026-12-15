@@ -701,7 +701,9 @@ int main(int argc, char** argv) {
         const auto truth_end = Clock::now();
 
         std::cout << std::fixed << std::setprecision(3);
-        std::cout << "Estimator-only RaBitQ centroid probe (NO HNSW)\n"
+        std::cout << "RaBitQ centroid probe: estimator-only comparison"
+                  << (cfg.graph ? " + optional FP32-graph control\n"
+                                : " (NO HNSW)\n")
                   << "Dataset=" << (data.real_embeddings ? "fvecs" : "10-cluster synthetic")
                   << " normalized=true N=" << data.base.count
                   << " Q=" << data.queries.count
