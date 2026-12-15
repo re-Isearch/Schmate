@@ -179,3 +179,66 @@ input vectors and all other index overhead. A standalone compressed-only
 production memory benchmark is still required before making total-RAM
 claims at 1M+ scale. This harness does not measure embedding generation,
 concurrent QPS, production storage IO, or multi-shard search.
+
+
+### Scaling results and next diagnostic
+
+The first Mac run (old synthetic generator, fixed pool=200,
+`efSearch=400`) produced:
+
+| N | Q | RaBitQ direct recall@10 | FP32-reranked recall@10 | Query+rerank latency | Single-thread QPS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 5,000 | 100 | 0.194 | 0.771 | 1.706 ms | 586.2 |
+| 100,000 | 50 | 0.072 | 0.214 | 4.274 ms | 234.0 |
+| 1,000,000 | 20 | 0.015 | 0.040 | 7.061 ms | 141.6 |
+
+These results are **not a controlled scaling curve**: the original synthetic
+generator advanced one RNG through the full base before drawing queries, so
+changing N changed the held-out query set. Q also changed between runs.
+Despite that caveat, 4% reranked recall@10 at N=1M is unacceptable for
+exact-neighbor retrieval and needs diagnosis before speed optimization.
+
+The updated `rabitq_scale` uses an independent query RNG seed
+(424242) so the first Q held-out query vectors are identical for every N.
+Base corpus prefixes also remain fixed across N. Numbers from the old and
+new synthetic generators should not be directly compared.
+
+**Diagnostic mode** adds an exhaustive RaBitQ-code ranking and a candidate
+pool sweep, comparing the retrieval from the same prebuilt HNSW graph at
+pool sizes C, 5C and 25C (capped by N). Graph searches use
+`efSearch=max(configured_ef,2*pool)`. All diagnostic scans and sweeps are
+excluded from the initial single-thread QPS/latency measurement.
+At `C=200`, this diagnoses 200, 1,000 and 5,000 candidates with no
+additional index builds:
+
+```bash
+./build/rabitq_scale 100000 50 10 400 200 l2 rabitq --diagnose
+./build/rabitq_scale 100000 50 10 400 200 l2 fp32
+```
+
+For the N=1M test, use the same held-out query prefix as at N=100K
+and keep Q fixed before comparing results. Inspect these separate
+quantities:
+
+- `Exact RaBitQ codec top-k / FP32 top-k recall`: fidelity of the
+  quantized one-bit distance without graph approximation.
+- `scan/FP32`: true FP32 top-k coverage within the codec's exhaustive
+  top C, 5C or 25C.
+- `HNSW/FP32`: true FP32 top-k coverage within the graph's candidate
+  set at the same depth, with the shown `efSearch`.
+- `HNSW/codecTopK`: graph's top-k agreement with exhaustive one-bit
+  ranking, which is **not** FP32 recall.
+
+If `scan/FP32` stays low, improve the estimator/centroid strategy.
+If scan coverage is good but HNSW coverage falls behind, investigate
+graph construction, search breadth and data-data versus query-data metric
+mismatch. Increasing candidate depth tests whether exact reranking can
+recover the original FP32 neighbors.
+
+**Diagnostic costs:** the full scan is O(Q * N * D), deliberately
+untimed, and `--diagnose` retains one extra copy of the encoded
+corpus (60 B/vector at 384D) in addition to the HNSW payload.
+Do not compare diagnostic-process peak RSS to non-diagnostic-process RSS.
+The diagnostic sweep timings are not concurrent QPS or production timings.
+Do not paste bare shell comment lines (starting with `#`) into an
+interactive zsh prompt unless `setopt interactivecomments` is enabled.
