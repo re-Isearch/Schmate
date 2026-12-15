@@ -423,3 +423,60 @@ a better centroid-aware symmetric proxy or a temporary FP32 graph
 build followed by safe compact graph repacking, without changing
 the now validated query estimator. Neither alternative has yet been
 implemented. The compact benchmark has **not** been run on the Mac.
+
+
+### Compact HNSW benchmark result and external-FP32 build control
+
+The Mac run of the experimental *proxy-built compact graph* on 100K
+synthetic ten-cluster vectors (Q=50, D=384, K=10 centroids, M=16,
+efConstruction=200) yielded:
+
+| Candidate pool | Exact centered-codec scan | Compact proxy-built HNSW | Previous FP32-built HNSW | Search ms/query | Effective one-thread QPS incl encoding/rerank |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | .284 | .270 | .292 | 2.619 | 270.2 |
+| 50 | .616 | .574 | .598 | 2.415 | 280.8 |
+| 200 | .870 | **.800** | **.844** | 2.431 | **268.4** |
+| 1000 | .980 | **.958** | **.982** | 4.987 | **152.3** |
+
+The compact graph takes **29.191 s** to build and stores **66 B/node
+payload**, excluding HNSW links/metadata and original FP32 values kept
+externally for evaluation/rerank. The earlier FP32-graph *control*
+used 1664 B/node and took 176.652 s to build. These controls have
+different construction metrics and payload layouts; the earlier
+FP32-built graph was not a compressed representation.
+
+**Experimental follow-up:** `--compact-fp32` now builds a
+centroid-aware compact-node graph using *external* original FP32
+vectors to score **only stored-data/stored-data comparisons during
+HNSW construction**. The original FP32 vectors are not copied into
+the HNSW node payload. To access them during graph construction,
+the test payload adds a four-byte point lookup ID; it therefore stores
+**70 B/node** (60 B code + 2 B centroid ID + 4 B test marker + 4 B
+build-time lookup ID), rather than the proxy graph's 66 B/node.
+Searches compare centered RaBitQ query codes with compact stored
+codes **without consulting external FP32 data**; exact reranking
+still reads original FP32 externally. This distinguishes the
+quality of the graph-construction metric from the cost of storing
+FP32 in HNSW nodes. The extra lookup ID is a benchmark convenience,
+not necessarily required by a future production integration.
+
+```bash
+git pull
+cmake --build build --target rabitq_centroid_probe
+./build/rabitq_centroid_probe 100000 50 10 1000 10 l2 --compact-fp32
+```
+
+**Decision:** if compact-FP32-build achieves near the previous FP32
+graph's 84.4% (C=200) and 98.2% (C=1000), a two-phase
+ingestion path is viable in principle: build graph topology with raw
+FP32 data available, retain compact codes and links for retrieval,
+then drop unneeded original-vector build-time data (subject to exact
+reranking storage requirements). If compact-FP32-build does not
+match, study what differs in graph construction and scoring. The
+existing cheap proxy remains an attractive baseline even with its
+4.4-point gap at C=200 because it builds much faster.
+
+No production HIX changes were made. The new `--compact-fp32`
+code has not yet been compiled or run on the target Mac. The synthetic
+ten-cluster result must be verified with more held-out queries and
+representative semantic embeddings before production conclusions.
