@@ -435,6 +435,229 @@ static Results evaluate(
     return results;
 }
 
+
+// Graph-control experiment ONLY: each stored record carries full original FP32
+// data plus BOTH one-bit codes, permitting a single exact-FP32-constructed graph
+// to be queried by the zero- and learned-centroid RaBitQ estimators. This is
+// intentionally NOT a production storage format and measures no compression.
+class Fp32GraphCodecProbe final : public Space {
+    static constexpr uint32_t kStored = 0x32505244u;
+    static constexpr uint32_t kZeroQuery = 0x3250515au;
+    static constexpr uint32_t kCenteredQuery = 0x32505143u;
+
+    const size_t dim_;
+    const size_t code_bytes_;
+    const size_t query_code_bytes_;
+    const size_t data_bytes_;
+    const size_t query_bytes_;
+    Space& codec_;
+    const std::vector<std::vector<float>>& centers_;
+
+    static uint32_t load_tag(const void* ptr) {
+        uint32_t value = 0;
+        std::memcpy(&value, ptr, sizeof(value));
+        return value;
+    }
+
+    static void store_tag(void* ptr, uint32_t value) {
+        std::memcpy(ptr, &value, sizeof(value));
+    }
+
+    const uint8_t* stored_zero_code(const uint8_t* data) const {
+        return data + 2 * sizeof(uint32_t) + dim_ * sizeof(float);
+    }
+
+    float query_distance(const uint8_t* query,
+                         const uint8_t* data, uint32_t tag) const {
+        const size_t center = load_tag(data + sizeof(uint32_t));
+        if (center >= centers_.size())
+            throw std::runtime_error("graph probe: invalid centroid ID");
+
+        const uint8_t* query_code = query + sizeof(uint32_t);
+        const uint8_t* data_code = stored_zero_code(data);
+        if (tag == kCenteredQuery) {
+            query_code += center * query_code_bytes_;
+            data_code += code_bytes_;
+        }
+        return codec_.get_dist_func()(query_code, data_code,
+                                      codec_.get_dist_func_param());
+    }
+
+    static float distance(const void* va, const void* vb, const void* param) {
+        const auto* self = static_cast<const Fp32GraphCodecProbe*>(param);
+        const auto* a = static_cast<const uint8_t*>(va);
+        const auto* b = static_cast<const uint8_t*>(vb);
+        const uint32_t ta = load_tag(a), tb = load_tag(b);
+
+        if (ta == kStored && tb == kStored) {
+            // Exact original FP32 distance only for graph insertion/pruning.
+            const float* xa = reinterpret_cast<const float*>(
+                a + 2 * sizeof(uint32_t));
+            const float* xb = reinterpret_cast<const float*>(
+                b + 2 * sizeof(uint32_t));
+            return fp32_distance(xa, xb, self->dim_, false);
+        }
+        if ((ta == kZeroQuery || ta == kCenteredQuery) && tb == kStored)
+            return self->query_distance(a, b, ta);
+        if ((tb == kZeroQuery || tb == kCenteredQuery) && ta == kStored)
+            return self->query_distance(b, a, tb);
+        throw std::runtime_error("graph probe: incompatible code markers");
+    }
+
+public:
+    Fp32GraphCodecProbe(
+        Space& codec, const std::vector<std::vector<float>>& centers,
+        size_t dim)
+        : dim_(dim),
+          code_bytes_(codec.get_data_size()),
+          query_code_bytes_(codec.get_query_data_size()),
+          data_bytes_(2 * sizeof(uint32_t) + dim * sizeof(float)
+                      + 2 * code_bytes_),
+          query_bytes_(sizeof(uint32_t)
+                       + centers.size() * query_code_bytes_),
+          codec_(codec), centers_(centers) {}
+
+    size_t get_data_size() override { return data_bytes_; }
+    size_t get_query_data_size() override { return query_bytes_; }
+    hnswlib::DISTFUNC<float> get_dist_func() override { return &distance; }
+    void* get_dist_func_param() override { return this; }
+
+    void pack_data(const float* original, uint32_t center,
+                   const uint8_t* zero_code,
+                   const uint8_t* centered_code, uint8_t* out) const {
+        store_tag(out, kStored);
+        store_tag(out + sizeof(uint32_t), center);
+        std::memcpy(out + 2 * sizeof(uint32_t),
+                    original, dim_ * sizeof(float));
+        std::memcpy(out + 2 * sizeof(uint32_t) + dim_ * sizeof(float),
+                    zero_code, code_bytes_);
+        std::memcpy(out + 2 * sizeof(uint32_t) + dim_ * sizeof(float)
+                    + code_bytes_, centered_code, code_bytes_);
+    }
+
+    void pack_query(const float* query, bool centered,
+                    uint8_t* out) const {
+        store_tag(out, centered ? kCenteredQuery : kZeroQuery);
+        uint8_t* ptr = out + sizeof(uint32_t);
+        if (!centered) {
+            codec_.quantize_query(query, ptr);
+            return;
+        }
+        std::vector<float> residual(dim_);
+        for (size_t center = 0; center < centers_.size(); ++center) {
+            for (size_t d = 0; d < dim_; ++d)
+                residual[d] = query[d] - centers_[center][d];
+            codec_.quantize_query(residual.data(),
+                                  ptr + center * query_code_bytes_);
+        }
+    }
+};
+
+static void run_graph_probe(
+    const Options& cfg, const Dataset& data, const Neighbors& truth,
+    Space& codec, const Encoded& zero_codes, const Encoded& learned_codes,
+    const std::vector<std::vector<float>>& centers,
+    const Results& zero_scan, const Results& learned_scan) {
+
+    const size_t n = data.base.count;
+    const size_t nq = data.queries.count;
+    const size_t code_bytes = codec.get_data_size();
+    if (zero_codes.codes.size() != n * code_bytes ||
+        learned_codes.codes.size() != n * code_bytes ||
+        learned_codes.centroid_ids.size() != n)
+        throw std::runtime_error("graph probe: missing encoder outputs");
+
+    Fp32GraphCodecProbe graph_space(codec, centers, data.base.dim);
+    hnswlib::HierarchicalNSW<float> index(&graph_space, n, 16, 200);
+
+    std::cout << "\nFP32-built HNSW graph control: experimental "
+                 "FULL-FP32+BOTH-CODES stored record, "
+              << graph_space.get_data_size() << " B/vec (not production).\n"
+              << std::flush;
+    std::vector<uint8_t> stored(graph_space.get_data_size());
+    const auto t0 = Clock::now();
+    for (size_t i = 0; i < n; ++i) {
+        graph_space.pack_data(
+            data.base.row(i), learned_codes.centroid_ids[i],
+            zero_codes.codes.data() + i * code_bytes,
+            learned_codes.codes.data() + i * code_bytes, stored.data());
+        index.addPoint(stored.data(), i);
+    }
+    const auto t1 = Clock::now();
+    std::cout << "Exact-FP32 graph build seconds="
+              << seconds(t0, t1) << '\n' << std::flush;
+
+    // Build both query encodings once. They share the very same HNSW graph.
+    const size_t query_bytes = graph_space.get_query_data_size();
+    std::vector<uint8_t> zero_queries(nq * query_bytes);
+    std::vector<uint8_t> learned_queries(nq * query_bytes);
+    double zero_encode_s = 0, learned_encode_s = 0;
+    for (size_t q = 0; q < nq; ++q) {
+        auto start = Clock::now();
+        graph_space.pack_query(data.queries.row(q), false,
+                               zero_queries.data() + q * query_bytes);
+        zero_encode_s += seconds(start, Clock::now());
+        start = Clock::now();
+        graph_space.pack_query(data.queries.row(q), true,
+                               learned_queries.data() + q * query_bytes);
+        learned_encode_s += seconds(start, Clock::now());
+    }
+
+    std::cout << "Mode             top-C  efSearch  codec scan  "
+                 "FP32-graph HNSW  graph loss(pp)  search ms/query\n";
+    for (size_t p = 0; p < zero_scan.depths.size(); ++p) {
+        const size_t depth = zero_scan.depths[p];
+        const size_t ef = std::min(n,
+            std::max(size_t(400), depth > n/2 ? n : 2 * depth));
+        index.setEf(ef);
+        for (size_t mode = 0; mode < 2; ++mode) {
+            const bool centered = mode == 1;
+            const auto& codes = centered ? learned_queries : zero_queries;
+            const double oracle_coverage = centered
+                ? learned_scan.coverage[p] : zero_scan.coverage[p];
+
+            // Warm first query; all searches are single-threaded.
+            (void)index.searchKnn(codes.data(), depth);
+
+            size_t correct = 0;
+            const auto start = Clock::now();
+            for (size_t q = 0; q < nq; ++q) {
+                auto heap = index.searchKnn(
+                    codes.data() + q * query_bytes, depth);
+                std::vector<size_t> found;
+                found.reserve(depth);
+                while (!heap.empty()) {
+                    found.push_back(size_t(heap.top().second));
+                    heap.pop();
+                }
+                correct += matches(found, truth[q]);
+            }
+            const double elapsed = seconds(start, Clock::now());
+            const double graph_coverage = double(correct) / (nq * cfg.k);
+            std::cout << std::left << std::setw(18)
+                      << (centered ? "centered" : "zero-centroid")
+                      << std::right << std::setw(6) << depth
+                      << std::setw(10) << ef
+                      << std::setw(12) << oracle_coverage
+                      << std::setw(17) << graph_coverage
+                      << std::setw(16)
+                      << (oracle_coverage - graph_coverage) * 100.0
+                      << std::setw(17) << 1000.0 * elapsed / nq
+                      << '\n';
+        }
+    }
+    std::cout << "Query encoding ms/query for graph probe (untuned): "
+              << "zero=" << 1000 * zero_encode_s / nq
+              << " centered=" << 1000 * learned_encode_s / nq << '\n'
+              << "Only graph construction uses raw FP32 vectors. "
+              << "Each query traversal uses the selected one-bit estimator. "
+              << "The graph stores full FP32 and both codes, deliberately "
+              << "invalidating compression/QPS claims from this diagnostic. "
+              << "Compare FP32-graph HNSW against the codec scan, NOT "
+              << "against the earlier sign-proxy-built graph without "
+              << "checking M/ef/candidate settings.\n";
+}
+
 static Options parse(int argc, char** argv) {
     Options cfg;
     if (argc > 1 && std::string(argv[argc - 1]) == "--graph") {
