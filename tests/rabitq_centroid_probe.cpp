@@ -11,7 +11,7 @@
 // Usage:
 //   ./rabitq_centroid_probe [N=100000] [Q=50] [k=10]
 //                           [max_pool=5000] [centroids=10] [l2|ip]
-//                           [base.fvecs query.fvecs] [--graph|--compact]
+//                           [base.fvecs query.fvecs] [--graph|--compact|--compact-fp32]
 //
 // The synthetic corpus and queries use the fixed, independent seeds of
 // rabitq_scale.cpp. All vectors are L2-normalized. For normalized vectors,
@@ -53,6 +53,7 @@ struct Options {
     bool ip = false;
     bool graph = false;
     bool compact = false;
+    bool compact_fp32 = false;
     std::string base_file, query_file;
 };
 
@@ -680,8 +681,10 @@ class CompactCentroidGraphProbe final : public Space {
     const size_t query_code_bytes_;
     const size_t data_bytes_;
     const size_t query_bytes_;
+    const size_t code_offset_;
     Space& codec_;
     const std::vector<std::vector<float>>& centers_;
+    const Matrix* external_fp32_;
     std::vector<float> centroid_distance_sq_;
 
     static uint32_t load_tag(const void* ptr) {
@@ -713,11 +716,28 @@ class CompactCentroidGraphProbe final : public Space {
         const uint32_t ta = load_tag(a), tb = load_tag(b);
 
         if (ta == kStored && tb == kStored) {
+            if (self->external_fp32_) {
+                // Build-time-only control: original FP32 values are stored
+                // outside the HNSW nodes and looked up through a test ID.
+                // Query scoring NEVER reads this external array.
+                const size_t id_offset =
+                    sizeof(uint32_t) + sizeof(uint16_t);
+                const uint32_t ia = load_tag(a + id_offset);
+                const uint32_t ib = load_tag(b + id_offset);
+                if (ia >= self->external_fp32_->count ||
+                    ib >= self->external_fp32_->count)
+                    throw std::runtime_error(
+                        "compact graph: out-of-range external FP32 ID");
+                return fp32_distance(
+                    self->external_fp32_->row(ia),
+                    self->external_fp32_->row(ib),
+                    self->dim_, false);
+            }
             const size_t ca = self->read_centroid(a);
             const size_t cb = self->read_centroid(b);
             const float symmetric_residual = self->codec_.get_dist_func()(
-                a + sizeof(uint32_t) + sizeof(uint16_t),
-                b + sizeof(uint32_t) + sizeof(uint16_t),
+                a + self->code_offset_,
+                b + self->code_offset_,
                 self->codec_.get_dist_func_param());
             return self->centroid_distance_sq_[ca * self->centers_.size() + cb]
                    + symmetric_residual;
@@ -729,8 +749,7 @@ class CompactCentroidGraphProbe final : public Space {
             const size_t center = self->read_centroid(data);
             const uint8_t* query_code = query + sizeof(uint32_t)
                                      + center * self->query_code_bytes_;
-            const uint8_t* data_code = data + sizeof(uint32_t)
-                                     + sizeof(uint16_t);
+            const uint8_t* data_code = data + self->code_offset_;
             return self->codec_.get_dist_func()(
                 query_code, data_code, self->codec_.get_dist_func_param());
         }
@@ -740,14 +759,19 @@ class CompactCentroidGraphProbe final : public Space {
 public:
     CompactCentroidGraphProbe(
         Space& codec, const std::vector<std::vector<float>>& centers,
-        size_t dim)
+        size_t dim, const Matrix* external_fp32 = nullptr)
         : dim_(dim),
           data_code_bytes_(codec.get_data_size()),
           query_code_bytes_(codec.get_query_data_size()),
-          data_bytes_(sizeof(uint32_t) + sizeof(uint16_t) + data_code_bytes_),
+          data_bytes_(sizeof(uint32_t) + sizeof(uint16_t)
+                      + (external_fp32 ? sizeof(uint32_t) : 0)
+                      + data_code_bytes_),
           query_bytes_(sizeof(uint32_t)
                        + centers.size() * query_code_bytes_),
+          code_offset_(sizeof(uint32_t) + sizeof(uint16_t)
+                       + (external_fp32 ? sizeof(uint32_t) : 0)),
           codec_(codec), centers_(centers),
+          external_fp32_(external_fp32),
           centroid_distance_sq_(centers.size() * centers.size(), 0.0f) {
         for (size_t i = 0; i < centers_.size(); ++i)
             for (size_t j = 0; j < centers_.size(); ++j)
@@ -761,11 +785,14 @@ public:
     hnswlib::DISTFUNC<float> get_dist_func() override { return &distance; }
     void* get_dist_func_param() override { return this; }
 
-    void pack_data(uint16_t center, const uint8_t* code, uint8_t* output) const {
+    void pack_data(uint16_t center, const uint8_t* code,
+                   uint8_t* output, uint32_t original_id) const {
         store_tag(output, kStored);
         store_centroid(output + sizeof(uint32_t), center);
-        std::memcpy(output + sizeof(uint32_t) + sizeof(uint16_t),
-                    code, data_code_bytes_);
+        if (external_fp32_)
+            store_tag(output + sizeof(uint32_t) + sizeof(uint16_t),
+                      original_id);
+        std::memcpy(output + code_offset_, code, data_code_bytes_);
     }
 
     void pack_query(const float* query, uint8_t* output) const {
@@ -785,7 +812,7 @@ static void run_compact_probe(
     const Options& cfg, const Dataset& data, const Neighbors& truth,
     Space& codec, const Encoded& learned_codes,
     const std::vector<std::vector<float>>& centers,
-    const Results& learned_scan) {
+    const Results& learned_scan, bool build_from_fp32) {
 
     const size_t n = data.base.count;
     const size_t nq = data.queries.count;
@@ -794,15 +821,30 @@ static void run_compact_probe(
         learned_codes.centroid_ids.size() != n)
         throw std::runtime_error("compact graph: missing encoder outputs");
 
-    CompactCentroidGraphProbe compact(codec, centers, data.base.dim);
+    if (build_from_fp32 &&
+        n > static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
+        throw std::length_error(
+            "compact FP32 construction requires at most 2^32-1 vectors");
+
+    // FP32 data are available OUTSIDE the graph only while building.
+    // The test adds a 4-byte ID to compact codes to look up that data.
+    CompactCentroidGraphProbe compact(
+        codec, centers, data.base.dim,
+        build_from_fp32 ? &data.base : nullptr);
     hnswlib::HierarchicalNSW<float> index(&compact, n, 16, 200);
     std::cout << "\nCompact centroid graph control: stored record="
               << compact.get_data_size() << " B/vec"
-              << " (60 B code + 2 B centroid ID + 4 B test marker at D=384), "
+              << (build_from_fp32
+                 ? " (60 B code + 2 B centroid ID + 4 B test marker + 4 B build lookup ID), "
+                 : " (60 B code + 2 B centroid ID + 4 B test marker), ")
               << "M=16 efConstruction=200.\n"
-              << "Graph uses centroid squared separation plus RaBitQ "
-                 "symmetric residual proxy; searches use asymmetric "
-                 "centered RaBitQ.\n"
+              << (build_from_fp32
+                  ? "Graph uses external FP32 data for data-data construction; "
+                    "searches use asymmetric centered RaBitQ, without reading "
+                    "the FP32 build lookup data.\n"
+                  : "Graph uses centroid squared separation plus RaBitQ "
+                    "symmetric residual proxy; searches use asymmetric "
+                    "centered RaBitQ.\n")
               << std::flush;
     std::vector<uint8_t> buffer(compact.get_data_size());
     const auto build_start = Clock::now();
@@ -810,11 +852,12 @@ static void run_compact_probe(
         compact.pack_data(
             learned_codes.centroid_ids[i],
             learned_codes.codes.data() + i * code_width,
-            buffer.data());
+            buffer.data(), static_cast<uint32_t>(i));
         index.addPoint(buffer.data(), i);
     }
     const double build_s = seconds(build_start, Clock::now());
-    std::cout << "Compact graph build seconds=" << build_s << '\n'
+    std::cout << (build_from_fp32 ? "Compact FP32-built graph" : "Compact proxy-built graph")
+              << " build seconds=" << build_s << '\n'
               << std::flush;
 
     // Query rotation is repeated K times for now, just as in the
@@ -889,8 +932,10 @@ static void run_compact_probe(
               << ". Effective QPS includes this encoding, HNSW search, "
                  "and exact reranking using FP32 originals kept outside "
                  "the compressed graph. It excludes embedding generation. "
-                 "This is a benchmark-only construction proxy, NOT HIX "
-                 "serialization or a production-validated graph.\n";
+                 "This is a benchmark-only construction control, NOT HIX "
+                 "serialization or a production-validated graph. "
+                 "Raw FP32 source vectors remain available externally for "
+                 "ground truth/rerank in both modes.\n";
 }
 
 static Options parse(int argc, char** argv) {
@@ -900,6 +945,10 @@ static Options parse(int argc, char** argv) {
         --argc;
     } else if (argc > 1 && std::string(argv[argc - 1]) == "--compact") {
         cfg.compact = true;
+        --argc;
+    } else if (argc > 1 &&
+               std::string(argv[argc - 1]) == "--compact-fp32") {
+        cfg.compact_fp32 = true;
         --argc;
     }
     if (argc > 9)
@@ -942,7 +991,9 @@ int main(int argc, char** argv) {
         std::cout << "RaBitQ centroid probe: estimator-only comparison"
                   << (cfg.graph ? " + optional FP32-graph control\n"
                          : cfg.compact ? " + experimental compact HNSW control\n"
-                                       : " (NO HNSW)\n")
+                         : cfg.compact_fp32
+                             ? " + compact FP32-built HNSW control\n"
+                             : " (NO HNSW)\n")
                   << "Dataset=" << (data.real_embeddings ? "fvecs" : "10-cluster synthetic")
                   << " normalized=true N=" << data.base.count
                   << " Q=" << data.queries.count
@@ -1032,15 +1083,16 @@ int main(int argc, char** argv) {
             run_graph_probe(cfg, data, truth, space,
                             zero_codes, learned_codes,
                             learned_centers, zero, learned);
-        else if (cfg.compact)
+        else if (cfg.compact || cfg.compact_fp32)
             run_compact_probe(cfg, data, truth, space,
-                              learned_codes, learned_centers, learned);
+                              learned_codes, learned_centers, learned,
+                              cfg.compact_fp32);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "rabitq_centroid_probe: " << e.what() << '\n'
                   << "Usage: rabitq_centroid_probe [N=100000] [Q=50] [k=10] "
                      "[max_pool=5000] [centroids=10] [l2|ip] "
-                     "[base.fvecs query.fvecs] [--graph|--compact]\n";
+                     "[base.fvecs query.fvecs] [--graph|--compact|--compact-fp32]\n";
         return 1;
     }
 }
