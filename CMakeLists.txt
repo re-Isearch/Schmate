@@ -134,6 +134,10 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # Manual large-scale recall / exact-rerank benchmark, not a CTest.
     add_executable(rabitq_scale tests/rabitq_scale.cpp)
     target_link_libraries(rabitq_scale PRIVATE sbert_core Threads::Threads)
+    # Manual estimator-only comparison: zero vs learned-centroid RaBitQ.
+    # No HNSW graph; report exhaustive FP32-neighbor candidate coverage.
+    add_executable(rabitq_centroid_probe tests/rabitq_centroid_probe.cpp)
+    target_link_libraries(rabitq_centroid_probe PRIVATE sbert_core Threads::Threads)
 endif()
 
 # =========================
