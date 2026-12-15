@@ -131,6 +131,9 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # It runs many full HNSW builds plus exhaustive FP32/codec oracles.
     add_executable(rotation_comparison tests/rotation_comparison.cpp)
     target_link_libraries(rotation_comparison PRIVATE sbert_core Threads::Threads)
+    # Manual large-scale recall / exact-rerank benchmark, not a CTest.
+    add_executable(rabitq_scale tests/rabitq_scale.cpp)
+    target_link_libraries(rabitq_scale PRIVATE sbert_core Threads::Threads)
 endif()
 
 # =========================
