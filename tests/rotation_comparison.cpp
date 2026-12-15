@@ -309,7 +309,7 @@ int main(int argc, char** argv) {
             {"BIN1 better", hnswlib::QuantMode::BIN1,
                 hnswlib::OptBinMode::BETTER, hnswlib::StorageType::BIN1},
             {"BIN1 residual OLD", hnswlib::QuantMode::BIN1,
-                hnswlib::OptBinMode::RESIDUAL_BIN_LEGACY, hnswlib::StorageType::BIN1},
+                hnswlib::OptBinMode::RESIDUAL_BIN, hnswlib::StorageType::BIN1},
             {"BIN1 RaBitQ v1", hnswlib::QuantMode::BIN1,
                 hnswlib::OptBinMode::RABITQ, hnswlib::StorageType::BIN1},
             {"INT158 standard", hnswlib::QuantMode::INT158,
