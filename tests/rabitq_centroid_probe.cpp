@@ -659,6 +659,240 @@ static void run_graph_probe(
               << "checking M/ef/candidate settings.\n";
 }
 
+
+// Experimental compact graph, separate from the production HIX format.
+// Data: [4-byte marker][2-byte centroid ID][RaBitQ residual data code].
+// Query: [4-byte marker][one RaBitQ query residual per centroid].
+//
+// For graph *construction*, two encoded residuals are compared by the
+// existing SpaceRaBitQ symmetric proxy, plus squared centroid distance:
+//   d_proxy(x,y) = ||c_x-c_y||^2 + d_sym(r_x,r_y).
+// This is an intentionally cheap symmetric heuristic. It omits cross terms
+// 2(c_x-c_y).(r_x-r_y), so it is NOT the true squared L2 estimator. That
+// distinction is exactly what this research probe aims to measure.
+// For graph *search*, use the actual asymmetric centered RaBitQ estimator.
+class CompactCentroidGraphProbe final : public Space {
+    static constexpr uint32_t kStored = 0x33515244u;
+    static constexpr uint32_t kQuery = 0x33515144u;
+
+    const size_t dim_;
+    const size_t data_code_bytes_;
+    const size_t query_code_bytes_;
+    const size_t data_bytes_;
+    const size_t query_bytes_;
+    Space& codec_;
+    const std::vector<std::vector<float>>& centers_;
+    std::vector<float> centroid_distance_sq_;
+
+    static uint32_t load_tag(const void* ptr) {
+        uint32_t v = 0;
+        std::memcpy(&v, ptr, sizeof(v));
+        return v;
+    }
+    static void store_tag(void* ptr, uint32_t v) {
+        std::memcpy(ptr, &v, sizeof(v));
+    }
+    static uint16_t load_centroid(const uint8_t* src) {
+        uint16_t v = 0;
+        std::memcpy(&v, src, sizeof(v));
+        return v;
+    }
+    static void store_centroid(uint8_t* dst, uint16_t v) {
+        std::memcpy(dst, &v, sizeof(v));
+    }
+    size_t read_centroid(const uint8_t* data) const {
+        const size_t center = load_centroid(data + sizeof(uint32_t));
+        if (center >= centers_.size())
+            throw std::runtime_error("compact graph: invalid centroid ID");
+        return center;
+    }
+    static float distance(const void* va, const void* vb, const void* param) {
+        const auto* self = static_cast<const CompactCentroidGraphProbe*>(param);
+        const auto* a = static_cast<const uint8_t*>(va);
+        const auto* b = static_cast<const uint8_t*>(vb);
+        const uint32_t ta = load_tag(a), tb = load_tag(b);
+
+        if (ta == kStored && tb == kStored) {
+            const size_t ca = self->read_centroid(a);
+            const size_t cb = self->read_centroid(b);
+            const float symmetric_residual = self->codec_.get_dist_func()(
+                a + sizeof(uint32_t) + sizeof(uint16_t),
+                b + sizeof(uint32_t) + sizeof(uint16_t),
+                self->codec_.get_dist_func_param());
+            return self->centroid_distance_sq_[ca * self->centers_.size() + cb]
+                   + symmetric_residual;
+        }
+        if ((ta == kStored && tb == kQuery) ||
+            (ta == kQuery && tb == kStored)) {
+            const uint8_t* query = ta == kQuery ? a : b;
+            const uint8_t* data = ta == kStored ? a : b;
+            const size_t center = self->read_centroid(data);
+            const uint8_t* query_code = query + sizeof(uint32_t)
+                                     + center * self->query_code_bytes_;
+            const uint8_t* data_code = data + sizeof(uint32_t)
+                                     + sizeof(uint16_t);
+            return self->codec_.get_dist_func()(
+                query_code, data_code, self->codec_.get_dist_func_param());
+        }
+        throw std::runtime_error("compact graph: invalid record markers");
+    }
+
+public:
+    CompactCentroidGraphProbe(
+        Space& codec, const std::vector<std::vector<float>>& centers,
+        size_t dim)
+        : dim_(dim),
+          data_code_bytes_(codec.get_data_size()),
+          query_code_bytes_(codec.get_query_data_size()),
+          data_bytes_(sizeof(uint32_t) + sizeof(uint16_t) + data_code_bytes_),
+          query_bytes_(sizeof(uint32_t)
+                       + centers.size() * query_code_bytes_),
+          codec_(codec), centers_(centers),
+          centroid_distance_sq_(centers.size() * centers.size(), 0.0f) {
+        for (size_t i = 0; i < centers_.size(); ++i)
+            for (size_t j = 0; j < centers_.size(); ++j)
+                centroid_distance_sq_[i * centers_.size() + j] =
+                    float(squared_distance(centers_[i].data(),
+                                           centers_[j].data(), dim_));
+    }
+
+    size_t get_data_size() override { return data_bytes_; }
+    size_t get_query_data_size() override { return query_bytes_; }
+    hnswlib::DISTFUNC<float> get_dist_func() override { return &distance; }
+    void* get_dist_func_param() override { return this; }
+
+    void pack_data(uint16_t center, const uint8_t* code, uint8_t* output) const {
+        store_tag(output, kStored);
+        store_centroid(output + sizeof(uint32_t), center);
+        std::memcpy(output + sizeof(uint32_t) + sizeof(uint16_t),
+                    code, data_code_bytes_);
+    }
+
+    void pack_query(const float* query, uint8_t* output) const {
+        store_tag(output, kQuery);
+        std::vector<float> residual(dim_);
+        uint8_t* codes = output + sizeof(uint32_t);
+        for (size_t c = 0; c < centers_.size(); ++c) {
+            for (size_t d = 0; d < dim_; ++d)
+                residual[d] = query[d] - centers_[c][d];
+            codec_.quantize_query(residual.data(),
+                                  codes + c * query_code_bytes_);
+        }
+    }
+};
+
+static void run_compact_probe(
+    const Options& cfg, const Dataset& data, const Neighbors& truth,
+    Space& codec, const Encoded& learned_codes,
+    const std::vector<std::vector<float>>& centers,
+    const Results& learned_scan) {
+
+    const size_t n = data.base.count;
+    const size_t nq = data.queries.count;
+    const size_t code_width = codec.get_data_size();
+    if (learned_codes.codes.size() != n * code_width ||
+        learned_codes.centroid_ids.size() != n)
+        throw std::runtime_error("compact graph: missing encoder outputs");
+
+    CompactCentroidGraphProbe compact(codec, centers, data.base.dim);
+    hnswlib::HierarchicalNSW<float> index(&compact, n, 16, 200);
+    std::cout << "\nCompact centroid graph control: stored record="
+              << compact.get_data_size() << " B/vec"
+              << " (60 B code + 2 B centroid ID + 4 B test marker at D=384), "
+              << "M=16 efConstruction=200.\n"
+              << "Graph uses centroid squared separation plus RaBitQ "
+                 "symmetric residual proxy; searches use asymmetric "
+                 "centered RaBitQ.\n"
+              << std::flush;
+    std::vector<uint8_t> buffer(compact.get_data_size());
+    const auto build_start = Clock::now();
+    for (size_t i = 0; i < n; ++i) {
+        compact.pack_data(
+            learned_codes.centroid_ids[i],
+            learned_codes.codes.data() + i * code_width,
+            buffer.data());
+        index.addPoint(buffer.data(), i);
+    }
+    const double build_s = seconds(build_start, Clock::now());
+    std::cout << "Compact graph build seconds=" << build_s << '\n'
+              << std::flush;
+
+    // Query rotation is repeated K times for now, just as in the
+    // estimator-only probe; this is a recall experiment, not tuned QPS.
+    const size_t query_width = compact.get_query_data_size();
+    std::vector<uint8_t> query_codes(nq * query_width);
+    double encode_s = 0.0;
+    for (size_t q = 0; q < nq; ++q) {
+        const auto start = Clock::now();
+        compact.pack_query(data.queries.row(q),
+                           query_codes.data() + q * query_width);
+        encode_s += seconds(start, Clock::now());
+    }
+
+    std::cout << "  pool  efSearch  codec scan  compact HNSW"
+              << "  graph loss(pp)  search ms/q  rerank ms/q"
+              << "   effective QPS\n";
+    for (size_t p = 0; p < learned_scan.depths.size(); ++p) {
+        const size_t depth = learned_scan.depths[p];
+        const size_t ef = std::min(n,
+            std::max(size_t(400), depth > n/2 ? n : 2 * depth));
+        index.setEf(ef);
+        const double oracle = learned_scan.coverage[p];
+
+        // Warm query graph memory and dynamic dispatch.
+        (void)index.searchKnn(query_codes.data(), depth);
+
+        size_t correct = 0;
+        double search_s = 0.0, rerank_s = 0.0;
+        for (size_t q = 0; q < nq; ++q) {
+            const auto search_start = Clock::now();
+            auto heap = index.searchKnn(
+                query_codes.data() + q * query_width, depth);
+            const auto search_end = Clock::now();
+
+            std::vector<Entry> rescored;
+            rescored.reserve(depth);
+            while (!heap.empty()) {
+                const size_t id = size_t(heap.top().second);
+                rescored.emplace_back(
+                    fp32_distance(data.queries.row(q),
+                                  data.base.row(id), data.base.dim, cfg.ip),
+                    id);
+                heap.pop();
+            }
+            const auto limit = std::min(cfg.k, rescored.size());
+            std::partial_sort(rescored.begin(), rescored.begin() + limit,
+                              rescored.end());
+            std::vector<size_t> selected;
+            selected.reserve(limit);
+            for (size_t j = 0; j < limit; ++j)
+                selected.push_back(rescored[j].second);
+            correct += matches(selected, truth[q]);
+            const auto rerank_end = Clock::now();
+            search_s += seconds(search_start, search_end);
+            rerank_s += seconds(search_end, rerank_end);
+        }
+
+        const double coverage = double(correct) / (nq * cfg.k);
+        const double per_query = (search_s + rerank_s + encode_s) / nq;
+        std::cout << std::right << std::setw(6) << depth
+                  << std::setw(10) << ef
+                  << std::setw(12) << oracle
+                  << std::setw(14) << coverage
+                  << std::setw(16) << (oracle - coverage) * 100.0
+                  << std::setw(13) << 1000.0 * search_s / nq
+                  << std::setw(14) << 1000.0 * rerank_s / nq
+                  << std::setw(16) << 1.0 / per_query << '\n';
+    }
+    std::cout << "Untuned query encoding ms/query="
+              << 1000.0 * encode_s / nq
+              << ". Effective QPS includes this encoding, HNSW search, "
+                 "and exact reranking using FP32 originals kept outside "
+                 "the compressed graph. It excludes embedding generation. "
+                 "This is a benchmark-only construction proxy, NOT HIX "
+                 "serialization or a production-validated graph.\n";
+}
+
 static Options parse(int argc, char** argv) {
     Options cfg;
     if (argc > 1 && std::string(argv[argc - 1]) == "--graph") {
