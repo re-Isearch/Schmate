@@ -113,6 +113,18 @@ static double recall(const Neighbors& hits, const Neighbors& truth) {
     return expected ? double(matches) / expected : 0.0;
 }
 
+// Extract the first depth neighbors of an exhaustive ranking without
+// reevaluating distances for every diagnostic candidate-pool size.
+static Neighbors prefix(const Neighbors& ranked, size_t depth) {
+    Neighbors selected;
+    selected.reserve(ranked.size());
+    for (const auto& neighbors : ranked) {
+        const size_t count = std::min(depth, neighbors.size());
+        selected.emplace_back(neighbors.begin(), neighbors.begin() + count);
+    }
+    return selected;
+}
+
 static Neighbors search(hnswlib::HierarchicalNSW<float>& index,
                         const std::vector<std::vector<uint8_t>>& query_codes,
                         size_t k) {
@@ -157,6 +169,8 @@ struct Result {
     // These are also the recall@k values *after exact FP32 reranking*
     // of the retrieved candidates, provided the original vectors exist.
     double candidate_50 = 0, candidate_100 = 0, candidate_200 = 0;
+    // Exhaustive ranking by codec distance, without any graph traversal.
+    double exhaustive_50 = 0, exhaustive_100 = 0, exhaustive_200 = 0;
 };
 
 struct Mode {
@@ -196,6 +210,7 @@ static Result run_fp32(const Dataset& dataset, const Neighbors& exact,
     r.candidate_50 = coverage(50);
     r.candidate_100 = coverage(100);
     r.candidate_200 = coverage(200);
+    r.exhaustive_50 = r.exhaustive_100 = r.exhaustive_200 = 1.0;
     return r;
 }
 
@@ -255,13 +270,24 @@ static Result run_quant(const Dataset& dataset, const Neighbors& exact,
     // Exhaustive search is deliberately outside timed graph/search measurements.
     const auto func = space->get_dist_func();
     const auto* param = space->get_dist_func_param();
-    size_t kth_ties = 0;
-    const auto oracle = exhaustive(query_codes.size(), corpus_codes.size(), k,
-        [&](size_t q, size_t i) {
-            return func(query_codes[q].data(), corpus_codes[i].data(),
-                        const_cast<void*>(param));
-        }, &kth_ties);
+    const auto codec_distance = [&](size_t q, size_t i) {
+        return func(query_codes[q].data(), corpus_codes[i].data(),
+                    const_cast<void*>(param));
+    };
+    // Retrieve all desired candidate-pool depths with just one exhaustive
+    // distance pass per query. Include k+1 so ties at rank k can be checked.
+    const size_t oracle_depth =
+        std::min(corpus_codes.size(), std::max(k + 1, size_t(200)));
+    const auto oracle_candidates = exhaustive(query_codes.size(),
+        corpus_codes.size(), oracle_depth, codec_distance);
+    const auto oracle = prefix(oracle_candidates, k);
 
+    size_t kth_ties = 0;
+    for (size_t q = 0; q < query_codes.size(); ++q) {
+        const auto& ranked = oracle_candidates[q];
+        if (codec_distance(q, ranked[k-1]) == codec_distance(q, ranked[k]))
+            ++kth_ties;
+    }
     r.boundary_tie_percent = 100.0 * double(kth_ties) / query_codes.size();
     r.oracle_fp32 = recall(oracle, exact);
     r.hnsw_fp32 = recall(hits, exact);
@@ -274,6 +300,14 @@ static Result run_quant(const Dataset& dataset, const Neighbors& exact,
     r.candidate_50 = coverage(50);
     r.candidate_100 = coverage(100);
     r.candidate_200 = coverage(200);
+
+    const auto exhaustive_coverage = [&](size_t candidate_count) {
+        return recall(prefix(oracle_candidates,
+            std::max(k, candidate_count)), exact);
+    };
+    r.exhaustive_50 = exhaustive_coverage(50);
+    r.exhaustive_100 = exhaustive_coverage(100);
+    r.exhaustive_200 = exhaustive_coverage(200);
     return r;
 }
 
@@ -385,12 +419,27 @@ int main(int argc, char** argv) {
                       << std::setw(12) << result.candidate_50
                       << std::setw(12) << result.candidate_100
                       << std::setw(12) << result.candidate_200 << '\n';
+        std::cout << "\n=== Exact codec-distance candidate coverage (NO HNSW) ===\n";
+        std::cout << std::left << std::setw(19) << "Mode"
+                  << std::right << std::setw(12) << "scan50"
+                  << std::setw(12) << "scan100"
+                  << std::setw(12) << "scan200" << '\n';
+        for (const auto& result : results)
+            std::cout << std::left << std::setw(19) << result.name
+                      << std::right << std::fixed << std::setprecision(3)
+                      << std::setw(12) << result.exhaustive_50
+                      << std::setw(12) << result.exhaustive_100
+                      << std::setw(12) << result.exhaustive_200 << '\n';
+
         std::cout << "Coverage is the fraction of true FP32 top-" << k
                   << " neighbors present in each candidate pool. "
                   << "After exact FP32 reranking, recall@" << k
                   << " equals coverage, assuming no exact-distance ties.\n"
+                  << "Top-N HNSW versus scan-N separates graph loss from "
+                  << "quantized-estimator loss at the same candidate depth.\n"
                   << "Candidate counts are capped at corpus size, and floored at k. "
-                  << "Coverage-search time is excluded from the latency column above.\n";
+                  << "Coverage search and exhaustive scans are excluded "
+                  << "from the latency column above.\n";
         std::cout << "\nAll recall values are recall@" << k
                   << " (averaged across held-out queries).\n"
                   << "B/vec is payload only. Search excludes query encoding.\n"
