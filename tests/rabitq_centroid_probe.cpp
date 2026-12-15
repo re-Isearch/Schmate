@@ -1,0 +1,568 @@
+// Manual estimator-only comparison: zero-centroid versus trained-centroid RaBitQ.
+//
+// Both modes use EXACTLY the same one-bit SpaceRaBitQ codec. For each stored
+// point x, the centered mode encodes residual r=x-c_nearest; the query q is
+// encoded as q-c_nearest for the stored point's center. This identity preserves
+// the underlying FP32 L2 distance before quantization:
+//   ||x-q||^2 = ||(x-c) - (q-c)||^2.
+// There is NO HNSW graph here. We first need to learn whether residual
+// quantization improves the exhaustive estimator's FP32-neighbor coverage.
+//
+// Usage:
+//   ./rabitq_centroid_probe [N=100000] [Q=50] [k=10]
+//                           [max_pool=5000] [centroids=10] [l2|ip]
+//                           [base.fvecs query.fvecs]
+//
+// The synthetic corpus and queries use the fixed, independent seeds of
+// rabitq_scale.cpp. All vectors are L2-normalized. For normalized vectors,
+// ranking by squared L2 is equivalent to ranking by 1 - inner_product,
+// including when metric=ip. Shared orthogonal rotation is created once.
+// Centroids are trained ONLY on a deterministic sample of base vectors.
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <queue>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "hnswlib/hnswlib.h"
+
+using Clock = std::chrono::steady_clock;
+using Space = hnswlib::SpaceInterface<float>;
+using Neighbors = std::vector<std::vector<size_t>>;
+
+struct Options {
+    size_t n = 100000;
+    size_t nq = 50;
+    size_t k = 10;
+    size_t max_pool = 5000;
+    size_t centroid_count = 10;
+    bool ip = false;
+    std::string base_file, query_file;
+};
+
+struct Matrix {
+    size_t dim = 0, count = 0;
+    std::vector<float> values;
+
+    const float* row(size_t i) const {
+        return values.data() + i * dim;
+    }
+    float* row(size_t i) {
+        return values.data() + i * dim;
+    }
+};
+
+struct Dataset {
+    Matrix base, queries;
+    bool real_embeddings = false;
+};
+
+static void normalize(float* x, size_t dim) {
+    double squared = 0.0;
+    for (size_t j = 0; j < dim; ++j)
+        squared += double(x[j]) * x[j];
+    if (!(squared > 0) || !std::isfinite(squared))
+        throw std::invalid_argument("zero or non-finite vector cannot be normalized");
+    const double inv = 1.0 / std::sqrt(squared);
+    for (size_t j = 0; j < dim; ++j)
+        x[j] = static_cast<float>(x[j] * inv);
+}
+
+static Matrix read_fvecs(const std::string& path, size_t limit,
+                         size_t expected_dim = 0) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot open .fvecs: " + path);
+    Matrix result;
+    result.dim = expected_dim;
+    for (size_t i = 0; i < limit; ++i) {
+        int32_t record_dim = 0;
+        if (!input.read(reinterpret_cast<char*>(&record_dim), sizeof(record_dim)))
+            throw std::runtime_error("not enough vectors in .fvecs: " + path);
+        if (record_dim <= 0 || record_dim > 65536)
+            throw std::runtime_error("invalid .fvecs vector dimension: " + path);
+        if (result.dim == 0) result.dim = size_t(record_dim);
+        if (size_t(record_dim) != result.dim)
+            throw std::runtime_error(".fvecs dimension mismatch: " + path);
+        if (i == 0) {
+            if (limit > std::numeric_limits<size_t>::max() / result.dim)
+                throw std::length_error(".fvecs matrix size overflows");
+            result.values.resize(limit * result.dim);
+        }
+        float* output = result.row(i);
+        if (!input.read(reinterpret_cast<char*>(output),
+                        result.dim * sizeof(float)))
+            throw std::runtime_error("truncated .fvecs vector: " + path);
+        normalize(output, result.dim);
+        ++result.count;
+    }
+    return result;
+}
+
+static Dataset make_dataset(const Options& cfg) {
+    Dataset dataset;
+    if (!cfg.base_file.empty()) {
+        dataset.base = read_fvecs(cfg.base_file, cfg.n);
+        dataset.queries = read_fvecs(cfg.query_file, cfg.nq, dataset.base.dim);
+        dataset.real_embeddings = true;
+        return dataset;
+    }
+
+    constexpr size_t dim = 384;
+    std::mt19937 rng(42);
+    std::normal_distribution<float> gaussian(0.0f, 1.0f);
+    std::uniform_int_distribution<int> cluster_pick(0, 9);
+    std::vector<std::vector<float>> centers(10, std::vector<float>(dim));
+    for (auto& center : centers)
+        for (auto& coordinate : center)
+            coordinate = gaussian(rng);
+
+    std::mt19937 query_rng(424242);
+    std::normal_distribution<float> query_gaussian(0.0f, 1.0f);
+    std::uniform_int_distribution<int> query_cluster_pick(0, 9);
+    const auto generate = [&](Matrix& matrix, size_t count,
+                              std::mt19937& engine,
+                              std::normal_distribution<float>& normal,
+                              std::uniform_int_distribution<int>& pick) {
+        matrix.dim = dim;
+        matrix.count = count;
+        matrix.values.resize(count * dim);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& center = centers[size_t(pick(engine))];
+            float* output = matrix.row(i);
+            for (size_t j = 0; j < dim; ++j)
+                output[j] = center[j] + 0.45f * normal(engine);
+            normalize(output, dim);
+        }
+    };
+    generate(dataset.base, cfg.n, rng, gaussian, cluster_pick);
+    generate(dataset.queries, cfg.nq,
+             query_rng, query_gaussian, query_cluster_pick);
+    return dataset;
+}
+
+static float fp32_distance(const float* x, const float* y,
+                           size_t dim, bool ip) {
+    double result = 0.0;
+    if (ip) {
+        for (size_t j = 0; j < dim; ++j)
+            result += double(x[j]) * y[j];
+        return float(1.0 - result);
+    }
+    for (size_t j = 0; j < dim; ++j) {
+        const double diff = double(x[j]) - y[j];
+        result += diff * diff;
+    }
+    return float(result);
+}
+
+static double squared_distance(const float* x, const float* y,
+                               size_t dim) {
+    double result = 0.0;
+    for (size_t j = 0; j < dim; ++j) {
+        const double diff = double(x[j]) - y[j];
+        result += diff * diff;
+    }
+    return result;
+}
+
+using Entry = std::pair<float, size_t>; // tie break on stored ID
+
+static Neighbors exact_truth(const Dataset& dataset, size_t k, bool ip) {
+    Neighbors truth(dataset.queries.count);
+    for (size_t q = 0; q < dataset.queries.count; ++q) {
+        std::priority_queue<Entry> heap;
+        const float* query = dataset.queries.row(q);
+        for (size_t i = 0; i < dataset.base.count; ++i) {
+            const Entry item{fp32_distance(query, dataset.base.row(i),
+                                           dataset.base.dim, ip), i};
+            if (heap.size() < k) heap.push(item);
+            else if (item < heap.top()) {
+                heap.pop();
+                heap.push(item);
+            }
+        }
+        auto& top = truth[q];
+        top.resize(k);
+        for (size_t j = k; j-- > 0;) {
+            top[j] = heap.top().second;
+            heap.pop();
+        }
+    }
+    return truth;
+}
+
+static size_t matches(const std::vector<size_t>& pool,
+                      const std::vector<size_t>& truth) {
+    size_t count = 0;
+    for (size_t id : pool)
+        count += std::find(truth.begin(), truth.end(), id) != truth.end();
+    return count;
+}
+
+static double seconds(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double>(b - a).count();
+}
+
+static size_t nearest_center(const float* x,
+                             const std::vector<std::vector<float>>& centers,
+                             size_t dim) {
+    size_t nearest = 0;
+    double best = squared_distance(x, centers[0].data(), dim);
+    for (size_t c = 1; c < centers.size(); ++c) {
+        const double distance = squared_distance(x, centers[c].data(), dim);
+        if (distance < best) {
+            best = distance;
+            nearest = c;
+        }
+    }
+    return nearest;
+}
+
+// Fit deterministic K-means using only a reservoir sample of the corpus.
+// Sample max 4096 base vectors across the full corpus to avoid sorted-file
+// bias; K-means++ initialization followed by six Lloyd updates.
+static std::vector<std::vector<float>> train_centroids(
+    const Matrix& base, size_t k, size_t sample_limit) {
+
+    const size_t count = std::min(base.count, sample_limit);
+    std::mt19937 rng(112358);
+    std::vector<size_t> sample_indices(count);
+    std::iota(sample_indices.begin(), sample_indices.end(), size_t(0));
+    for (size_t i = count; i < base.count; ++i) {
+        std::uniform_int_distribution<size_t> pick(0, i);
+        const size_t j = pick(rng);
+        if (j < count) sample_indices[j] = i;
+    }
+
+    std::vector<std::vector<float>> centers(
+        k, std::vector<float>(base.dim));
+    std::uniform_int_distribution<size_t> seed_pick(0, count - 1);
+    const float* first = base.row(sample_indices[seed_pick(rng)]);
+    std::copy(first, first + base.dim, centers[0].begin());
+
+    std::vector<double> nearest_sq(count,
+                                   std::numeric_limits<double>::infinity());
+    // K-means++ seeding, with stable fall-back if every sampled point
+    // becomes identical under the distance function.
+    for (size_t c = 1; c < k; ++c) {
+        double weight_sum = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            nearest_sq[i] = std::min(
+                nearest_sq[i],
+                squared_distance(base.row(sample_indices[i]),
+                                 centers[c - 1].data(), base.dim));
+            weight_sum += nearest_sq[i];
+        }
+        size_t selected = c % count;
+        if (weight_sum > 0.0 && std::isfinite(weight_sum)) {
+            std::uniform_real_distribution<double> draw(0.0, weight_sum);
+            const double target = draw(rng);
+            double prefix_sum = 0.0;
+            for (size_t i = 0; i < count; ++i) {
+                prefix_sum += nearest_sq[i];
+                if (prefix_sum >= target) {
+                    selected = i;
+                    break;
+                }
+            }
+        }
+        const float* next = base.row(sample_indices[selected]);
+        std::copy(next, next + base.dim, centers[c].begin());
+    }
+
+    for (size_t iteration = 0; iteration < 6; ++iteration) {
+        std::vector<double> sum(k * base.dim, 0.0);
+        std::vector<size_t> assigned(k, 0);
+        for (size_t i : sample_indices) {
+            const float* x = base.row(i);
+            const size_t group = nearest_center(x, centers, base.dim);
+            ++assigned[group];
+            double* dst = sum.data() + group * base.dim;
+            for (size_t d = 0; d < base.dim; ++d)
+                dst[d] += x[d];
+        }
+        for (size_t c = 0; c < k; ++c) {
+            if (assigned[c] == 0) continue; // preserve an empty centroid
+            for (size_t d = 0; d < base.dim; ++d)
+                centers[c][d] =
+                    static_cast<float>(sum[c * base.dim + d] / assigned[c]);
+        }
+    }
+    return centers;
+}
+
+struct Encoded {
+    std::vector<uint8_t> codes;            // 60 B/vec at D=384
+    std::vector<uint16_t> centroid_ids;    // 2 B/vec for learned centroids
+    std::vector<size_t> counts;
+    double mean_residual_norm2 = 0;
+    double encoding_seconds = 0;
+};
+
+static Encoded encode_data(
+    const Matrix& base, Space& space,
+    const std::vector<std::vector<float>>& centers,
+    bool zero_centroid) {
+
+    const size_t width = space.get_data_size();
+    if (base.count > std::numeric_limits<size_t>::max() / width)
+        throw std::length_error("encoded corpus allocation overflows");
+    Encoded encoded;
+    encoded.codes.resize(base.count * width);
+    if (!zero_centroid) encoded.centroid_ids.resize(base.count);
+    encoded.counts.resize(centers.size(), 0);
+
+    const auto start = Clock::now();
+    std::vector<float> residual(base.dim);
+    double norm_sum = 0.0;
+    for (size_t i = 0; i < base.count; ++i) {
+        const float* x = base.row(i);
+        const size_t c = zero_centroid
+            ? 0 : nearest_center(x, centers, base.dim);
+        if (!zero_centroid) encoded.centroid_ids[i] = uint16_t(c);
+        ++encoded.counts[c];
+
+        for (size_t d = 0; d < base.dim; ++d)
+            residual[d] = x[d] - centers[c][d];
+
+        norm_sum += squared_distance(x, centers[c].data(), base.dim);
+        space.quantize(residual.data(), encoded.codes.data() + i * width);
+    }
+    encoded.mean_residual_norm2 = norm_sum / base.count;
+    encoded.encoding_seconds = seconds(start, Clock::now());
+    return encoded;
+}
+
+struct Results {
+    size_t max_pool = 0;
+    std::vector<size_t> depths;
+    std::vector<double> coverage;
+    double query_encoding_seconds = 0;
+    double scanning_seconds = 0;
+};
+
+static Results evaluate(
+    const Dataset& data, const Neighbors& truth, Space& space,
+    const std::vector<std::vector<float>>& centers,
+    const Encoded& encoded, size_t k, size_t max_pool) {
+
+    Results results;
+    results.max_pool = max_pool;
+    results.depths.push_back(k);
+    for (size_t depth : {size_t(50), size_t(200),
+                         size_t(1000), size_t(5000)}) {
+        if (depth > k && depth < max_pool)
+            results.depths.push_back(depth);
+    }
+    results.depths.push_back(max_pool);
+    std::sort(results.depths.begin(), results.depths.end());
+    results.depths.erase(
+        std::unique(results.depths.begin(), results.depths.end()),
+        results.depths.end());
+    results.coverage.assign(results.depths.size(), 0.0);
+
+    const size_t data_bytes = space.get_data_size();
+    const size_t query_bytes = space.get_query_data_size();
+    const auto distance = space.get_dist_func();
+    void* const parameter = space.get_dist_func_param();
+
+    std::vector<uint8_t> coded_queries(centers.size() * query_bytes);
+    std::vector<float> residual_query(data.base.dim);
+    std::vector<size_t> accumulated(results.depths.size(), 0);
+
+    for (size_t q = 0; q < data.queries.count; ++q) {
+        const float* query = data.queries.row(q);
+        const auto encode_start = Clock::now();
+        for (size_t c = 0; c < centers.size(); ++c) {
+            for (size_t d = 0; d < data.base.dim; ++d)
+                residual_query[d] = query[d] - centers[c][d];
+            space.quantize_query(
+                residual_query.data(),
+                coded_queries.data() + c * query_bytes);
+        }
+        results.query_encoding_seconds +=
+            seconds(encode_start, Clock::now());
+
+        const auto scan_start = Clock::now();
+        std::priority_queue<Entry> nearest;
+        for (size_t i = 0; i < data.base.count; ++i) {
+            const size_t center = encoded.centroid_ids.empty()
+                ? 0 : encoded.centroid_ids[i];
+            const uint8_t* query_code =
+                coded_queries.data() + center * query_bytes;
+            const uint8_t* data_code =
+                encoded.codes.data() + i * data_bytes;
+            const Entry item{distance(query_code, data_code, parameter), i};
+            if (nearest.size() < max_pool) nearest.push(item);
+            else if (item < nearest.top()) {
+                nearest.pop();
+                nearest.push(item);
+            }
+        }
+        std::vector<size_t> ranked(max_pool);
+        for (size_t j = max_pool; j-- > 0;) {
+            ranked[j] = nearest.top().second;
+            nearest.pop();
+        }
+        for (size_t p = 0; p < results.depths.size(); ++p) {
+            const size_t depth = results.depths[p];
+            for (size_t j = 0; j < depth; ++j)
+                accumulated[p] +=
+                    std::find(truth[q].begin(), truth[q].end(), ranked[j])
+                    != truth[q].end();
+        }
+        results.scanning_seconds += seconds(scan_start, Clock::now());
+    }
+
+    for (size_t p = 0; p < results.depths.size(); ++p)
+        results.coverage[p] = double(accumulated[p]) /
+                               double(data.queries.count * k);
+    return results;
+}
+
+static Options parse(int argc, char** argv) {
+    if (argc > 9)
+        throw std::invalid_argument("too many arguments");
+    Options cfg;
+    if (argc > 1) cfg.n = std::stoull(argv[1]);
+    if (argc > 2) cfg.nq = std::stoull(argv[2]);
+    if (argc > 3) cfg.k = std::stoull(argv[3]);
+    if (argc > 4) cfg.max_pool = std::stoull(argv[4]);
+    if (argc > 5) cfg.centroid_count = std::stoull(argv[5]);
+    if (argc > 6) {
+        const std::string metric = argv[6];
+        if (metric != "l2" && metric != "ip")
+            throw std::invalid_argument("metric must be l2 or ip");
+        cfg.ip = metric == "ip";
+    }
+    if (argc > 7) cfg.base_file = argv[7];
+    if (argc > 8) cfg.query_file = argv[8];
+
+    if (cfg.base_file.empty() != cfg.query_file.empty())
+        throw std::invalid_argument("supply both base.fvecs and query.fvecs");
+    if (cfg.n < 100 || cfg.nq < 1 || cfg.k < 1 || cfg.k > cfg.n ||
+        cfg.max_pool < cfg.k || cfg.max_pool > cfg.n ||
+        cfg.centroid_count < 1 || cfg.centroid_count > 65535 ||
+        cfg.centroid_count > cfg.n)
+        throw std::invalid_argument(
+            "require N>=100, Q>=1, 1<=k<=max_pool<=N and "
+            "1<=centroids<=min(N,65535)");
+    return cfg;
+}
+
+int main(int argc, char** argv) {
+    try {
+        const Options cfg = parse(argc, argv);
+        const Dataset data = make_dataset(cfg);
+        const auto truth_start = Clock::now();
+        const Neighbors truth = exact_truth(data, cfg.k, cfg.ip);
+        const auto truth_end = Clock::now();
+
+        std::cout << std::fixed << std::setprecision(3);
+        std::cout << "Estimator-only RaBitQ centroid probe (NO HNSW)\n"
+                  << "Dataset=" << (data.real_embeddings ? "fvecs" : "10-cluster synthetic")
+                  << " normalized=true N=" << data.base.count
+                  << " Q=" << data.queries.count
+                  << " dim=" << data.base.dim
+                  << " k=" << cfg.k
+                  << " max_pool=" << cfg.max_pool
+                  << " K=" << cfg.centroid_count
+                  << " metric=" << (cfg.ip ? "ip" : "l2")
+                  << " querySeed=" << (data.real_embeddings ? "from-fvecs" : "424242")
+                  << '\n'
+                  << "FP32 exact truth seconds="
+                  << seconds(truth_start, truth_end) << '\n'
+                  << "Distances use squared L2 of residuals: "
+                     "same ranking as IP for normalized vectors.\n"
+                  << "All recall values are against the same held-out FP32 top-"
+                  << cfg.k << " (exact rescoring after candidate selection).\n"
+                  << std::flush;
+
+        // Shared deterministic rotation for zero-centroid and residual modes.
+        hnswlib::SpaceRaBitQ codec(data.base.dim, false);
+        Space& space = codec;
+        std::vector<std::vector<float>> zero_center(
+            1, std::vector<float>(data.base.dim, 0.0f));
+
+        const auto start_zero = Clock::now();
+        auto zero_codes = encode_data(data.base, space, zero_center, true);
+        const Results zero = evaluate(
+            data, truth, space, zero_center, zero_codes, cfg.k, cfg.max_pool);
+        std::cout << "zero-centroid encoded in s="
+                  << zero_codes.encoding_seconds
+                  << " evaluated in s=" << seconds(start_zero, Clock::now())
+                  << " residual mean norm2=" << zero_codes.mean_residual_norm2
+                  << '\n' << std::flush;
+        // Keep only one encoded base in memory at a time.
+        zero_codes = Encoded{};
+
+        const auto start_training = Clock::now();
+        auto learned_centers = train_centroids(
+            data.base, cfg.centroid_count, 4096);
+        const double training_seconds = seconds(start_training, Clock::now());
+        auto learned_codes = encode_data(
+            data.base, space, learned_centers, false);
+        const Results learned = evaluate(
+            data, truth, space, learned_centers, learned_codes,
+            cfg.k, cfg.max_pool);
+
+        std::cout << "learned centroids K=" << cfg.centroid_count
+                  << " train sample=" << std::min(size_t(4096), data.base.count)
+                  << " train seconds=" << training_seconds
+                  << " encoded in s=" << learned_codes.encoding_seconds
+                  << " residual mean norm2="
+                  << learned_codes.mean_residual_norm2 << '\n'
+                  << "Stored vector payload: zero=" << space.get_data_size()
+                  << " B, learned=" << (space.get_data_size() + sizeof(uint16_t))
+                  << " B including a 2-byte centroid ID; plus "
+                  << cfg.centroid_count * data.base.dim * sizeof(float)
+                  << " B of shared FP32 centers.\n";
+
+        std::cout << std::left << std::setw(13) << "Candidate pool"
+                  << std::right << std::setw(19) << "Zero-centroid"
+                  << std::setw(19) << "Learned-centroid"
+                  << std::setw(15) << "Gain (pp)" << '\n';
+        for (size_t p = 0; p < zero.depths.size(); ++p) {
+            const double old_recall = zero.coverage[p];
+            const double new_recall = learned.coverage[p];
+            std::cout << std::left << std::setw(13) << zero.depths[p]
+                      << std::right << std::setw(19) << old_recall
+                      << std::setw(19) << new_recall
+                      << std::setw(15) << (new_recall - old_recall) * 100.0
+                      << '\n';
+        }
+        std::cout << "Query encoding ms/query (untuned experimental code): zero="
+                  << 1000.0 * zero.query_encoding_seconds / data.queries.count
+                  << " learned=" << 1000.0 * learned.query_encoding_seconds /
+                                    data.queries.count << '\n'
+                  << "Scan seconds (NOT HNSW/QPS): zero="
+                  << zero.scanning_seconds
+                  << " learned=" << learned.scanning_seconds << '\n'
+                  << "Important: K-means uses only corpus samples. "
+                     "No graph, no pruning, no production metric changed. "
+                     "Full FP32 source vectors remain in memory. "
+                     "This is a candidate-recall experiment, not a "
+                     "claim of real semantic retrieval quality.\n";
+
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "rabitq_centroid_probe: " << e.what() << '\n'
+                  << "Usage: rabitq_centroid_probe [N=100000] [Q=50] [k=10] "
+                     "[max_pool=5000] [centroids=10] [l2|ip] "
+                     "[base.fvecs query.fvecs]\n";
+        return 1;
+    }
+}
