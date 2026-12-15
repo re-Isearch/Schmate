@@ -153,6 +153,10 @@ struct Result {
     double query_encode_us = 0, search_us = 0;
     double oracle_fp32 = 0, hnsw_fp32 = 0, hnsw_oracle = 0;
     double boundary_tie_percent = 0;
+    // FP32 top-k coverage within the codec's HNSW top 50/100/200.
+    // These are also the recall@k values *after exact FP32 reranking*
+    // of the retrieved candidates, provided the original vectors exist.
+    double candidate_50 = 0, candidate_100 = 0, candidate_200 = 0;
 };
 
 struct Mode {
@@ -184,6 +188,14 @@ static Result run_fp32(const Dataset& dataset, const Neighbors& exact,
     r.search_us = 1000.0 * millis(t2, t3) / dataset.queries.size();
     r.oracle_fp32 = 1.0;
     r.hnsw_fp32 = r.hnsw_oracle = recall(hits, exact);
+    const auto coverage = [&](size_t candidate_count) {
+        const size_t count = std::min(dataset.corpus.size(),
+                                      std::max(k, candidate_count));
+        return recall(search_fp32(index, dataset, count), exact);
+    };
+    r.candidate_50 = coverage(50);
+    r.candidate_100 = coverage(100);
+    r.candidate_200 = coverage(200);
     return r;
 }
 
@@ -254,6 +266,14 @@ static Result run_quant(const Dataset& dataset, const Neighbors& exact,
     r.oracle_fp32 = recall(oracle, exact);
     r.hnsw_fp32 = recall(hits, exact);
     r.hnsw_oracle = recall(hits, oracle);
+    const auto coverage = [&](size_t candidate_count) {
+        const size_t count = std::min(dataset.corpus.size(),
+                                      std::max(k, candidate_count));
+        return recall(search(index, query_codes, count), exact);
+    };
+    r.candidate_50 = coverage(50);
+    r.candidate_100 = coverage(100);
+    r.candidate_200 = coverage(200);
     return r;
 }
 
@@ -344,12 +364,33 @@ int main(int argc, char** argv) {
                   << std::setw(10) << "build ms"
                   << std::setw(10) << "qenc us"
                   << std::setw(10) << "search us" << '\n';
-        print_result(run_fp32(data, exact, dim, k, ef, ip), dim);
+        std::vector<Result> results;
+        results.reserve(1 + modes.size());
+        results.push_back(run_fp32(data, exact, dim, k, ef, ip));
+        print_result(results.back(), dim);
         for (const Mode& mode : modes) {
-            const Result result = run_quant(data, exact, mode, dim, k, ef, ip);
-            print_result(result, dim);
+            results.push_back(run_quant(data, exact, mode, dim, k, ef, ip));
+            print_result(results.back(), dim);
             std::cout.flush();
         }
+
+        std::cout << "\n=== FP32 top-" << k << " candidate coverage / exact reranking ===\n";
+        std::cout << std::left << std::setw(19) << "Mode"
+                  << std::right << std::setw(12) << "top50"
+                  << std::setw(12) << "top100"
+                  << std::setw(12) << "top200" << '\n';
+        for (const auto& result : results)
+            std::cout << std::left << std::setw(19) << result.name
+                      << std::right << std::fixed << std::setprecision(3)
+                      << std::setw(12) << result.candidate_50
+                      << std::setw(12) << result.candidate_100
+                      << std::setw(12) << result.candidate_200 << '\n';
+        std::cout << "Coverage is the fraction of true FP32 top-" << k
+                  << " neighbors present in each candidate pool. "
+                  << "After exact FP32 reranking, recall@" << k
+                  << " equals coverage, assuming no exact-distance ties.\n"
+                  << "Candidate counts are capped at corpus size, and floored at k. "
+                  << "Coverage-search time is excluded from the latency column above.\n";
         std::cout << "\nAll recall values are recall@" << k
                   << " (averaged across held-out queries).\n"
                   << "B/vec is payload only. Search excludes query encoding.\n"
