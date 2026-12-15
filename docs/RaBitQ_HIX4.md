@@ -303,3 +303,60 @@ held-out queries do not influence centroids. All measurements in this
 probe are **exhaustive** and intentionally do not claim HNSW latency,
 QPS, or correctness on real semantic data. This probe has not yet been
 compiled on the user's Mac.
+
+
+### Centroid estimator results and exact-FP32 graph control
+
+The Mac centroid-probe runs confirmed large **exhaustive estimator** gains
+on the synthetic ten-cluster corpus (same fixed held-out queries):
+
+| N | K | Zero scan200 | Centered scan200 | Zero scan1000 | Centered scan1000 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 5,000 | 10 | 0.793 | **0.997** | — | — |
+| 100,000 | 10 | 0.548 | **0.870** | 0.814 | **0.980** |
+| 100,000 | 32 | 0.548 | **0.896** | 0.814 | **0.996** |
+
+This establishes that centering improves the *one-bit estimator* but says
+nothing yet about HNSW recall. Training on 4,096 sampled vectors and
+six Lloyd updates reduced average residual norm² to 0.242 (K=10) or
+0.166 (K=32) versus 1.0 at zero centroid.
+
+K=10 is a sensible first graph control: K=32 gains an additional 2.6
+percentage points at a 200-candidate pool but current per-centroid
+dense query rotation costs ~3.36 ms versus ~1.05 ms for K=10.
+A future implementation can rotate a query once and subtract rotated
+centroids, avoiding O(K·D²) query rotation. Do not optimize the kernel
+before validating graph retrieval on representative embeddings.
+
+The same `rabitq_centroid_probe` now accepts an **optional**
+`--graph` suffix. It builds ONE HNSW graph using **exact original FP32
+L2 distances** between all stored points, with M=16 and
+efConstruction=200. Each benchmark-only stored record carries the
+original FP32 vector and **both** zero-centroid and learned-centroid
+RaBitQ codes. The single graph is then searched using the two
+different one-bit asymmetric estimators on identical held-out queries.
+This isolates graph-topology compatibility from the zero/learned
+estimator difference. Candidate depths are k, 50, 200, 1,000, 5,000
+(up to `max_pool`); graph searches use `efSearch=max(400, 2*C)`,
+capped at N.
+
+```bash
+git pull
+cmake --build build --target rabitq_centroid_probe
+./build/rabitq_centroid_probe 100000 50 10 1000 10 l2 --graph
+```
+
+The graph probe prints codec-exhaustive candidate coverage versus
+FP32-graph HNSW candidate coverage for *each* quantizer, with graph
+loss in percentage points and observed graph search time. If the
+FP32-built graph recovers the centered estimator's good top-200/1000
+candidates, the production path should investigate a more compatible
+data-data graph metric. If it does not, HNSW's traversal/pruning
+under this asymmetric approximate metric requires further study.
+
+**Memory and relevance warning:** the graph probe's HNSW payload stores
+FP32 originals **and both codec variants** for exact construction,
+so it is deliberately not a production compressed index or QPS result.
+The standalone estimator probe remains the quality baseline. Tests on
+real semantic embeddings are still required. The graph probe source
+is committed but **not yet compiled on the user's Mac**.
