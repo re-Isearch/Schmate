@@ -222,6 +222,137 @@ static double peak_rss_gib() {
 #endif
 }
 
+
+// Expensive diagnosis, deliberately excluded from production-like query times.
+// It compares the *exact RaBitQ metric* with HNSW at multiple candidate depths
+// while reusing the SAME prebuilt graph and the SAME held-out queries.
+static void run_diagnostics(
+    const Options& cfg, const Dataset& data, const Neighbors& truth,
+    Space& space, hnswlib::HierarchicalNSW<float>& index,
+    const std::vector<uint8_t>& corpus_codes) {
+
+    const size_t n = data.base.count;
+    const size_t nq = data.queries.count;
+    const size_t width = space.get_data_size();
+
+    std::vector<size_t> pools;
+    for (size_t multiplier : {size_t(1), size_t(5), size_t(25)}) {
+        const size_t pool = cfg.candidates > n / multiplier
+            ? n : cfg.candidates * multiplier;
+        if (pools.empty() || pool > pools.back())
+            pools.push_back(pool);
+    }
+    const size_t max_pool = pools.back();
+    const auto distance = space.get_dist_func();
+    void* const parameter = space.get_dist_func_param();
+    using Entry = std::pair<float, size_t>; // ordered by distance, then ID
+
+    std::vector<size_t> scan_correct(pools.size(), 0);
+    std::vector<size_t> graph_correct(pools.size(), 0);
+    std::vector<size_t> graph_oracle_correct(pools.size(), 0);
+    std::vector<double> graph_search_us(pools.size(), 0.0);
+    size_t codec_topk_correct = 0;
+
+    std::vector<uint8_t> query_code(space.get_query_data_size());
+
+    std::cout << "\nDiagnostic scan: " << nq << " queries x " << n
+              << " codes, maximum candidate depth=" << max_pool
+              << " (excluded from all QPS/latency measurements above)\n"
+              << std::flush;
+    const auto diag_start = Clock::now();
+    for (size_t q = 0; q < nq; ++q) {
+        space.quantize_query(data.queries.row(q), query_code.data());
+
+        std::priority_queue<Entry> heap;
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* code = corpus_codes.data() + i * width;
+            const Entry item{distance(query_code.data(), code, parameter), i};
+            if (heap.size() < max_pool)
+                heap.push(item);
+            else if (item < heap.top()) {
+                heap.pop();
+                heap.push(item);
+            }
+        }
+
+        // Sorted exact RaBitQ ranking, allowing one pass for all pool depths.
+        std::vector<Entry> oracle(heap.size());
+        for (size_t j = oracle.size(); j-- > 0;) {
+            oracle[j] = heap.top();
+            heap.pop();
+        }
+        std::vector<size_t> oracle_topk;
+        oracle_topk.reserve(cfg.k);
+        for (size_t j = 0; j < cfg.k; ++j)
+            oracle_topk.push_back(oracle[j].second);
+        codec_topk_correct += matches(oracle_topk, truth[q]);
+
+        for (size_t p = 0; p < pools.size(); ++p) {
+            const size_t depth = pools[p];
+            // Avoid overflow and keep a 2:1 traversal/candidate ratio.
+            const size_t requested_ef = depth > n / 2 ? n : 2 * depth;
+            const size_t search_ef = std::max(cfg.ef, requested_ef);
+            index.setEf(search_ef);
+
+            std::vector<size_t> oracle_ids;
+            oracle_ids.reserve(depth);
+            for (size_t j = 0; j < depth; ++j)
+                oracle_ids.push_back(oracle[j].second);
+            scan_correct[p] += matches(oracle_ids, truth[q]);
+
+            const auto start = Clock::now();
+            auto candidates = index.searchKnn(query_code.data(), depth);
+            std::vector<Entry> graph;
+            graph.reserve(depth);
+            while (!candidates.empty()) {
+                graph.push_back(candidates.top());
+                candidates.pop();
+            }
+            std::sort(graph.begin(), graph.end());
+            const auto end = Clock::now();
+
+            graph_search_us[p] += elapsed_us(start, end);
+            std::vector<size_t> graph_ids;
+            graph_ids.reserve(graph.size());
+            for (const Entry& entry : graph)
+                graph_ids.push_back(entry.second);
+            graph_correct[p] += matches(graph_ids, truth[q]);
+
+            std::vector<size_t> graph_topk;
+            graph_topk.reserve(cfg.k);
+            for (size_t j = 0; j < std::min(cfg.k, graph_ids.size()); ++j)
+                graph_topk.push_back(graph_ids[j]);
+            graph_oracle_correct[p] += matches(graph_topk, oracle_topk);
+        }
+    }
+    const auto diag_end = Clock::now();
+
+    std::cout << "Exact RaBitQ codec top-" << cfg.k << " / FP32 top-"
+              << cfg.k << " recall="
+              << double(codec_topk_correct) / (nq * cfg.k) << '\n'
+              << "pool     efSearch   scan/FP32    HNSW/FP32    HNSW/codecTopK"
+              << "   graph search ms/q\n";
+    for (size_t p = 0; p < pools.size(); ++p) {
+        const size_t depth = pools[p];
+        const size_t requested_ef = depth > n / 2 ? n : 2 * depth;
+        const size_t search_ef = std::max(cfg.ef, requested_ef);
+        std::cout << std::right << std::setw(6) << depth
+                  << std::setw(12) << search_ef
+                  << std::setw(13) << double(scan_correct[p]) / (nq * cfg.k)
+                  << std::setw(13) << double(graph_correct[p]) / (nq * cfg.k)
+                  << std::setw(18) << double(graph_oracle_correct[p]) / (nq * cfg.k)
+                  << std::setw(20) << graph_search_us[p] / nq / 1000.0
+                  << '\n';
+    }
+    std::cout << "Diagnostic scan+sweep seconds="
+              << elapsed_us(diag_start, diag_end) / 1e6 << '\n'
+              << "scan/FP32 and HNSW/FP32 are exact-FP32-rescored recall@"
+              << cfg.k << " ceilings from each candidate pool. "
+              << "At each pool, efSearch=max(configuredEf,2*pool). "
+              << "These are diagnostic sweeps, not concurrent QPS results. "
+              << "Query set is N-independent for synthetic data.\n";
+}
+
 static Options parse(int argc, char** argv) {
     Options cfg;
     if (argc > 1 && std::string(argv[argc - 1]) == "--diagnose") {
