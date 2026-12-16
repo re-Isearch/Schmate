@@ -11,7 +11,7 @@
 // Usage:
 //   ./rabitq_centroid_probe [N=100000] [Q=50] [k=10]
 //                           [max_pool=5000] [centroids=10] [l2|ip]
-//                           [base.fvecs query.fvecs] [--graph|--compact|--compact-fp32]
+//                           [base.fvecs query.fvecs] [--graph|--compact|--compact-fp32] [--ef-floor N]
 //
 // The synthetic corpus and queries use the fixed, independent seeds of
 // rabitq_scale.cpp. All vectors are L2-normalized. For normalized vectors,
@@ -54,6 +54,7 @@ struct Options {
     bool graph = false;
     bool compact = false;
     bool compact_fp32 = false;
+    size_t ef_floor = 400;  // Optional graph search breadth control.
     std::string base_file, query_file;
 };
 
@@ -610,7 +611,7 @@ static void run_graph_probe(
     for (size_t p = 0; p < zero_scan.depths.size(); ++p) {
         const size_t depth = zero_scan.depths[p];
         const size_t ef = std::min(n,
-            std::max(size_t(400), depth > n/2 ? n : 2 * depth));
+            std::max(cfg.ef_floor, depth > n/2 ? n : 2 * depth));
         index.setEf(ef);
         for (size_t mode = 0; mode < 2; ++mode) {
             const bool centered = mode == 1;
@@ -878,7 +879,7 @@ static void run_compact_probe(
     for (size_t p = 0; p < learned_scan.depths.size(); ++p) {
         const size_t depth = learned_scan.depths[p];
         const size_t ef = std::min(n,
-            std::max(size_t(400), depth > n/2 ? n : 2 * depth));
+            std::max(cfg.ef_floor, depth > n/2 ? n : 2 * depth));
         index.setEf(ef);
         const double oracle = learned_scan.coverage[p];
 
@@ -940,16 +941,38 @@ static void run_compact_probe(
 
 static Options parse(int argc, char** argv) {
     Options cfg;
-    if (argc > 1 && std::string(argv[argc - 1]) == "--graph") {
-        cfg.graph = true;
-        --argc;
-    } else if (argc > 1 && std::string(argv[argc - 1]) == "--compact") {
-        cfg.compact = true;
-        --argc;
-    } else if (argc > 1 &&
-               std::string(argv[argc - 1]) == "--compact-fp32") {
-        cfg.compact_fp32 = true;
-        --argc;
+    // Keep the existing positional CLI stable.  Optional suffixes can
+    // appear in either order:
+    //   ... base.fvecs queries.fvecs --ef-floor 2000 --compact
+    //   ... base.fvecs queries.fvecs --compact --ef-floor 2000
+    bool saw_mode = false, saw_ef = false;
+    while (argc > 1) {
+        const std::string last = argv[argc - 1];
+        if (last == "--graph" || last == "--compact" ||
+            last == "--compact-fp32") {
+            if (saw_mode)
+                throw std::invalid_argument("specify only one graph mode");
+            cfg.graph = last == "--graph";
+            cfg.compact = last == "--compact";
+            cfg.compact_fp32 = last == "--compact-fp32";
+            saw_mode = true;
+            --argc;
+        } else if (argc > 2 &&
+                   std::string(argv[argc - 2]) == "--ef-floor") {
+            if (saw_ef)
+                throw std::invalid_argument("duplicate --ef-floor");
+            const std::string value = argv[argc - 1];
+            if (value.empty() || value[0] == '-')
+                throw std::invalid_argument("--ef-floor must be positive");
+            size_t parsed = 0;
+            cfg.ef_floor = std::stoull(value, &parsed);
+            if (parsed != value.size() || cfg.ef_floor == 0)
+                throw std::invalid_argument("--ef-floor must be positive");
+            saw_ef = true;
+            argc -= 2;
+        } else {
+            break;
+        }
     }
     if (argc > 9)
         throw std::invalid_argument("too many arguments");
@@ -1092,7 +1115,7 @@ int main(int argc, char** argv) {
         std::cerr << "rabitq_centroid_probe: " << e.what() << '\n'
                   << "Usage: rabitq_centroid_probe [N=100000] [Q=50] [k=10] "
                      "[max_pool=5000] [centroids=10] [l2|ip] "
-                     "[base.fvecs query.fvecs] [--graph|--compact|--compact-fp32]\n";
+                     "[base.fvecs query.fvecs] [--graph|--compact|--compact-fp32] [--ef-floor N]\n";
         return 1;
     }
 }
