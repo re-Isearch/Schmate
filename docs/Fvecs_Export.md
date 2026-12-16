@@ -114,3 +114,49 @@ The exporter and tests were committed to experimental RaBitQ PR #12;
 they have **not** been run against the user's actual model in this
 environment. The production HIX v4 codec and persisted index
 layout remain unchanged.
+
+
+## Example corpus: Shakespeare XML
+
+The repository includes a dependency-free Python utility to extract
+the text content of each spoken `<LINE>` (or namespaced TEI `<l>`)
+from a Shakespeare XML file into newline-delimited passages.
+It drops XML markup, speaker labels and stage directions, normalizes
+whitespace, preserves spoken-line order, and does not embed anything
+itself.
+
+From the Schmate repository root:
+
+```bash
+python3 utils/extract_shakespeare.py Shakespeare.xml passages.txt
+# Optional: limit size and omit very short lines
+python3 utils/extract_shakespeare.py Shakespeare.xml passages-5000.txt \
+  --limit 5000 --min-words 3
+```
+
+From inside `build/`, if `Shakespeare.xml` lives at repository root:
+
+```bash
+python3 ../utils/extract_shakespeare.py ../Shakespeare.xml \
+  passages.txt --limit 5000 --min-words 3
+```
+
+If output already exists, choose another filename or pass `--force`.
+The parser streams the XML and supports namespace-qualified tags.
+It fails with an explicit error if no `<LINE>` or `<l>` elements
+are present. For larger ANN/semantic tests, individual one-line verse
+fragments may be too short to represent passages well; grouping
+adjacent lines by speech into meaningful text chunks is a separate
+experiment.
+
+Supply **Shakespeare-related independent questions** as a second
+UTF-8 text file. The earlier generic `questions.txt` smoke-test
+questions relate to a different corpus and should not be used to
+interpret human semantic relevance on Shakespeare.
+
+```bash
+./build/schmate_fvecs \
+  --model /path/to/bge-large-en-v1.5-q8_0.gguf \
+  --base passages-5000.txt --queries shakespeare-questions.txt \
+  --out-dir bench/shakespeare-fvecs
+```
