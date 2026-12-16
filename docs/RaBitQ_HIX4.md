@@ -688,3 +688,86 @@ centered codec oracle is the slower `--compact-fp32` graph
 construction comparison particularly valuable. If graph recall is
 strong, test efSearch sensitivity and larger K before optimizing
 query rotations with R(q-c)=Rq-Rc. No production HIX changes.
+
+
+### Shakespeare 100K BGE real-embedding benchmark: confirmed
+
+On the target Apple M1 Pro, the user exported 100,000 distinct input
+rows from the 107,776-line Shakespeare verse-line corpus and the same
+50 Shakespeare-themed questions as the N5K test. Both corpus and
+queries use `bge-large-en-v1.5-q8_0.gguf`, D=1024, L2
+normalization, the previously documented BGE prefix convention.
+The sample is still one-line verse text and only 50 literary prompts;
+this measures ANN recall relative to FP32 BGE top-10, not human
+relevance.
+
+Command:
+```bash
+./rabitq_centroid_probe 100000 50 10 1000 10 l2 \
+  bench/shakespeare-100k/base.fvecs \
+  bench/shakespeare-100k/queries.fvecs --compact
+```
+
+| Candidate depth | Zero-centroid scan oracle | K10 scan oracle | Compact proxy-built HNSW | graph loss pp | efSearch |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | .702 | .762 | **.754** | 0.8 | 400 |
+| 50 | .972 | .994 | **.982** | 1.2 | 400 |
+| 200 | 1.000 | 1.000 | **.984** | 1.6 | 400 |
+| 1000 | 1.000 | 1.000 | **.998** | 0.2 | 2000 |
+
+At C200 the exhaustive centered-codec candidate set contains
+**500/500** exact FP32 top-10 neighbor occurrences across 50 queries,
+but graph traversal finds **492/500**; at C1000 with efSearch2000,
+graph traversal finds **499/500**. An 8-neighbor deficit at C200
+remains even after exact FP32 rerank, which cannot recover
+candidates omitted by approximate graph search. Whether those
+omissions are due primarily to efSearch=400 or cheaper proxy
+construction is not determined by this run.
+
+K10 training (sample 4096) took .282 s and reduced mean squared
+residual norm from 1.000 to .478. Zero-centroid base encoding
+took 90.707 s; centered base encoding 92.246 s. Learned K10
+query residual encoding took 9.028 ms/query in standalone codec
+probe and 8.986 ms/query in graph mode. Compact proxy-built
+HNSW M16/efConstruction200 built in **36.625 s**, with
+**146 B/vector benchmark node data payload** (140 B code + 2 B
+centroid ID + 4 B test marker) **excluding** HNSW links/metadata
+and externally retained FP32 vectors. Exact FP32 truth took 4.457 s.
+
+| Pool | efSearch | graph search ms/q | FP32 rerank ms/q | total effective QPS |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 400 | 6.871 | .022 | 62.975 |
+| 50 | 400 | 6.863 | .086 | 62.753 |
+| 200 | 400 | 6.856 | .302 | 61.941 |
+| 1000 | 2000 | 25.934 | 1.356 | 27.566 |
+
+At C200 total measured latency is ~16.144 ms/query including
+8.986 ms query encoding; query encoding is ~55.7% of that total.
+All QPS excludes model inference for the search question, exhaustive
+FP32 truth, graph construction, and generation of the base embeddings.
+Do not compare QPS across uncontrolled runs or extrapolate from
+only 50 questions.
+
+**Next, isolate graph breadth before expensive FP32 construction:**
+A backward-compatible optional `--ef-floor N` suffix was added to
+`rabitq_centroid_probe` with default 400. It changes the search
+breadth to `min(N, max(ef_floor, 2 * candidate_depth))`
+for common pool depths, without changing candidate count,
+centroids, encoder, graph construction or full-precision reranking.
+To compare at C50 and C200 after rebuilding the probe:
+
+```bash
+cmake --build . --target rabitq_centroid_probe
+./rabitq_centroid_probe 100000 50 10 1000 10 l2 \
+  bench/shakespeare-100k/base.fvecs \
+  bench/shakespeare-100k/queries.fvecs --compact --ef-floor 2000
+```
+
+If C200 improves toward the scan oracle, traversal breadth is
+a significant contributor. If it does not, compare the
+`--compact-fp32` build at identical candidate counts and ef,
+accepting higher build cost, to quantify the graph-topology contribution.
+Since the 5K and 100K real corpora use one play-ordered slice and
+50 repeated queries, this is a controlled sensitivity study,
+not a statistically validated production search workload.
+No production codec or HIX format changes.
