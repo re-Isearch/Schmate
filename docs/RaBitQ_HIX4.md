@@ -843,3 +843,79 @@ assume ef2000 is the right production default. Search and rerank
 times exclude Schmate/BGE query embedding time and model inference.
 This sweep option was source-reviewed but has not been compiled
 or executed against the user's environment yet.
+
+
+### Shakespeare 100K single-build efSearch sweep: confirmed
+
+On Mac M1 Pro, the user successfully compiled and ran the
+`--ef-sweep 400,600,800,1000,1200,1600,2000` control against the
+previously exported 100K×1024 BGE-large-en-v1.5-q8_0 Shakespeare
+base vectors and the same 50 held-out Shakespeare-oriented questions,
+k10, K10 learned centroids, M16, efConstruction200, squared L2.
+**The graph was constructed once** and all candidate depths and efSearch
+values reused the same graph and query codes. Exact FP32 top10 truth
+was recomputed for the same queries and base vectors. No production
+HIX serialization or quantizer was changed.
+
+The centered codec's exhaustive oracle is .762 at C10, .994 at C50,
+and 1.000 at C200 and C1000. This test reports exact FP32 neighbor
+recovery after reranking, **not human-assessed Shakespeare relevance**.
+
+| efSearch | C10 HNSW | C50 HNSW | C200 HNSW | C200 exact neighbors | C200 search ms/q | C200 rerank ms/q | C200 effective QPS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 400 | .754 | .982 | .984 | 492/500 | 7.107 | .360 | 60.293 |
+| 600 | .756 | .986 | .988 | 494/500 | 9.975 | .232 | 51.746 |
+| 800 | .758 | .986 | .990 | 495/500 | 12.759 | .228 | 45.238 |
+| 1000 | .760 | .990 | .994 | 497/500 | 15.301 | .227 | 40.573 |
+| 1200 | **.762** | **.992** | **.996** | **498/500** | 17.893 | .227 | **36.712** |
+| 1600 | .762 | .992 | .996 | 498/500 | 22.426 | .229 | 31.472 |
+| 2000 | .762 | .992 | **.998** | **499/500** | 26.709 | .229 | 27.734 |
+
+At candidate depth C1000, the benchmark's automatic
+`efSearch >= 2*C` setting gives efSearch2000, with .998
+graph recall, 26.730 ms/q graph search, 1.505 ms/q rerank
+and 26.771 effective QPS; no redundant lower ef measurements
+were made for that depth.
+
+Query-code encoding took **9.118 ms/query** in graph mode
+(9.114 ms/q in the independent estimator loop).
+Compact proxy-built HNSW construction took **40.871 sec** in
+this run; the 146 B benchmark node data record excludes HNSW
+links/metadata and external FP32 originals. K10 training
+took .272s, zero-centroid code encode 93.170s, learned
+code encode 92.635s. The complete pipeline still retains
+the FP32 base corpus outside the graph for exact truth and
+reranking, and QPS excludes BGE text encoding/inference.
+
+**Interpretation / decision gate.** At C200, the single-build
+curve confirms that increasing search breadth recovers 7 of the
+8 neighbors lost at ef400, but the last neighbor at ef2000
+requires ~8.816 ms/q more graph-search time than ef1200.
+efSearch1200 is a **provisional** recall-first operating point
+with 498/500 exact neighbors and 36.712 QPS, 32.4% more
+throughput than ef2000's 499/500 at 27.734 QPS.
+efSearch1000 may be preferable when throughput matters:
+497/500 at 40.573 QPS. The plateau at 1200–1600 does not
+prove no other query could benefit; only 50 queries were used.
+
+We have now isolated traversal breadth as **most**, not
+necessarily all, of the proxy-built graph's miss rate.
+Before choosing a production graph construction policy,
+run the existing `--compact-fp32` graph control using
+the same corpus and `--ef-sweep` settings (building a
+new graph once for that mode), and compare recall at the
+same ef/pooled-candidate budget. That evaluates whether
+external exact FP32 construction can buy the same recall
+with fewer graph visits, against its higher one-time
+build cost. Run no additional synthetic variants yet.
+The corpus consists of consecutive Shakespeare verse lines
+and only 50 independently written queries, so conclusions
+must be checked with more diverse document-like passages
+and a larger held-out query set.
+
+```bash
+./rabitq_centroid_probe 100000 50 10 1000 10 l2 \
+  bench/shakespeare-100k/base.fvecs \
+  bench/shakespeare-100k/queries.fvecs \
+  --compact-fp32 --ef-sweep 400,600,800,1000,1200,1600,2000
+```
