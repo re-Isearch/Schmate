@@ -834,10 +834,10 @@ static void run_compact_probe(
     hnswlib::HierarchicalNSW<float> index(&compact, n, 16, 200);
     std::cout << "\nCompact centroid graph control: stored record="
               << compact.get_data_size() << " B/vec"
-              << (build_from_fp32
-                 ? " (60 B code + 2 B centroid ID + 4 B test marker + 4 B build lookup ID), "
-                 : " (60 B code + 2 B centroid ID + 4 B test marker), ")
-              << "M=16 efConstruction=200.\n"
+              << " (" << code_width
+              << " B residual code + 2 B centroid ID + 4 B test marker"
+              << (build_from_fp32 ? " + 4 B build lookup ID" : "")
+              << "), M=16 efConstruction=200.\n"
               << (build_from_fp32
                   ? "Graph uses external FP32 data for data-data construction; "
                     "searches use asymmetric centered RaBitQ, without reading "
