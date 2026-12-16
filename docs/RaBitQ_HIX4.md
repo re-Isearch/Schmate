@@ -538,3 +538,22 @@ ten-clustered, and the sample is only 50 held-out queries.
 
 No production HIX format, RaBitQ codec or serialization was changed
 by this benchmark result.
+
+
+### Exporting real embeddings with Schmate
+
+The standalone `schmate_fvecs` executable, added to this branch,
+uses the existing `SBertGGML`/`bert.cpp` embedding path to write
+real, unit-normalized, dimension-prefixed `.fvecs` files from two
+**separate newline-delimited UTF-8 text files**. It supports the
+existing model-family passage/query prefixes and optional overrides.
+It streams embeddings without building an HNSW index, and rejects
+zero/nonfinite outputs.
+
+See [Fvecs_Export.md](Fvecs_Export.md) for the build instructions,
+command-line options, sample export and matching real-embedding RaBitQ
+benchmark commands. The exporter currently targets bert.cpp-compatible
+GGUF models. Text corpus and held-out search questions are supplied by
+the caller; the utility does not synthesize semantic queries or relevance
+labels. The exporter is not a modification to bert.cpp itself, and no
+HIX serialization or quantizer behavior changed.
