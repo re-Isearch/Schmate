@@ -625,3 +625,66 @@ K, efSearch, and candidate pools for `--compact` versus
 `--compact-fp32`. Hold off on production HIX changes until
 that recall study succeeds; a 120-document smoke test cannot
 support the earlier synthetic-data scaling conclusions.
+
+
+### Shakespeare 5K BGE real-embedding benchmark: confirmed
+
+On the target Mac M1 Pro, the user exported 5,000 Shakespeare verse-line
+passages and 50 independently written Shakespeare-theme questions through
+`schmate_fvecs` and `bge-large-en-v1.5-q8_0.gguf` (D=1024, L2
+normalized). Corpus was the first 5,000 nonblank lines from the full
+107,776-line extracted collection. Exact FP32 top-10 truth was computed
+over the same exported passage vectors.
+
+Command:
+```bash
+./rabitq_centroid_probe 5000 50 10 1000 10 l2 \
+  bench/shakespeare-5k/base.fvecs \
+  bench/shakespeare-5k/queries.fvecs --compact
+```
+
+| Candidate depth | Zero-centroid exhaustive | Learned K10 exhaustive | Compact proxy-built HNSW | efSearch |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | .580 | **.730** | **.730** | 400 |
+| 50 | .954 | **.994** | **.994** | 400 |
+| 200 | .996 | **1.000** | **1.000** | 400 |
+| 1000 | 1.000 | **1.000** | **1.000** | 2000 |
+
+The K10 centroids trained from a deterministic sample of 4096 corpus
+vectors in .261 s. Residual squared norm declined from 1.000 to
+.463. Base encoding took 4.539 s (zero) / 4.618 s (K10);
+FP32 truth took .233 s. Compact proxy-built graph M16,
+efConstruction200 took .837 s and stored 146 B/node experimental
+data payload (140 B one-bit codec, 2 B centroid ID, 4 B test marker),
+excluding HNSW links/metadata and external FP32 originals.
+
+At top-50, 497 of the 500 exact FP32-neighbor positions were
+recovered after exact FP32 rerank. *No additional measured HNSW
+traversal loss* at any reported depth in this test, despite using the
+cheap symmetric proxy for data-data graph construction. Note that
+efSearch400 is 8% of N5000 and has not been stress-tested at lower
+values. At C200, 200 of 5000 candidates is 4% of the corpus, and
+all 500 exact neighbors are retrieved; this does not establish a
+similar percentage at N100K.
+
+At C50, query encoding consumed **9.038 ms/query**, graph traversal
+**3.378 ms/query**, and FP32 rerank **.049 ms/query**, for
+**80.225 effective single-thread QPS**. Query encoding accounts for
+~72.5% of benchmark latency, versus ~27% for graph traversal.
+This K-fold residual projection remains untuned.
+
+**Interpretation:** excellent 5K ANN fidelity relative to FP32
+BGE top-10 and a pronounced +15pp gain at pool10 from centering.
+It is **not** a relevance evaluation: Shakespeare line fragments
+often have little standalone context, the 50 generic literary questions
+lack passage-level relevance labels, and one consecutive 5K slice
+is not a random representative sample of all plays.
+
+**Next experimental gate:** export 100,000 Shakespeare lines with
+the identical GGUF model, prefix policy and held-out questions, then
+run `--compact` at C10,50,200,1000 (ef400 / ef2000 as above).
+Only if compact proxy traversal has meaningful loss against the
+centered codec oracle is the slower `--compact-fp32` graph
+construction comparison particularly valuable. If graph recall is
+strong, test efSearch sensitivity and larger K before optimizing
+query rotations with R(q-c)=Rq-Rc. No production HIX changes.
