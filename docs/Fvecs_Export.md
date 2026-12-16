@@ -167,3 +167,60 @@ interpret human semantic relevance on Shakespeare.
   --base passages-5000.txt --queries shakespeare-questions.txt \
   --out-dir bench/shakespeare-fvecs
 ```
+
+
+### Confirmed Shakespeare extraction and sample question set
+
+The user ran the fixed extractor successfully against
+`../../ib_REFERENCE/data/shakespeare.xml`, which contains adjacent
+top-level `<PLAY>...` fragments. It found **107,833 XML verse lines**
+and exported **107,776** nonempty UTF-8 passages to
+`shakespeare-passages.txt` (57 were skipped).
+
+A starter list of **50 independently worded, Shakespeare-focused
+search questions** is checked in at
+[`examples/shakespeare-questions.txt`](../examples/shakespeare-questions.txt).
+These are general literary-retrieval prompts; they have **no human
+relevance labels**, and the text corpus's line-level granularity may
+make them unusually broad. They are nevertheless usable to test ANN
+candidate recall relative to exhaustive FP32 nearest neighbors.
+
+From within the Schmate `build/` directory, where
+`shakespeare-passages.txt` was generated:
+
+```bash
+# Begin with a bounded 5K passage corpus.
+./schmate_fvecs \
+  --model ../models/bge-large-en-v1.5-q8_0.gguf \
+  --base shakespeare-passages.txt \
+  --queries ../examples/shakespeare-questions.txt \
+  --base-limit 5000 --query-limit 50 \
+  --out-dir bench/shakespeare-5k
+
+./rabitq_centroid_probe 5000 50 10 1000 10 l2 \
+  bench/shakespeare-5k/base.fvecs \
+  bench/shakespeare-5k/queries.fvecs --compact
+
+# When that works, export and evaluate 100K corpus passages.
+./schmate_fvecs \
+  --model ../models/bge-large-en-v1.5-q8_0.gguf \
+  --base shakespeare-passages.txt \
+  --queries ../examples/shakespeare-questions.txt \
+  --base-limit 100000 --query-limit 50 \
+  --out-dir bench/shakespeare-100k
+
+./rabitq_centroid_probe 100000 50 10 1000 10 l2 \
+  bench/shakespeare-100k/base.fvecs \
+  bench/shakespeare-100k/queries.fvecs --compact
+
+./rabitq_centroid_probe 100000 50 10 1000 10 l2 \
+  bench/shakespeare-100k/base.fvecs \
+  bench/shakespeare-100k/queries.fvecs --compact-fp32
+```
+
+With the selected BGE model, D=1024, each base `.fvecs`
+record occupies 4100 bytes (4-byte dimension and 4096-byte FP32
+vector). The full 100K file is approximately **391 MiB** on disk.
+The 50-query set is only a starting point for reproducible ANN
+candidate recall. Genuine search relevance tests need passage-level
+labels and larger numbers of diverse queries.
