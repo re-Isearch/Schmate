@@ -118,12 +118,15 @@ layout remain unchanged.
 
 ## Example corpus: Shakespeare XML
 
-The repository includes a dependency-free Python utility to extract
+The repository includes a Python standard-library utility to extract
 the text content of each spoken `<LINE>` (or namespaced TEI `<l>`)
 from a Shakespeare XML file into newline-delimited passages.
-It drops XML markup, speaker labels and stage directions, normalizes
-whitespace, preserves spoken-line order, and does not embed anything
-itself.
+It also handles a file of **multiple adjacent `<PLAY>...` documents**
+with no common root (which ordinary XML parsers reject as
+"junk after document element"). It uses a streaming fragment parser,
+not a strict XML validator. It drops XML markup, speaker labels and
+inline stage directions, normalizes whitespace, preserves spoken-line
+order, and does not embed anything itself.
 
 From the Schmate repository root:
 
@@ -142,9 +145,13 @@ python3 ../utils/extract_shakespeare.py ../Shakespeare.xml \
 ```
 
 If output already exists, choose another filename or pass `--force`.
-The parser streams the XML and supports namespace-qualified tags.
+The parser streams the file and supports namespace-like tags,
+inline markup and repeated XML declarations between `<PLAY>` fragments.
 It fails with an explicit error if no `<LINE>` or `<l>` elements
-are present. For larger ANN/semantic tests, individual one-line verse
+are present. The output is first written to a temporary file and
+replaces an existing output only after success (with `--force`).
+Run the regression tests with
+`python3 tests/test_extract_shakespeare.py`. For larger ANN/semantic tests, individual one-line verse
 fragments may be too short to represent passages well; grouping
 adjacent lines by speech into meaningful text chunks is a separate
 experiment.
