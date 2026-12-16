@@ -16,9 +16,11 @@
 #include "SBertGGML.hpp"
 
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -67,7 +69,8 @@ size_t parse_limit(const std::string& value, const char* name) {
         throw std::invalid_argument(std::string("invalid ") + name);
     size_t position = 0;
     const auto parsed = std::stoull(value, &position);
-    if (position != value.size())
+    if (position != value.size() ||
+        parsed > std::numeric_limits<size_t>::max())
         throw std::invalid_argument(std::string("invalid ") + name);
     return static_cast<size_t>(parsed);
 }
