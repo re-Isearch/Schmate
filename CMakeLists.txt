@@ -138,6 +138,10 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # No HNSW graph; report exhaustive FP32-neighbor candidate coverage.
     add_executable(rabitq_centroid_probe tests/rabitq_centroid_probe.cpp)
     target_link_libraries(rabitq_centroid_probe PRIVATE sbert_core Threads::Threads)
+    # No model weights required: check the binary export contract.
+    add_executable(fvecs_export_test tests/fvecs_export.cpp)
+    target_include_directories(fvecs_export_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME fvecs_export COMMAND fvecs_export_test)
 endif()
 
 # =========================
@@ -196,6 +200,10 @@ add_executable(sbert_search src/main.cpp)
 add_executable(config_editor utils/config_editor.cpp)
 add_executable(test_reconstruct tests/test_reconstruct.cpp)
 add_executable(vector_background utils/vector_background.cpp)
+# Export real text embeddings as standard .fvecs for RaBitQ benchmarking.
+# Standalone tool: no production HNSW/HIX changes.
+add_executable(schmate_fvecs utils/schmate_fvecs.cpp)
+target_link_libraries(schmate_fvecs PRIVATE sbert_core)
 foreach(utility config_editor test_reconstruct vector_background)
     target_sources(${utility} PRIVATE src/StandaloneSentenceStore.cpp)
 endforeach()
