@@ -557,3 +557,71 @@ GGUF models. Text corpus and held-out search questions are supplied by
 the caller; the utility does not synthesize semantic queries or relevance
 labels. The exporter is not a modification to bert.cpp itself, and no
 HIX serialization or quantizer behavior changed.
+
+
+### BGE-large-en-v1.5 neural-embedding smoke test (120 passages)
+
+The user built and ran `schmate_fvecs` on an Apple M1 Pro using
+`bge-large-en-v1.5-q8_0.gguf` through the existing
+`SBertGGML`/`bert.cpp` Metal backend. The exporter wrote two
+unit-normalized, dimension-1024 files:
+`bench/real-embeddings/base.fvecs` (120 passages) and
+`bench/real-embeddings/queries.fvecs` (50 separate questions).
+Passages used no prefix; queries used
+`Represent this sentence for searching relevant passages: `.
+The tiny passages/questions are an **authored sample corpus**, not an
+independent large-scale semantic search dataset.
+
+The user then successfully ran
+`rabitq_centroid_probe 120 50 10 50 10 l2
+bench/real-embeddings/base.fvecs
+bench/real-embeddings/queries.fvecs --compact`.
+
+| Measurement | Zero centroid | Learned K=10 centroids |
+| --- | ---: | ---: |
+| exhaustive RaBitQ estimator top-10 / exact FP32 top-10 overlap | .840 | **.872** |
+| exhaustive candidate depth 50 / FP32 top-10 coverage | 1.000 | 1.000 |
+| mean residual norm squared | 1.000 | 0.418 |
+| data code alone | 140 B | 140 B |
+| code + stored centroid ID | 140 B | 142 B |
+| query residual encoding ms/query | .893 | **8.907** |
+
+The compact proxy-built graph used a **146 B/node experimental
+payload** at D=1024 (140 B code + 2 B centroid ID + 4 B test marker),
+excluding HNSW links. At efSearch=120 it matched exhaustive centered
+codec coverage **exactly**: .872 at top-10, 1.000 at depth 50.
+The graph took .002 s to build. Graph search took .143 ms/query at
+top-10, while ten-centroid query encoding took **8.921 ms/query**,
+followed by .010 ms/query of exact FP32 rerank; this yielded **110.2
+single-thread effective QPS** at top-10.
+
+Interpretation: this confirms the exporter, variable-dimensional
+one-bit codec, centroid training, graph creation and exact-rerank
+pipeline work together on real model embeddings. It does **not**
+establish scalable recall. The top-50 pool is 41.7% of N=120, and
+`efSearch=120` is capped at the entire corpus size. At top-10,
+the 3.2 percentage-point centered advantage amounts to only 16
+additional exact-FP32-neighbor matches among 50×10 ground-truth
+neighbors. Larger held-out corpora and queries are necessary.
+
+**Low-risk future speedup:** for orthogonal projection R,
+`R(q-c_i)=Rq-Rc_i`. Precompute `Rc_i` for centroids and rotate
+`q` once per query; then form per-centroid rotated residuals
+in O(KD) rather than performing K dense D×D rotations. Verify
+the resulting query codec produces numerically consistent scores
+and identical FP32 candidate coverage before using performance
+measurements to make an optimization claim. Query encoding is
+~98.3% of this tiny-corpus end-to-end search time.
+
+The compact probe's diagnostic string formerly hardcoded "60 B code"
+(the 384D payload size) even when running D=1024; this was purely
+a misleading log label. It now prints the actual code size from
+`SpaceRaBitQ::get_data_size()`. The true node size and quantizer
+were already dimension-dependent and correct in the reported run.
+
+Recommended next validation: export approximately 100K independent
+real passages and 200+ held-out questions, then compare fixed
+K, efSearch, and candidate pools for `--compact` versus
+`--compact-fp32`. Hold off on production HIX changes until
+that recall study succeeds; a 120-document smoke test cannot
+support the earlier synthetic-data scaling conclusions.
