@@ -771,3 +771,75 @@ Since the 5K and 100K real corpora use one play-ordered slice and
 50 repeated queries, this is a controlled sensitivity study,
 not a statistically validated production search workload.
 No production codec or HIX format changes.
+
+
+### Shakespeare 100K efSearch=2000 confirmation
+
+The user reran the **same 100K × 1024D BGE Shakespeare passage
+embeddings, 50 independently written literary queries, K10 learned
+centroids, compact proxy-built graph M16 / efConstruction200, k10**
+using the new `--ef-floor 2000` control. No graph topology,
+codec, centroid count, candidate pool, input corpus or exact FP32
+truth methodology changed. Runtimes below are from separate Mac runs:
+the recall differences are controlled, while timing should still be
+viewed as preliminary due to only 50 queries.
+
+| Pool | Centered codec scan oracle | compact ef400 | compact ef2000 | ef2000 recovered of 500 | graph loss at ef2000 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | .762 | .754 | **.762** | 381 | 0.0 pp |
+| 50 | .994 | .982 | **.992** | 496 | 0.2 pp |
+| 200 | 1.000 | .984 | **.998** | 499 | 0.2 pp |
+| 1000 | 1.000 | .998 (ef=2000 already) | **.998** | 499 | 0.2 pp |
+
+At C200 the graph-related deficit shrank from **8 exact FP32
+neighbor occurrences to 1**, recovering **7/8 misses** merely by
+widening graph traversal. At C50, recall improved from
+491/500 to 496/500, one short of the codec's exhaustive 497/500.
+The baseline C1000 result already used efSearch2000, and showed
+499/500; do not treat it as a new widening comparison.
+These results identify **search breadth** as a substantial contributor
+to the original deficit; they do not prove the remaining miss is
+caused by construction topology. Duplicate or near-tied Shakespeare
+line vectors can also make individual exact-top-k IDs unstable.
+
+| C200 performance | ef=400 prior run | ef=2000 current run |
+| --- | ---: | ---: |
+| untuned query encoding | 8.986 ms/query | 9.005 ms/query |
+| graph traversal | 6.856 ms/query | 26.368 ms/query |
+| exact FP32 rerank | .302 ms/query | .282 ms/query |
+| **total (estimated from components)** | 16.144 ms/query | 35.655 ms/query |
+| **effective QPS** | 61.941 | 28.047 |
+
+Graph build elapsed **37.919 s** in the ef2000 run versus
+36.625 s in the earlier ef400 run; the slight difference is
+run-to-run noise, not evidence that efSearch changes construction.
+Corpus encoding took **91.634 s zero** and **92.259 s learned**;
+training K10 took .266 s, FP32 truth 4.607 s. All FP32 originals
+remain externally resident for reranking. 146 B benchmark node data
+excludes links and metadata.
+
+**Next gate: controlled efSearch sweep on a single graph build.**
+The optional `--ef-sweep` suffix accepts comma-separated ef floors,
+sorts/deduplicates them and reuses the same graph and query codes
+for all tests. It skips settings with identical effective efSearch
+at a given candidate depth. `--ef-floor` and `--ef-sweep` are
+mutually exclusive; old default efSearch400 behavior is preserved.
+The sweep targets the compact modes only.
+
+From the `build/` directory, after fetching and rebuilding:
+
+```bash
+git pull
+cmake --build . --target rabitq_centroid_probe
+./rabitq_centroid_probe 100000 50 10 1000 10 l2 \
+  bench/shakespeare-100k/base.fvecs \
+  bench/shakespeare-100k/queries.fvecs \
+  --compact --ef-sweep 400,600,800,1000,1200,1600,2000
+```
+
+Compare C50 and C200 for **recall vs search ms/query** and identify
+the smallest ef that approaches the 99.8% ceiling at C200; do not
+assume ef2000 is the right production default. Search and rerank
+times exclude Schmate/BGE query embedding time and model inference.
+This sweep option was source-reviewed but has not been compiled
+or executed against the user's environment yet.
