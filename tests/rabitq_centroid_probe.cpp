@@ -11,7 +11,7 @@
 // Usage:
 //   ./rabitq_centroid_probe [N=100000] [Q=50] [k=10]
 //                           [max_pool=5000] [centroids=10] [l2|ip]
-//                           [base.fvecs query.fvecs] [--graph|--compact|--compact-fp32] [--ef-floor N]
+//                           [base.fvecs query.fvecs] [--graph|--compact|--compact-fp32] [--ef-floor N|--ef-sweep A,B,...]
 //
 // The synthetic corpus and queries use the fixed, independent seeds of
 // rabitq_scale.cpp. All vectors are L2-normalized. For normalized vectors,
@@ -55,6 +55,7 @@ struct Options {
     bool compact = false;
     bool compact_fp32 = false;
     size_t ef_floor = 400;  // Optional graph search breadth control.
+    std::vector<size_t> ef_sweep;  // Optional one-build recall/latency sweep.
     std::string base_file, query_file;
 };
 
@@ -876,12 +877,22 @@ static void run_compact_probe(
     std::cout << "  pool  efSearch  codec scan  compact HNSW"
               << "  graph loss(pp)  search ms/q  rerank ms/q"
               << "   effective QPS\n";
+    // For an efSearch sweep, reuse this single 100K graph and the already
+    // encoded queries.  Floors that collapse to the same effective ef
+    // (e.g. C1000 implies ef>=2000) are measured only once.
+    const std::vector<size_t> floors = cfg.ef_sweep.empty()
+        ? std::vector<size_t>{cfg.ef_floor}
+        : cfg.ef_sweep;
     for (size_t p = 0; p < learned_scan.depths.size(); ++p) {
         const size_t depth = learned_scan.depths[p];
-        const size_t ef = std::min(n,
-            std::max(cfg.ef_floor, depth > n/2 ? n : 2 * depth));
-        index.setEf(ef);
         const double oracle = learned_scan.coverage[p];
+        size_t previous_ef = 0;
+        for (size_t floor : floors) {
+        const size_t ef = std::min(n,
+            std::max(floor, depth > n/2 ? n : 2 * depth));
+        if (ef == previous_ef) continue;
+        previous_ef = ef;
+        index.setEf(ef);
 
         // Warm query graph memory and dynamic dispatch.
         (void)index.searchKnn(query_codes.data(), depth);
@@ -927,6 +938,7 @@ static void run_compact_probe(
                   << std::setw(13) << 1000.0 * search_s / nq
                   << std::setw(14) << 1000.0 * rerank_s / nq
                   << std::setw(16) << 1.0 / per_query << '\n';
+        }
     }
     std::cout << "Untuned query encoding ms/query="
               << 1000.0 * encode_s / nq
@@ -945,7 +957,7 @@ static Options parse(int argc, char** argv) {
     // appear in either order:
     //   ... base.fvecs queries.fvecs --ef-floor 2000 --compact
     //   ... base.fvecs queries.fvecs --compact --ef-floor 2000
-    bool saw_mode = false, saw_ef = false;
+    bool saw_mode = false, saw_ef = false, saw_sweep = false;
     while (argc > 1) {
         const std::string last = argv[argc - 1];
         if (last == "--graph" || last == "--compact" ||
@@ -970,10 +982,45 @@ static Options parse(int argc, char** argv) {
                 throw std::invalid_argument("--ef-floor must be positive");
             saw_ef = true;
             argc -= 2;
+        } else if (argc > 2 &&
+                   std::string(argv[argc - 2]) == "--ef-sweep") {
+            if (saw_sweep)
+                throw std::invalid_argument("duplicate --ef-sweep");
+            const std::string value = argv[argc - 1];
+            size_t start = 0;
+            while (true) {
+                const size_t comma = value.find(',', start);
+                const std::string part = value.substr(
+                    start, comma == std::string::npos
+                        ? std::string::npos : comma - start);
+                if (part.empty() || part[0] == '-')
+                    throw std::invalid_argument(
+                        "--ef-sweep needs positive comma-separated integers");
+                size_t used = 0;
+                const size_t parsed = std::stoull(part, &used);
+                if (used != part.size() || parsed == 0)
+                    throw std::invalid_argument(
+                        "--ef-sweep needs positive comma-separated integers");
+                cfg.ef_sweep.push_back(parsed);
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            std::sort(cfg.ef_sweep.begin(), cfg.ef_sweep.end());
+            cfg.ef_sweep.erase(
+                std::unique(cfg.ef_sweep.begin(), cfg.ef_sweep.end()),
+                cfg.ef_sweep.end());
+            saw_sweep = true;
+            argc -= 2;
         } else {
             break;
         }
     }
+    if (saw_ef && saw_sweep)
+        throw std::invalid_argument(
+            "choose --ef-floor or --ef-sweep, not both");
+    if (saw_sweep && !(cfg.compact || cfg.compact_fp32))
+        throw std::invalid_argument(
+            "--ef-sweep requires --compact or --compact-fp32");
     if (argc > 9)
         throw std::invalid_argument("too many arguments");
     if (argc > 1) cfg.n = std::stoull(argv[1]);
@@ -1115,7 +1162,7 @@ int main(int argc, char** argv) {
         std::cerr << "rabitq_centroid_probe: " << e.what() << '\n'
                   << "Usage: rabitq_centroid_probe [N=100000] [Q=50] [k=10] "
                      "[max_pool=5000] [centroids=10] [l2|ip] "
-                     "[base.fvecs query.fvecs] [--graph|--compact|--compact-fp32] [--ef-floor N]\n";
+                     "[base.fvecs query.fvecs] [--graph|--compact|--compact-fp32] [--ef-floor N|--ef-sweep A,B,...]\n";
         return 1;
     }
 }
