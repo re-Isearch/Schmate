@@ -480,3 +480,61 @@ No production HIX changes were made. The new `--compact-fp32`
 code has not yet been compiled or run on the target Mac. The synthetic
 ten-cluster result must be verified with more held-out queries and
 representative semantic embeddings before production conclusions.
+
+
+### External-FP32 compact-build control: confirmed on Mac
+
+The 100K-vector `--compact-fp32` test was compiled and run on Mac.
+It uses the same fixed held-out 50-query, 384D synthetic ten-cluster
+corpus as the previous `--compact` and full-FP32-graph controls.
+All HNSW queries use centroid-aware asymmetric one-bit RaBitQ.
+Original FP32 vectors are used for data-data HNSW construction **outside
+the compact node payload** and for an explicit rerank afterward.
+
+| Graph build / payload | Build time | Recall@10 from top-200, ef400 | Recall@10 from top-1000, ef2000 | Query QPS at top-200 incl query encoding + FP32 rerank |
+| --- | ---: | ---: | ---: | ---: |
+| symmetric residual-proxy build; 66 B/node | 29.191 s | .800 | .958 | 268.4 |
+| **external-FP32 build; 70 B/node** | **192.989 s** | **.844** | **.982** | **304.7** |
+| full-FP32 graph control; 1664 B/node | 176.652 s | .844 | .982 | not directly measured in same QPS harness |
+
+The external-FP32-built compact nodes preserve the full-FP32-built
+graph-control recall *exactly* on this workload, with query search
+times of **2.126 ms** (C=200) and **4.201 ms** (C=1000),
+plus 1.067 ms/query of currently untuned 10-centroid query
+preprocessing, and 0.089 / 0.427 ms of exact reranking.
+Thus total benchmark-equivalent query latency is ~3.282 ms
+(304.7 single-thread QPS) at C=200 and ~5.695 ms
+(175.6 QPS) at C=1000.
+
+**Architectural conclusion supported by this test:** exact FP32
+graph-construction comparisons can use original vectors externally
+while HNSW stores only a compact residual code, centroid ID, test
+marker and build-time lookup ID. Search traversal uses only
+quantized codes and centroid/query data; original FP32 values are
+still accessed for the optional exact rerank. A production
+two-phase ingestion mechanism and portable serialization have
+**not** been implemented. Peak process memory in this experiment
+cannot establish compressed-index-alone RAM usage, because full
+original FP32 corpus and additional benchmarking arrays remain live.
+
+**Trade-off:** FP32-based construction was approximately 6.6×
+slower than the cheap proxy construction, for a 4.4-point improvement
+at a 200-candidate pool. This is worth testing at scale but is
+not yet a production default: the data are synthetic, deliberately
+ten-clustered, and the sample is only 50 held-out queries.
+
+**Next validation gates, before production changes:**
+
+1. Reproduce both compact graph variants on **real held-out semantic
+   embeddings at 100K** with the same base/query split, normalization,
+   K, ef, pool depths and FP32 ground truth, comparing also K=32.
+   The probe accepts standard base/query `.fvecs` paths.
+2. Scale the chosen approach to **1M vectors**, with direct/reranked
+   recall, graph-construction time and total RAM accounting.
+3. Validate build/reload and graph search without retaining the
+   original-vector build lookup, retaining an external mechanism for
+   FP32 reranking. Only then consider a new persistent HIX mode,
+   centroid/rotation parameter serialization and compatibility tests.
+
+No production HIX format, RaBitQ codec or serialization was changed
+by this benchmark result.
