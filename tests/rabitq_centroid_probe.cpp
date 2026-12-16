@@ -888,56 +888,56 @@ static void run_compact_probe(
         const double oracle = learned_scan.coverage[p];
         size_t previous_ef = 0;
         for (size_t floor : floors) {
-        const size_t ef = std::min(n,
-            std::max(floor, depth > n/2 ? n : 2 * depth));
-        if (ef == previous_ef) continue;
-        previous_ef = ef;
-        index.setEf(ef);
+            const size_t ef = std::min(n,
+                std::max(floor, depth > n/2 ? n : 2 * depth));
+            if (ef == previous_ef) continue;
+            previous_ef = ef;
+            index.setEf(ef);
 
-        // Warm query graph memory and dynamic dispatch.
-        (void)index.searchKnn(query_codes.data(), depth);
+            // Warm query graph memory and dynamic dispatch.
+            (void)index.searchKnn(query_codes.data(), depth);
 
-        size_t correct = 0;
-        double search_s = 0.0, rerank_s = 0.0;
-        for (size_t q = 0; q < nq; ++q) {
-            const auto search_start = Clock::now();
-            auto heap = index.searchKnn(
-                query_codes.data() + q * query_width, depth);
-            const auto search_end = Clock::now();
+            size_t correct = 0;
+            double search_s = 0.0, rerank_s = 0.0;
+            for (size_t q = 0; q < nq; ++q) {
+                const auto search_start = Clock::now();
+                auto heap = index.searchKnn(
+                    query_codes.data() + q * query_width, depth);
+                const auto search_end = Clock::now();
 
-            std::vector<Entry> rescored;
-            rescored.reserve(depth);
-            while (!heap.empty()) {
-                const size_t id = size_t(heap.top().second);
-                rescored.emplace_back(
-                    fp32_distance(data.queries.row(q),
-                                  data.base.row(id), data.base.dim, cfg.ip),
-                    id);
-                heap.pop();
+                std::vector<Entry> rescored;
+                rescored.reserve(depth);
+                while (!heap.empty()) {
+                    const size_t id = size_t(heap.top().second);
+                    rescored.emplace_back(
+                        fp32_distance(data.queries.row(q),
+                                      data.base.row(id), data.base.dim, cfg.ip),
+                        id);
+                    heap.pop();
+                }
+                const auto limit = std::min(cfg.k, rescored.size());
+                std::partial_sort(rescored.begin(), rescored.begin() + limit,
+                                  rescored.end());
+                std::vector<size_t> selected;
+                selected.reserve(limit);
+                for (size_t j = 0; j < limit; ++j)
+                    selected.push_back(rescored[j].second);
+                correct += matches(selected, truth[q]);
+                const auto rerank_end = Clock::now();
+                search_s += seconds(search_start, search_end);
+                rerank_s += seconds(search_end, rerank_end);
             }
-            const auto limit = std::min(cfg.k, rescored.size());
-            std::partial_sort(rescored.begin(), rescored.begin() + limit,
-                              rescored.end());
-            std::vector<size_t> selected;
-            selected.reserve(limit);
-            for (size_t j = 0; j < limit; ++j)
-                selected.push_back(rescored[j].second);
-            correct += matches(selected, truth[q]);
-            const auto rerank_end = Clock::now();
-            search_s += seconds(search_start, search_end);
-            rerank_s += seconds(search_end, rerank_end);
-        }
 
-        const double coverage = double(correct) / (nq * cfg.k);
-        const double per_query = (search_s + rerank_s + encode_s) / nq;
-        std::cout << std::right << std::setw(6) << depth
-                  << std::setw(10) << ef
-                  << std::setw(12) << oracle
-                  << std::setw(14) << coverage
-                  << std::setw(16) << (oracle - coverage) * 100.0
-                  << std::setw(13) << 1000.0 * search_s / nq
-                  << std::setw(14) << 1000.0 * rerank_s / nq
-                  << std::setw(16) << 1.0 / per_query << '\n';
+            const double coverage = double(correct) / (nq * cfg.k);
+            const double per_query = (search_s + rerank_s + encode_s) / nq;
+            std::cout << std::right << std::setw(6) << depth
+                      << std::setw(10) << ef
+                      << std::setw(12) << oracle
+                      << std::setw(14) << coverage
+                      << std::setw(16) << (oracle - coverage) * 100.0
+                      << std::setw(13) << 1000.0 * search_s / nq
+                      << std::setw(14) << 1000.0 * rerank_s / nq
+                      << std::setw(16) << 1.0 / per_query << '\n';
         }
     }
     std::cout << "Untuned query encoding ms/query="
