@@ -1141,3 +1141,111 @@ question set and use larger, less duplicate-prone passages.
   bench/shakespeare-minilm-f32-100k/queries.fvecs \
   --compact --ef-sweep 400,600,800,1000,1200,1600,2000
 ```
+
+
+### Shakespeare 100K MiniLM-L12-v2 F32: single-build compact proxy graph sweep
+
+The user ran the already-exported
+`bench/shakespeare-minilm-f32-100k/{base,queries}.fvecs`
+on Mac with `rabitq_centroid_probe 100000 50 10 1000 10 l2
+... --compact --ef-sweep 400,600,800,1000,1200,1600,2000`.
+The benchmark independently verified **N=100000, Q=50, D=384,
+k=10, unit normalization**, K10 trained centroids, M16,
+efConstruction200 and the exact-FP32-neighbor truth computed
+from these output vectors. The dataset path records intended
+`sentence-transformers_all-MiniLM-L12-v2-f32.gguf` provenance;
+the model name/weight precision/pooling are not embedded
+in `.fvecs` and should also be retained from the export log.
+
+Centering reduces mean squared residual norm from 1.000 to
+**.611** (at 5K this was .597). K10 centroids trained on 4096
+corpus vectors in .089 seconds. Zero-centroid base
+encoding took 10.676 seconds, centered encoding **10.996 seconds**;
+FP32 truth took 1.412 seconds. Compact proxy-built HNSW construction
+took **24.481 seconds**, with the **66 B/node benchmark
+payload** (60 B code + 2 B centroid ID + 4 B test marker),
+excluding HNSW connectivity and the external FP32 corpus.
+Shared K10 centers are 15,360 bytes (D384 × K10 × 4 bytes).
+
+| C | Zero-centroid exhaustive | Learned K10 exhaustive | Gain |
+| ---: | ---: | ---: | ---: |
+| 10 | .662 | **.734** | +7.2 pp |
+| 50 | .942 | **.976** | +3.4 pp |
+| 200 | .994 | **1.000** | +0.6 pp |
+| 1000 | 1.000 | **1.000** | 0.0 pp |
+
+At C200 the exhaustive centered quantizer retains
+**all 500/500 exact FP32 top10 occurrences**. The graph below
+is therefore the source of the remaining ANN recall loss.
+
+| efSearch | C10 graph | C50 graph | C200 graph | C200 exact neighbors | C200 graph-search ms/q | C200 rerank ms/q | C200 QPS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 400 | .712 | .924 | .942 | 471/500 | 2.607 | .093 | 264.951 |
+| 600 | .726 | .950 | .970 | 485/500 | 3.914 | .102 | 196.459 |
+| 800 | .726 | .954 | .974 | 487/500 | 5.070 | .103 | 160.070 |
+| 1000 | .728 | .958 | .980 | 490/500 | 5.748 | .099 | 144.481 |
+| 1200 | .732 | .966 | .988 | 494/500 | 6.656 | .097 | 127.746 |
+| 1600 | .732 | .970 | **.992** | **496/500** | 7.991 | .094 | **109.178** |
+| 2000 | **.734** | **.972** | **.994** | **497/500** | 9.040 | .088 | **98.017** |
+
+C1000 uses effective efSearch=2000 and returns
+**.994**, the same as C200/ef2000, indicating that
+merely reranking more approximate candidates does not
+help at that fixed traversal breadth on these 50 queries.
+MiniLM query code encoding consumed **1.074 ms/query**
+in graph mode; effective QPS includes this, graph traversal
+and exact FP32 rerank, but excludes neural text inference
+and generation of the original base embeddings.
+
+At C200, raising ef from 400 to 2000 reduces graph misses
+from **29 to 3 of 500**, recovering **26 of 29** misses via
+search breadth alone. This is a material latency tradeoff:
+search 2.607 -> 9.040 ms/query; total estimated query
+latency ~3.774 -> ~10.202 ms/query; QPS 264.951 -> 98.017.
+
+**Compared with the earlier same-corpus BGE-large
+Q8_0 D1024 run**, the BGE compact graph at C200 returned
+.984/.996/.998 at ef400/1200/2000, while MiniLM returned
+.942/.988/.994. Both exhaustive centered codecs achieved
+1.000 at C200. The graph construction algorithm
+thus shows **embedding-distribution-dependent traversal
+loss**, not simply a universal N-dependent behavior.
+The two models also differ in D, weights, pooling and
+embedding geometry: no Q8-vs-F32 conclusion is supported.
+At N5K, MiniLM compact graph recall equaled its
+exhaustive centered codec oracle at all tested C;
+ef400 here is just 0.4% of N100K, compared with 8% of N5K.
+
+**Provisional recall-first operating points, not defaults:**
+C200/ef1600 yields 496/500 (99.2%) at 109.178 QPS;
+C200/ef2000 yields 497/500 (99.4%) at 98.017 QPS.
+The one-neighbor difference over 50 queries is fragile and
+cannot justify a production ef choice. All graph payload
+sizes exclude HNSW links/metadata and retained FP32 base.
+
+**Next controlled topology experiment:** run the existing
+external-FP32-built graph construction mode on the *same*
+MiniLM 100K .fvecs and the *same* ef sweep. Keep search-time
+RaBitQ estimator, K10, M16, efConstruction200,
+candidate depths and exact FP32 ground truth unchanged.
+This isolates the effect of data-data construction metric
+on this embedding geometry. The BGE FP32-built graph was
+**worse**, so do not presuppose it will improve MiniLM.
+It is substantially more expensive to build, but
+only one build is required per sweep.
+
+```bash
+./rabitq_centroid_probe 100000 50 10 1000 10 l2 \
+  bench/shakespeare-minilm-f32-100k/base.fvecs \
+  bench/shakespeare-minilm-f32-100k/queries.fvecs \
+  --compact-fp32 --ef-sweep 400,600,800,1000,1200,1600,2000
+```
+
+If topology changes still leave a significant gap,
+consider an M/efConstruction sensitivity probe,
+a finer efSearch tail sweep, and per-query failure diagnostics
+(including tied/near-identical FP32 neighbor scores).
+The Shakespeare data are one-line verse snippets and the
+query set is only 50 literary prompts: these results validate
+ANN fidelity but not search relevance or broad workloads.
+Do not modify production HIX based on this study alone.
