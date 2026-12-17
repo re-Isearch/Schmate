@@ -1249,3 +1249,121 @@ The Shakespeare data are one-line verse snippets and the
 query set is only 50 literary prompts: these results validate
 ANN fidelity but not search relevance or broad workloads.
 Do not modify production HIX based on this study alone.
+
+
+### Shakespeare 100K MiniLM FP32-built graph: confirmed topology comparison
+
+The user ran `--compact-fp32 --ef-sweep
+400,600,800,1000,1200,1600,2000` on **the identical
+100K×384D .fvecs MiniLM-labeled dataset**, 50 queries,
+k10, K10 learned centroids, M16, efConstruction200,
+candidate depths C10,50,200,1000, and exact-FP32-neighbor
+truth as in the proxy-graph experiment. This changes
+only the **data-data HNSW graph-construction distance**
+to original FP32 values (outside the graph). Search still
+uses the asymmetric centered RaBitQ distance estimator
+with 60 B residual codes; the uncompressed original FP32
+vectors are still held for exact truth and reranking.
+
+The FP32-built graph took **150.038 s** versus **24.481 s**
+for the previously measured proxy graph (about 6.13×
+longer, though these are separate benchmark runs).
+FP32-built experimental node data is **70 B/vec**
+(60 B residual code + 2 B centroid ID + 4 B test marker
++ 4 B construction lookup ID), versus 66 B for the proxy
+graph. Neither includes graph links/metadata or retained
+external FP32 base arrays. The additional lookup ID
+is an experiment implementation detail, not a required
+production field.
+
+Both variants use the *same* exhaustive centered codec
+oracle: .734 at C10, .976 at C50, **1.000 at C200/C1000**.
+
+| efSearch | C200 proxy graph | C200 FP32-built graph | C200 proxy search ms/q | C200 FP32-built search ms/q | C200 proxy QPS | C200 FP32-built QPS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 400 | .942 | **.948** | 2.607 | **2.168** | 264.951 | **302.941** |
+| 600 | **.970** | .968 | 3.914 | **3.054** | 196.459 | **238.813** |
+| 800 | .974 | **.980** | 5.070 | **3.875** | 160.070 | **199.665** |
+| 1000 | .980 | .980 | 5.748 | **4.661** | 144.481 | **172.571** |
+| 1200 | **.988** | .982 | 6.656 | **5.416** | 127.746 | **152.645** |
+| 1600 | **.992** | .982 | 7.991 | **6.800** | 109.178 | **126.014** |
+| 2000 | **.994** | .986 | 9.040 | **8.087** | 98.017 | **108.423** |
+
+At C200/ef2000: **proxy 497/500** exact neighbors versus
+**FP32 graph 493/500**. At ef800, FP32 graph wins modestly
+(.980 vs proxy .974); at ef400 FP32 also wins (.948 vs .942).
+At ef1000 both return .980, but FP32-built search is faster
+in these benchmark runs, offset by substantially higher
+one-time construction expense. Thus neither topology
+strictly dominates the other in the jointly measured
+recall, search throughput and build time objectives.
+
+For completeness, other pool depths:
+
+| efSearch | C10 proxy | C10 FP32-built | C50 proxy | C50 FP32-built |
+| ---: | ---: | ---: | ---: | ---: |
+| 400 | .712 | .708 | .924 | .928 |
+| 600 | .726 | .718 | .950 | .948 |
+| 800 | .726 | .726 | .954 | .958 |
+| 1000 | .728 | .724 | .958 | .958 |
+| 1200 | .732 | .726 | .966 | .960 |
+| 1600 | .732 | .726 | .970 | .960 |
+| 2000 | **.734** | .726 | **.972** | .962 |
+
+At C1000/ef2000 the FP32-built graph returned **.986**,
+the same as its C200/ef2000 recall: more FP32 rerank
+candidates do not solve the missed neighbor set at
+this traversal budget. FP32-built graph query encoding
+took **1.050 ms/query**; at C200 search/rerank
+were 8.087/.086 ms/query at ef2000, effective **108.423 QPS**.
+QPS excludes neural model inference and base embedding
+generation. The proxy sweep used 1.074 ms/query query
+encoding; throughput comparisons across separate runs
+with only 50 queries are preliminary.
+
+**Interpretation:** This is the second observed dataset
+(BGE 1024D and MiniLM 384D) where exact FP32 data-data
+construction did not improve the **high-recall** HNSW
+operating point relative to the cheap proxy construction.
+A possible explanation is that proxy construction
+better aligns graph connectivity with the search-time
+quantized estimator, whereas FP32-built construction
+optimizes exact FP32 geometry. This is a hypothesis,
+not a demonstrated causal mechanism. Different HNSW
+graph topology may also change traversal cost. The
+Q50 Shakespeare verse-line dataset cannot settle
+which method is generally preferable.
+
+**Next controlled sensitivity test: graph connectivity.**
+Added *benchmark-only* optional
+`--graph-m M` and `--ef-construction N` suffixes
+for both compact graph modes, preserving **M16 /
+efConstruction200** defaults and accepting the existing
+`--ef-sweep`. Values are validated to avoid invalid
+HNSW parameters. These options require recompilation
+and have **not** been built or exercised by the user
+at the time of this note. Start with **M32 / efConstruction200**
+to isolate a denser graph, holding all other parameters
+constant; compare the ef-search/recall curve to the
+existing M16 / efConstruction200 control. Only then
+consider M16 / efConstruction400 as a separate
+construction-breadth experiment. Increased graph M
+also increases **HNSW link storage**, which is not
+captured by the reported 66 B experimental data record.
+Record actual index RSS or serialized graph size
+before claiming an end-to-end memory advantage.
+
+```bash
+git pull
+cmake --build . --target rabitq_centroid_probe
+./rabitq_centroid_probe 100000 50 10 1000 10 l2 \
+  bench/shakespeare-minilm-f32-100k/base.fvecs \
+  bench/shakespeare-minilm-f32-100k/queries.fvecs \
+  --compact --graph-m 32 --ef-construction 200 \
+  --ef-sweep 400,600,800,1000,1200,1600,2000
+```
+
+All conclusions remain **ANN fidelity against the
+output FP32 embeddings**, not independently rated
+semantic relevance or Q8-vs-F32 encoder ablation.
+No production codec or HIX format changes.
