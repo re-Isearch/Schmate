@@ -919,3 +919,125 @@ and a larger held-out query set.
   bench/shakespeare-100k/queries.fvecs \
   --compact-fp32 --ef-sweep 400,600,800,1000,1200,1600,2000
 ```
+
+
+### Shakespeare 100K compact-FP32-built graph and encoder precision clarification
+
+The user ran the same 100K × 1024D Shakespeare **BGE-large-en-v1.5 Q8_0
+inference** dataset (Q50, k10, K10 learned centroids, M16,
+efConstruction200) using `--compact-fp32 --ef-sweep
+400,600,800,1000,1200,1600,2000`. The two graph variants consume
+**the same** previously exported 1024D .fvecs files; they differ only
+in **data-data HNSW construction distance**, not in model weights,
+query embedding generation, or the centered asymmetric RaBitQ
+search-time metric.
+
+The `--compact-fp32` build uses original **FP32 exported embedding
+vectors** externally for pairwise construction distances. The phrase
+"FP32-built graph" **does not mean an unquantized encoder was used**:
+the original embedding model was the `bge-large-en-v1.5-q8_0.gguf`
+checkpoint. The exporter writes model output as unit-normalized FP32
+coordinates, and "exact FP32 truth" means exhaustive search over
+**those same outputs**, independent of how the encoder's weights
+were stored. Therefore Q8 weights do **not** invalidate the
+RaBitQ-versus-FP32 **ANN fidelity** measurements; the study has
+**not** validated full-precision BGE embedding fidelity, model
+quality, or robustness across different encoder checkpoints.
+
+#### Compact proxy-built versus externally FP32-built topology
+
+Each column below is **graph recall after exact FP32 rerank** on
+the same input embeddings, evaluated against the common FP32 top10.
+The centered exhaustive-codec oracle is 1.000 at candidate pool C200
+and .994 at C50.
+
+| efSearch | C200 proxy graph | C200 FP32-built graph | C200 proxy search ms/q | C200 FP32-built search ms/q |
+| ---: | ---: | ---: | ---: | ---: |
+| 400 | .984 | .984 | 7.107 | 6.430 |
+| 600 | .988 | .986 | 9.975 | 9.135 |
+| 800 | .990 | .986 | 12.759 | 11.585 |
+| 1000 | .994 | .986 | 15.301 | 14.015 |
+| 1200 | **.996** | **.986** | 17.893 | 16.149 |
+| 1600 | .996 | .992 | 22.426 | 20.265 |
+| 2000 | **.998** | **.994** | 26.709 | 24.076 |
+
+| efSearch | C10 proxy | C10 FP32-built | C50 proxy | C50 FP32-built |
+| ---: | ---: | ---: | ---: | ---: |
+| 400 | .754 | .758 | .982 | .982 |
+| 600 | .756 | .756 | .986 | .982 |
+| 800 | .758 | .756 | .986 | .982 |
+| 1000 | .760 | .756 | .990 | .980 |
+| 1200 | .762 | .756 | .992 | .980 |
+| 1600 | .762 | .760 | .992 | .986 |
+| 2000 | .762 | .760 | .992 | .988 |
+
+**FP32-built construction took 476.545 seconds**, vs
+**40.871 seconds** for the proxy graph in the previous sweep,
+about **11.66× slower** across two separate benchmark runs.
+FP32-built benchmark data record was 150 B/vec (140 B code +
+2 B centroid ID + 4 B test marker + 4 B build lookup ID).
+Proxy graph record was 146 B/vec. Both exclude HNSW links/metadata
+and externally retained FP32 originals; the extra 4-byte ID is
+a benchmark build-time lookup mechanism, not a production format
+requirement.
+
+At C200 ef1200, the proxy graph recovered **498/500 (.996)**
+exact neighbors, vs FP32-built **493/500 (.986)**, a 1.0 percentage
+point advantage. At ef2000 the proxy graph recovered
+**499/500 (.998)**, vs FP32-built **497/500 (.994)**, a 0.4pp
+advantage. FP32-built graph did not achieve .996 at C200 in the
+measured ef range; the proxy graph achieved .994 with ef1000,
+compared with FP32-built needing ef2000 to reach .994.
+
+**Interim decision:** Do not replace the proxy-built graph with
+the much slower externally FP32-built graph as a default on these
+measurements. The FP32-built graph may be less aligned to the
+asymmetric quantized query-time metric, but that is a hypothesis,
+not a demonstrated causal explanation. At C10/C50 some FP32-graph
+recall values are nonmonotone as ef increases: increased breadth
+optimizes approximate search ranking, which need not monotonically
+improve its overlap with exact FP32 top10; this is not by itself
+an encoder defect. Results are still Q50 and a highly correlated
+verse-line corpus, so apparent 0.2–1.0pp deltas need broader tests.
+
+#### Disentangling upstream encoder weight precision from ANN fidelity
+
+The `Q8_0` suffix denotes the model's **weight** quantization
+(8-bit blocks), not the file format used for exported vectors.
+`schmate_fvecs` normalizes model outputs and writes each coordinate
+as `float32` into `.fvecs`. The benchmark's exact neighbor
+identities come from the **same Q8-derived floats**; this is a
+correct, internally consistent approximate-nearest-neighbor
+fidelity experiment.
+
+The available `sentence-transformers_all-MiniLM-L12-v2-f32.gguf`
+is a valuable independent **384D model** for robustness evaluation,
+but switching BGE-large Q8 1024D -> MiniLM L12 F32 384D
+simultaneously changes model family, training data/objective,
+dimension, preprocessing/pooling, distribution of vector angles
+and weight precision. It **cannot isolate weight quantization**
+or permit head-to-head conclusions about the RaBitQ graph.
+At D384 the codec is 60 B, the proxy node record 66 B
+and the experimental FP32-built record 70 B: compare each
+model to **its own** exact FP32 baseline and quote model/D.
+The MiniLM model card expects mean pooling; verify the
+loaded GGUF model profile shows an appropriate pooling
+mode before generating a full 100K corpus. Auto-prefix is
+none/none for unrecognized MiniLM model names.
+
+For an actual **encoder weight-precision ablation**, export
+the *same* BGE-large-en-v1.5 checkpoint in Q8_0 and
+F16/F32 GGUF using the *same* passages, questions,
+tokenizer, pooling mode and BGE prefix convention into
+separate output directories, then measure query/top-k
+neighborhood overlap between encoder outputs in addition
+to each encoder's own RaBitQ ANN recall. Do not mix
+the two .fvecs sets in one search index.
+
+Next phase: keep this verified BGE Q8 ANN baseline;
+optionally run MiniLM L12 F32 on a 5K subset then
+100K as a distinct model experiment. Before treating
+either model's 50-question result as a production search
+claim, add more held-out queries and longer, less
+duplicate-prone text passages and assess semantic
+relevance separately.
