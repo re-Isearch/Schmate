@@ -1041,3 +1041,103 @@ either model's 50-question result as a production search
 claim, add more held-out queries and longer, less
 duplicate-prone text passages and assess semantic
 relevance separately.
+
+
+### Shakespeare MiniLM-L12-v2 F32 384D: confirmed 5K compact graph
+
+The user ran the already-exported
+`bench/shakespeare-minilm-f32-5k/{base,queries}.fvecs` pair:
+**N=5,000, Q=50, D=384, k=10, K=10 learned centroids, L2,
+M=16, efConstruction=200**, with `--compact` on Mac.
+The corpus is the same first 5,000 Shakespeare verse-line passages
+and the 50 authored Shakespeare queries used for the previous BGE
+5K experiment. The export directory indicates intended use of
+`sentence-transformers_all-MiniLM-L12-v2-f32.gguf`; the benchmark
+consumes only .fvecs and does not itself record or verify model
+weights, pooling or prefixes. Verify the exporter model-load
+log/profile before making reproducible model-precision claims.
+
+```bash
+./rabitq_centroid_probe 5000 50 10 1000 10 l2 \
+  bench/shakespeare-minilm-f32-5k/base.fvecs \
+  bench/shakespeare-minilm-f32-5k/queries.fvecs --compact
+```
+
+All recall is **exact-FP32-neighbor overlap after FP32 rerank**;
+the FP32 truth refers to the same exported neural embeddings,
+not to the language model's weight precision.
+
+| C | MiniLM zero-centroid scan | MiniLM K10 scan oracle | MiniLM compact graph | efSearch |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | .508 | **.626** | **.626** | 400 |
+| 50 | .888 | **.950** | **.950** | 400 |
+| 200 | .988 | **.998** | **.998** | 400 |
+| 1000 | 1.000 | **1.000** | **1.000** | 2000 |
+
+At C10, centered quantization improves recall by **11.8pp**
+(313/500 versus 254/500 exact-neighbor occurrences).
+At C50, it improves by **6.2pp** (475/500 versus 444/500).
+At C200, the centered oracle and graph both recover **499/500**,
+versus 494/500 without centroids. **No measured graph-specific
+recall loss** at any tested depth in this N5K test. efSearch400
+is 8% of the corpus, so this is not yet a strong scalability claim.
+
+K10 training (sample 4096) took .083s; centered residual
+mean squared norm dropped from 1.000 to .597.
+Zero-centroid encoding took .533s; learned encoding .548s.
+FP32 exact truth took .078s. Node data payload was
+**66 B/vec**, consisting of **60 B 1-bit codec**,
+2 B centroid ID and 4 B experimental marker, excluding
+HNSW links/metadata and retained external FP32 originals.
+Shared FP32 centroids occupy 15,360 B.
+Proxy-built HNSW graph took **.681s** to build.
+
+| C | search ms/query | exact FP32 rerank ms/query | effective single-thread QPS |
+| ---: | ---: | ---: | ---: |
+| 10 | 1.151 | .009 | 450.693 |
+| 50 | 1.145 | .022 | 449.323 |
+| 200 | 1.153 | .070 | **438.242** |
+| 1000 | 2.144 | .328 | 283.239 |
+
+Graph query-code encoding was **1.059 ms/query**
+(standalone K10 codec encoding 1.148 ms/query).
+At C200, measured total time including encoding is
+~**2.282 ms/query**. All reported QPS exclude
+MiniLM text inference and base embedding generation.
+
+The previous **BGE-large-en-v1.5 Q8_0 D1024**
+test on the first 5K Shakespeare passages and
+50 questions had compact graph recall .730 at C10,
+.994 at C50, and 1.000 at C200. The MiniLM
+counterparts are .626, .950 and .998. This does
+**not** show Q8 weights are superior to F32 weights:
+models differ in architecture, training objectives,
+pooling, dimensionality and embedding geometry.
+The 5K tests show centered RaBitQ works on
+**two substantially different neural embedding spaces**.
+
+**Next gate:** export N100K MiniLM-L12-v2 F32
+passages and the same Q50 questions to a fresh directory
+and run the proxy-built graph first with the established
+single-build efSearch sweep. Compare the MiniLM graph
+against **MiniLM's own** exact FP32-neighbor oracle.
+Do not cross-compare exact-neighbor IDs or raw QPS
+between model families as if they were the same codec input.
+If 100K behavior remains good, expand the held-out
+question set and use larger, less duplicate-prone passages.
+
+```bash
+# From build/; first verify the exporter prints the intended
+# MiniLM model, D384, and a suitable pooling mode.
+./schmate_fvecs \
+  --model ../models/sentence-transformers_all-MiniLM-L12-v2-f32.gguf \
+  --base shakespeare-passages.txt \
+  --queries ../examples/shakespeare-questions.txt \
+  --base-limit 100000 --query-limit 50 \
+  --out-dir bench/shakespeare-minilm-f32-100k
+
+./rabitq_centroid_probe 100000 50 10 1000 10 l2 \
+  bench/shakespeare-minilm-f32-100k/base.fvecs \
+  bench/shakespeare-minilm-f32-100k/queries.fvecs \
+  --compact --ef-sweep 400,600,800,1000,1200,1600,2000
+```
