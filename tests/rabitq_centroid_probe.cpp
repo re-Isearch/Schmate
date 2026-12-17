@@ -11,7 +11,7 @@
 // Usage:
 //   ./rabitq_centroid_probe [N=100000] [Q=50] [k=10]
 //                           [max_pool=5000] [centroids=10] [l2|ip]
-//                           [base.fvecs query.fvecs] [--graph|--compact|--compact-fp32] [--ef-floor N|--ef-sweep A,B,...]
+//                           [base.fvecs query.fvecs] [--graph|--compact|--compact-fp32] [--ef-floor N|--ef-sweep A,B,...] [--graph-m M] [--ef-construction N]
 //
 // The synthetic corpus and queries use the fixed, independent seeds of
 // rabitq_scale.cpp. All vectors are L2-normalized. For normalized vectors,
@@ -56,6 +56,8 @@ struct Options {
     bool compact_fp32 = false;
     size_t ef_floor = 400;  // Optional graph search breadth control.
     std::vector<size_t> ef_sweep;  // Optional one-build recall/latency sweep.
+    size_t graph_m = 16;  // HNSW maximum outgoing links per layer (compact modes).
+    size_t ef_construction = 200;  // HNSW build candidate breadth.
     std::string base_file, query_file;
 };
 
@@ -833,13 +835,15 @@ static void run_compact_probe(
     CompactCentroidGraphProbe compact(
         codec, centers, data.base.dim,
         build_from_fp32 ? &data.base : nullptr);
-    hnswlib::HierarchicalNSW<float> index(&compact, n, 16, 200);
+    hnswlib::HierarchicalNSW<float> index(
+        &compact, n, cfg.graph_m, cfg.ef_construction);
     std::cout << "\nCompact centroid graph control: stored record="
               << compact.get_data_size() << " B/vec"
               << " (" << code_width
               << " B residual code + 2 B centroid ID + 4 B test marker"
               << (build_from_fp32 ? " + 4 B build lookup ID" : "")
-              << "), M=16 efConstruction=200.\n"
+              << "), M=" << cfg.graph_m
+              << " efConstruction=" << cfg.ef_construction << ".\n"
               << (build_from_fp32
                   ? "Graph uses external FP32 data for data-data construction; "
                     "searches use asymmetric centered RaBitQ, without reading "
@@ -958,6 +962,7 @@ static Options parse(int argc, char** argv) {
     //   ... base.fvecs queries.fvecs --ef-floor 2000 --compact
     //   ... base.fvecs queries.fvecs --compact --ef-floor 2000
     bool saw_mode = false, saw_ef = false, saw_sweep = false;
+    bool saw_graph_m = false, saw_ef_construction = false;
     while (argc > 1) {
         const std::string last = argv[argc - 1];
         if (last == "--graph" || last == "--compact" ||
@@ -1011,6 +1016,34 @@ static Options parse(int argc, char** argv) {
                 cfg.ef_sweep.end());
             saw_sweep = true;
             argc -= 2;
+        } else if (argc > 2 &&
+                   std::string(argv[argc - 2]) == "--graph-m") {
+            if (saw_graph_m)
+                throw std::invalid_argument("duplicate --graph-m");
+            const std::string value = argv[argc - 1];
+            if (value.empty() || value[0] == '-')
+                throw std::invalid_argument("--graph-m must be positive");
+            size_t parsed = 0;
+            cfg.graph_m = std::stoull(value, &parsed);
+            if (parsed != value.size() || cfg.graph_m < 2 ||
+                cfg.graph_m > 128)
+                throw std::invalid_argument("--graph-m must be in [2,128]");
+            saw_graph_m = true;
+            argc -= 2;
+        } else if (argc > 2 &&
+                   std::string(argv[argc - 2]) == "--ef-construction") {
+            if (saw_ef_construction)
+                throw std::invalid_argument("duplicate --ef-construction");
+            const std::string value = argv[argc - 1];
+            if (value.empty() || value[0] == '-')
+                throw std::invalid_argument("--ef-construction must be positive");
+            size_t parsed = 0;
+            cfg.ef_construction = std::stoull(value, &parsed);
+            if (parsed != value.size() || cfg.ef_construction == 0)
+                throw std::invalid_argument(
+                    "--ef-construction must be positive");
+            saw_ef_construction = true;
+            argc -= 2;
         } else {
             break;
         }
@@ -1018,9 +1051,14 @@ static Options parse(int argc, char** argv) {
     if (saw_ef && saw_sweep)
         throw std::invalid_argument(
             "choose --ef-floor or --ef-sweep, not both");
-    if (saw_sweep && !(cfg.compact || cfg.compact_fp32))
+    if ((saw_sweep || saw_graph_m || saw_ef_construction) &&
+        !(cfg.compact || cfg.compact_fp32))
         throw std::invalid_argument(
-            "--ef-sweep requires --compact or --compact-fp32");
+            "--ef-sweep, --graph-m and --ef-construction "
+            "require --compact or --compact-fp32");
+    if (cfg.ef_construction < cfg.graph_m)
+        throw std::invalid_argument(
+            "--ef-construction must be >= --graph-m");
     if (argc > 9)
         throw std::invalid_argument("too many arguments");
     if (argc > 1) cfg.n = std::stoull(argv[1]);
@@ -1162,7 +1200,7 @@ int main(int argc, char** argv) {
         std::cerr << "rabitq_centroid_probe: " << e.what() << '\n'
                   << "Usage: rabitq_centroid_probe [N=100000] [Q=50] [k=10] "
                      "[max_pool=5000] [centroids=10] [l2|ip] "
-                     "[base.fvecs query.fvecs] [--graph|--compact|--compact-fp32] [--ef-floor N|--ef-sweep A,B,...]\n";
+                     "[base.fvecs query.fvecs] [--graph|--compact|--compact-fp32] [--ef-floor N|--ef-sweep A,B,...] [--graph-m M] [--ef-construction N]\n";
         return 1;
     }
 }
