@@ -1367,3 +1367,115 @@ All conclusions remain **ANN fidelity against the
 output FP32 embeddings**, not independently rated
 semantic relevance or Q8-vs-F32 encoder ablation.
 No production codec or HIX format changes.
+
+
+### Shakespeare 100K MiniLM proxy graph M32: confirmed connectivity sweep
+
+The user reran the identical MiniLM-labeled **N100000, Q50, D384,
+k10, K10 learned centroids, L2, M16-to-M32 connectivity** experiment
+with `--compact --graph-m 32 --ef-construction 200 --ef-sweep
+400,600,800,1000,1200,1600,2000`. The previous proxy graph used
+**M16/efConstruction200** on the same .fvecs pair. Corpus, queries,
+codec, centroid count, quantized search-time metric, proxy
+data-data construction metric and candidate depths were unchanged.
+This isolates the effect of doubling the maximum HNSW link
+connectivity; it does not independently control the increased
+graph memory or per-query graph visit costs.
+
+The centered exhaustive-codec oracle is **.734 at C10, .976 at
+C50 and 1.000 at C200/C1000**. At the candidate pool C200:
+
+| efSearch | C200 M16 proxy graph | C200 M32 proxy graph | exact FP32 neighbors M32 | C200 M16 effective QPS | C200 M32 effective QPS | M32 search ms/query |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 400 | .942 | **.982** | 491/500 | 264.951 | 194.710 | 3.931 |
+| 600 | .970 | **.990** | 495/500 | 196.459 | 158.553 | 5.106 |
+| 800 | .974 | **.998** | 499/500 | 160.070 | 127.530 | 6.639 |
+| 1000 | .980 | **1.000** | **500/500** | 144.481 | **107.964** | 8.056 |
+| 1200 | .988 | **1.000** | 500/500 | 127.746 | 95.281 | 9.283 |
+| 1600 | .992 | **1.000** | 500/500 | 109.178 | 80.973 | 11.141 |
+| 2000 | .994 | **1.000** | 500/500 | 98.017 | 69.865 | 13.107 |
+
+At **C200 / M32 / ef1000**, the compact graph agrees with
+the centered exhaustive oracle on **all 500 exact neighbor
+occurrences** across the 50 fixed Shakespeare literary questions.
+This is **100% measured recall on a small, reused query set**,
+not proof of perfect recall for arbitrary queries or corpora.
+
+Crucially, changing M can improve the recall-versus-throughput
+frontier, not just recall at fixed ef: at similar effective QPS,
+M32 ef800 gives **.998 at 127.530 QPS** versus M16 ef1200
+**.988 at 127.746 QPS**. M32 ef1000 gives **1.000 at
+107.964 QPS** versus M16 ef1600 **.992 at 109.178 QPS**.
+M32 ef400 achieves .982 at 194.710 QPS, improving
+both recall and throughput over M16 ef1000 (.980 at
+144.481 QPS) on these separate benchmark runs. In
+contrast, at equal ef the denser M32 graph usually has
+lower QPS because more neighbors are examined.
+
+Additional M32 results:
+
+| efSearch | M32 C10 graph / centered codec oracle .734 | M32 C50 graph / centered codec oracle .976 | M32 C1000 graph / centered codec oracle 1.000 |
+| ---: | ---: | ---: | ---: |
+| 400 | .726 | .962 | — |
+| 600 | .730 | .966 | — |
+| 800 | .732 | .974 | — |
+| 1000 | **.734** | **.976** | — |
+| 1200 | .734 | .976 | — |
+| 1600 | .734 | .976 | — |
+| 2000 | .734 | .976 | **1.000** |
+
+Because the existing `--ef-sweep` automatically requires
+efSearch at least twice the requested candidate depth,
+C1000 was evaluated only at efSearch2000, and achieved
+100% FP32-neighbor recall (66.429 effective QPS).
+
+**Cost:** M32 graph construction took **31.342 seconds**,
+versus **24.481 seconds** for the previous M16 run
+(+6.861 seconds / **+28.0%**). M32 data payload remains
+**66 B/vector** (60B code, 2B centroid ID, 4B
+experimental marker), *excluding the expanded
+HNSW link arrays*. K10 training .089 seconds,
+FP32 exact truth 1.410 seconds, learned base encoding
+10.947 seconds, graph query encoding **1.109 ms/query**
+in this run. At C200/ef1000 graph search took 8.056
+ms/query and rerank .098 ms/query. Effective QPS
+includes graph query-code encoding but excludes model
+inference and FP32 base creation. Neither full resident
+memory nor serialized HNSW link bytes were measured.
+
+**Decision:** For this MiniLM N100K/Q50 *recall-first
+benchmark*, M32 proxy construction is the better
+tested graph topology and ef1000 is the lowest
+tested efSearch reaching the centered codec oracle
+for C10, C50 and C200 simultaneously. Keeping ef>1000
+adds measured latency without more recovered FP32 neighbors
+on these fixed queries. This should not yet be a
+production default: comparisons across independently
+constructed M16 and M32 graph runs use short timing samples,
+and 50 queries represent only 500 ground-truth IDs.
+
+**Next isolated gate:** try **M24, efConstruction200**
+on the same MiniLM input to see whether a smaller
+connectivity budget approaches the M32 recall/QPS
+frontier; reuse existing benchmark flags, no codec
+changes required. Check graph memory/RSS and HNSW
+link bytes separately because the 66B one-bit
+experimental record is not an end-to-end memory
+measurement. Then expand held-out queries and use
+non-verse, longer text documents before extrapolating
+the ideal M and ef choices. An efConstruction400
+experiment should be a separate follow-up, not
+mixed into the M sensitivity test.
+
+```bash
+./rabitq_centroid_probe 100000 50 10 1000 10 l2 \
+  bench/shakespeare-minilm-f32-100k/base.fvecs \
+  bench/shakespeare-minilm-f32-100k/queries.fvecs \
+  --compact --graph-m 24 --ef-construction 200 \
+  --ef-sweep 400,600,800,1000,1200,1600,2000
+```
+
+All findings concern ANN recovery relative to the **same
+MiniLM-derived FP32 output embeddings**, not independently
+judged Shakespeare relevance, and do not distinguish encoder
+weight precision. No production HIX changes were made.
