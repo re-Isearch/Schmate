@@ -1479,3 +1479,102 @@ All findings concern ANN recovery relative to the **same
 MiniLM-derived FP32 output embeddings**, not independently
 judged Shakespeare relevance, and do not distinguish encoder
 weight precision. No production HIX changes were made.
+
+
+### Shakespeare 100K MiniLM proxy graph M24: confirmed connectivity midpoint
+
+The user ran the same **N=100000/Q=50/D=384/k=10** MiniLM-labelled
+Shakespeare .fvecs pair, K10 learned centroids, L2, proxy-built
+compact graph, and `efConstruction=200` with
+`--graph-m 24 --ef-sweep 400,600,800,1000,1200,1600,2000`.
+This completes the tested M16/M24/M32 connectivity sweep with
+the **same corpus, queries, quantizer and construction metric**.
+Each value of M entails a separate, deterministically constructed
+HNSW topology; all efSearch settings within a single run reused
+that graph. The centered-codec exhaustive oracle at C200 is
+**1.000 (500/500 exact FP32 top10 occurrences)**.
+
+| efSearch | C200 M16 proxy recall | C200 M24 proxy recall | C200 M32 proxy recall | M16 effective QPS | M24 effective QPS | M32 effective QPS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 400 | .942 | **.976** | **.982** | 264.951 | 235.626 | 194.710 |
+| 600 | .970 | **.988** | **.990** | 196.459 | 182.261 | 158.553 |
+| 800 | .974 | **.990** | **.998** | 160.070 | 148.132 | 127.530 |
+| 1000 | .980 | **.994** | **1.000** | 144.481 | 113.110 | 107.964 |
+| 1200 | .988 | **.998** | **1.000** | 127.746 | 103.520 | 95.281 |
+| 1600 | .992 | .998 | 1.000 | 109.178 | 62.694 | 80.973 |
+| 2000 | .994 | .998 | 1.000 | 98.017 | 70.713 | 69.865 |
+
+At C200, M24's nearest tested approach to the exhaustive
+oracle was **.998 / 499 of 500** at efSearch1200 or greater,
+and it did not reach 1.000 on these 50 queries. The M32
+graph reached **.998 / 499 of 500 at ef800** and
+**1.000 / 500 of 500 at ef1000**.
+
+Crucially, the M24 **recall/throughput frontier** is not
+a better tested compromise than M32 for this Q50 workload:
+- **At ~127.5 QPS**, M16/ef1200 returns .988, while
+  **M32/ef800 returns .998**.
+- **Around ~105 QPS**, M24/ef1200 returns .998
+  at 103.520 QPS, while **M32/ef1000 returns 1.000
+  at 107.964 QPS**.
+
+Other M24 results:
+
+| efSearch | C10 graph / .734 centered oracle | C50 graph / .976 centered oracle |
+| ---: | ---: | ---: |
+| 400 | .728 | .958 |
+| 600 | .728 | .964 |
+| 800 | .728 | .966 |
+| 1000 | .732 | .970 |
+| 1200 | **.734** | **.974** |
+| 1600 | .734 | .974 |
+| 2000 | .734 | .974 |
+
+For C1000/ef2000, M24 returned .998, the same as
+C200/ef2000, matching the observation that the limiting
+factor on these queries is not merely number of exact-FP32
+rerank candidates.
+
+**Build, encode, and memory caveat:** M24 compact HNSW
+construction took **28.357 seconds**, versus M16
+**24.481 s** (+15.8%) and M32 **31.342 s** (+28.0%
+relative to M16) from separate runs. Mean residual
+squared norm remains .611; K10 training took .089 s,
+learned base encoding 10.953 s, query encoding in graph
+mode **1.054 ms/query**. All three proxy node data records
+remain **66 bytes** (60B code, 2B center, 4B test marker),
+**excluding HNSW link arrays and metadata**, which increase
+with M, and excluding external FP32 corpus retained for
+rerank/truth. We did not measure total graph allocated
+bytes, serialized graph size, or process RSS.
+
+**Timing quality:** M24 ef1600 search took 14.790
+ms/query and ef2000 took 12.982 ms/query, despite
+the wider efSearch; this inversion highlights that a
+single 50-query timing sweep is noisy and the QPS
+figures must not be used for small percentage claims.
+Replicate timing runs / use more queries before claiming
+a stable latency frontier.
+
+**Provisional architectural decision:** keep
+**proxy-built M32 / efConstruction200 / C200** as
+the recall-first benchmark configuration, with
+**ef800 = .998 at 127.530 QPS** or **ef1000 =
+1.000 at 107.964 QPS**, evaluated solely on Q50.
+The present evidence does *not* establish that M32
+is memory-efficient or robust on unseen questions.
+M24 may still offer better overall utility under a
+strict memory budget, but memory is unmeasured.
+
+**Highest-value next gate:** instead of more M/ef
+tuning on the same 50 Shakespeare questions, measure
+real index memory (including HNSW links, metadata and
+external rerank vectors) and enlarge the held-out
+query set substantially, ideally with more realistic
+multi-sentence passages and independent semantic
+relevance labels. Repeat M16/M24/M32 sweeps on the
+expanded query set and report per-query recall, not
+just 500 pooled top-k occurrences. Run a separate
+efConstruction sensitivity experiment only after
+the expanded evaluation reveals a remaining deficit.
+No production HIX format/metric changes.
