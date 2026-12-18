@@ -1578,3 +1578,127 @@ just 500 pooled top-k occurrences. Run a separate
 efConstruction sensitivity experiment only after
 the expanded evaluation reveals a remaining deficit.
 No production HIX format/metric changes.
+
+
+### New experimental gate: centroid K per model and corpus (hypothesis, not yet benchmarked)
+
+The previous real-embedding comparisons fixed **K=10 learned centroids**
+for both BGE-large Q8_0 (1024D) and MiniLM-L12-v2 F32 (384D),
+at N5000 and N100000 Shakespeare verse-line passages. They
+demonstrate centering is beneficial relative to a zero centroid,
+but **do not establish that K=10 is optimal**, or that the
+optimal K varies by model. The same embedding model applied
+to a different document corpus can have very different
+cluster occupancies, local anisotropy, residual distributions
+and nearest-neighbor margins; K is therefore best thought of
+as a **trained per-index hyperparameter**, keyed by
+(model checkpoint / preprocessing, corpus distribution,
+N and representative query workload), rather than a universal
+codec constant or merely a per-model lookup table.
+
+**Two coupled effects:** K changes the learned residual
+distribution and estimator oracle, but also changes the
+**stored-data graph-construction metric**. The proxy uses
+
+```text
+d_proxy(x, y) = ||c_x - c_y||^2 + d_sym(r_x, r_y)
+```
+
+and omits the cross term
+`2(c_x-c_y)·(r_x-r_y)`; larger K can reduce mean
+residual norm² while degrading the graph metric or
+introducing sparse/empty clusters. Thus neither the
+residual norm² nor exhaustive-codec recall alone
+can select K; measure graph recall vs oracle recall.
+
+**Existing evidence and headroom:** At K10, the
+N100K centered exhaustive scan already covers
+**500/500 exact FP32 top10 occurrences at C200**
+for *both* BGE and MiniLM. The N100K BGE
+oracle at C50 is **.994** while the MiniLM oracle
+at C50 is **.976**. The most useful first test
+of larger K is therefore the **C10/C50 oracle
+quality, required candidate/search breadth and
+overall query latency**, not C200 oracle recall
+on the same 50 fixed queries (which cannot exceed
+1.000). Use a larger held-out query set to avoid
+overfitting these discrete 0.2pp increments.
+
+**Implementation confounders to address before a large-K sweep:**
+- The current benchmark calls
+  `train_centroids(base, K, 4096)`, sampling only
+  **4096 corpus vectors**, with K-means++ seeding and
+  **six** Lloyd iterations. K64 averages just 64
+  sample vectors per cluster before skew; training
+  occupancy and stability need measurement.
+  Make sample limit configurable and keep it fixed
+  across compared K, with multiple training seeds
+  if making robust claims.
+- The current query path computes and encodes
+  **one D-dimensional residual query per centroid**,
+  repeating its orthogonal rotation K times.
+  MiniLM/K10 graph query encoding cost ~1 ms/query,
+  BGE/K10 ~9 ms/query; larger K may severely
+  hurt QPS. For shared orthogonal rotation R,
+  precompute `R*c_i`, rotate query once and use
+  `R(q-c_i)=Rq-Rc_i` before quantizer-specific
+  norm and scaling operations. Confirm numerical
+  equivalence/recall before claiming speedup.
+- Centroid metadata is K×D×4 bytes (FP32)
+  plus **2 bytes centroid ID per data vector**
+  in the learned-code codec, for K<=65535.
+  But each query holds K transient query codes,
+  and proxy graph construction has a cached K×K
+  centroid separation matrix (float32).
+  Track query scratch memory, peak RSS,
+  build time, HNSW links/metadata and retained
+  FP32 rerank originals, not solely the fixed
+  66B (384D) experimental data record.
+- Retraining centroids changes assignments and
+  residual codes, so an index must persist its
+  fitted centroids/K and normally re-encode
+  data / rebuild graph when changing K.
+  Production HIX design has not yet been changed.
+
+**Proposed staged, model-and-corpus-specific ablation:**
+
+1. Hold each corpus and model fixed, fix k10, use a
+   larger query set. On **the same dataset**, test
+   K=1,4,8,16,32 initially (possibly 64 after
+   raising the training sample), compare mean
+   residual norm², centroid occupancy and
+   **exhaustive candidate-recall oracle at C10,
+   C50 and C200**; no graph.
+   K=1 is a **learned global center**, not the
+   zero-centroid baseline (which is separately reported).
+2. Retain the non-dominated K choices and test
+   compact proxy HNSW with fixed **M32 /
+   efConstruction200**, same efSearch sweep,
+   reporting graph loss vs the K-specific oracle,
+   end-to-end QPS including query encoding,
+   total graph memory and construction time.
+   Repeat on BGE and MiniLM **independently**;
+   do not compare exact-neighbor IDs or raw
+   QPS as a weight-precision ablation.
+3. Only after selecting K candidates, revisit
+   M/efSearch jointly to trace the recall–QPS–
+   index-memory Pareto frontier. Validate on a
+   disjoint held-out query set and at least one
+   more realistic corpus, since the current
+   Q50 Shakespeare questions are no longer
+   a credible final-test holdout after repeated
+   architecture selection.
+
+Reproduction example for initial **oracle-only** K32
+MiniLM100K check, from `build/`:
+
+```bash
+./rabitq_centroid_probe 100000 50 10 1000 32 l2 \
+  bench/shakespeare-minilm-f32-100k/base.fvecs \
+  bench/shakespeare-minilm-f32-100k/queries.fvecs
+```
+
+The fifth positional argument is centroid K, so no
+code modification is needed to begin low-K comparisons.
+The existing 4096-point training sample and Q50 query
+limitations must be reported with every result.
