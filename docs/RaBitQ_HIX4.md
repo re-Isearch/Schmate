@@ -1702,3 +1702,127 @@ The fifth positional argument is centroid K, so no
 code modification is needed to begin low-K comparisons.
 The existing 4096-point training sample and Q50 query
 limitations must be reported with every result.
+
+
+### Autotune integration architecture: existing Schmate tuner audit
+
+This section is a **design audit/proposal, not a production implementation**.
+After the K-specific research proposal, we inspected the existing
+Schmate autotune implementation on `feature/rabitq-paper-v1`:
+
+- `include/EfSearchTuner.hpp`: online multiplicative efSearch update
+  against a latency target (defaults: ef_min64, ef_max800,
+  current_ef200, target20ms, factor1.25); binary save/load to
+  the `.eft` sidecar. This tuner **does not measure recall**.
+- `include/epsilonTuner.hpp`: adapts search-radius epsilon
+  based on a smoothed count of returned results; save/load
+  to `.eps`.
+- `include/AdaptiveSearchController.hpp`: owns both runtime
+  tuners, exposes `update_after_knn` / `update_after_epsilon`,
+  `get_ef`, and save/load operations using
+  `IndexFileExtensions::tuner` and `::eps`.
+- `include/HnswConfig.hpp`: `auto_tune_ef` and
+  `auto_tune_eps` flags; config fields already include M,
+  ef_construction, ef_search, specification and model_name.
+- `src/BertIndex.cpp`: sets controller flags, calls
+  `index->setEf(search_ctrl.get_ef())` before a kNN
+  traversal, feeds back **HNSW traversal elapsed time**
+  through `update_after_knn`, and saves the adaptive state
+  in its destructor.
+- `src/ShardedIndex.cpp`: independently allocates one
+  `EfSearchTuner` per shard, sets ef before each shard
+  search, and updates it with time for the shard search
+  function. This timing scope may include more work than
+  the BertIndex traversal timer.
+
+**Implication:** A new `RaBitQIndexTuner` should **not**
+merely be a third `update_after_query` parameter inside
+`AdaptiveSearchController`. Centroid K, centroid coordinates,
+training sample size, quantization rotation/seed,
+graph-construction metric, M and efConstruction are
+**build-time parameters**. Changing them changes the
+encoded records and/or HNSW topology, so they require
+a training/rebuild pass. Query-time efSearch and candidate
+reranking depth can still be controlled by the existing
+online tuning layer after the index has been built.
+
+**Recommended split and responsibilities:**
+
+1. **Offline `RaBitQIndexTuner`** (fit before constructing
+   a production index): using a corpus reservoir sample
+   and representative *calibration* queries, select a Pareto
+   set of K / centroid training budget / compact graph M /
+   efConstruction / candidate pool / search ef. Evaluate
+   exhaustive codec-oracle recall against exact FP32
+   neighbor truth first, then build only promising graphs.
+   Track end-to-end search latency, build cost, HNSW link
+   bytes, quantized payload and any external FP32 rerank
+   memory. Select configurations satisfying
+   user-specified recall, latency and memory constraints,
+   rather than minimizing residual norm or latency alone.
+2. **Persist an immutable `RaBitQIndexProfile`** with the
+   actual index (index version/codec, dimension, embedding
+   checkpoint identity, preprocessing/pooling, K, center
+   vectors, rotation seed/projection identity, graph M and
+   efConstruction, search mode and validated calibration
+   summary). Since centers/codes are necessary for
+   decoding/scoring, avoid using an unverified independent
+   sidecar without atomic identity checks against HIX.
+   A per-shard index may have a separate fitted profile
+   if its corpus distribution differs.
+3. **Runtime `AdaptiveSearchController` + tuned efSearch**:
+   reuse the existing EfSearchTuner *after* index selection,
+   but bound it by a search-ef range established by
+   offline recall calibration. A latency-only tuner cannot
+   guarantee recall under a latency target, and its
+   current default `ef_max=800` would not reach the
+   MiniLM M32 ef1000 setting that recovered 500/500
+   FP32 neighbor occurrences on the Q50 experiment.
+   If a recall floor is infeasible under latency/memory
+   limits, surface that conflict rather than silently
+   lowering recall. In the future drift monitoring could
+   request a controlled retraining/rebuild; do not mutate
+   K for individual live queries.
+
+**Existing tuner integration issues discovered during audit
+(separate follow-up, not fixed here):**
+
+- `EfSearchTuner::update_after_query` assigns
+  `last_query_time_ms = elapsed_ms` **before** its
+  `else if (num_elements && last_query_time_ms == 0.0)`
+  initialization branch. For normal positive latency
+  targets, that branch cannot be reached: if latency is
+  zero, the preceding increase-ef condition wins.
+- `BertIndex` has its own `search_ctrl`, while
+  `ShardedIndex` independently owns `shard_tuners`.
+  Under configurations enabling both, per-shard
+  `setEf` can be overwritten by the BertIndex
+  controller and the two can measure different latency
+  scopes. Establish one owner of efSearch adaptation
+  per active index/shard before extending runtime tuning.
+- The repo defines `AdaptiveSearchController::load`,
+  but current `BertIndex.cpp` uses `search_ctrl.save(name)`
+  in its destructor and **no matching load call appears
+  in that implementation**. Inspect and repair state
+  restoration/path selection before using tuner
+  persistence as an invariant.
+- The current `.eft` and `.eps` serializers write
+  native binary fields without a version/checksum and
+  return success without testing individual writes
+  or a fully read record. New RaBitQ learned state
+  deserves versioned, validated persistence, not a
+  direct copy of those serializers.
+
+**Incremental implementation milestone:** add a small,
+testable offline tuner API to the experimental benchmark,
+taking `CalibrationData`, an independent `ValidationData`,
+resource budgets and a fixed set of K candidates. It should
+output a versioned *proposed* immutable profile and full
+measurements, **without touching production HIX yet**.
+Its first run should tune K for MiniLM and BGE separately
+on representative corpora and many held-out queries.
+Only after validated results should we add profile
+serialization and production activation. This keeps
+the existing online autotuners useful while preventing
+build-time index decisions from silently changing at
+query time.
