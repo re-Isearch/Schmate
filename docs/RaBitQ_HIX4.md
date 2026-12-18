@@ -1911,3 +1911,39 @@ or M requires rebuild and a profile/version-compatible switchover.
 This clarification records the architecture decision only.
 No new query collector, autotuner implementation, production
 HIX serialization or query-data retention policy was added.
+
+
+### Deferred roadmap: MS RAG-GraphZero-inspired code sketch
+
+**Author-confirmed sequencing (December 2026):** after the
+RaBitQ implementation becomes production-ready, revisit
+the previously discussed **MS RAG-GraphZero-inspired code sketch**
+as a separate, follow-on project. It is intentionally **out
+of scope for draft PR #12 and the current RaBitQ benchmark/
+production-hardening work**.
+
+**Gate before starting the follow-on:** the RaBitQ HIX path
+must have validated codec and index-identity persistence,
+compatible save/load/reopen and graph construction,
+a reproducible recall-constrained calibration/tuning
+story using representative queries where available,
+runtime safety boundaries, correctness and crash/recovery
+tests, and credible storage/latency/recall benchmarks
+beyond the fixed 50 Shakespeare queries. The present
+`rabitq_centroid_probe` remains experimental and cannot
+be described as production-ready on these data alone.
+
+**Source status:** a search of the accessible Schmate
+repository for `GraphZero`, `RAG-GraphZero` and
+`GraphRAG` did **not** locate the referenced code sketch.
+The exact design, dependencies and interfaces of the
+author's previously discussed sketch are therefore **not
+verified**; do not infer them from similarly named
+public projects or implement a substitute. Retrieve the
+specific sketch/reference when the follow-on begins
+and assess its intended interaction with Schmate's
+then-stable retrieval API as a new scoped change.
+
+This is a **roadmap note only**, not a claim that the
+GraphZero-inspired feature has been designed, tested,
+implemented, or scheduled.
