@@ -1826,3 +1826,88 @@ serialization and production activation. This keeps
 the existing online autotuners useful while preventing
 build-time index decisions from silently changing at
 query time.
+
+
+### RaBitQ calibration-query sourcing: cold start and user-provided sets
+
+**Design clarification after review of Schmate's existing autotune interface.**
+The project's original tuning intent, as described by its author,
+was to collect **X observed queries** when users lack a representative
+training set, while still allowing an explicit externally supplied
+query set. That is a reasonable cold-start policy, but observed
+queries are not guaranteed to be representative of tomorrow's query
+distribution. The *current branch source* `EfSearchTuner`,
+`EpsilonTuner` and `AdaptiveSearchController` was reviewed:
+these adapt from **per-query latency and result-count feedback**
+and expose setters/update interfaces, but do **not** themselves
+show a persistent X-query embedding collector or a recall-ground-truth
+calibration API. Do not equate accumulated latency observations with
+a labeled or FP32-oracle recall evaluation set. An older or external
+query-input interface may exist, but is not established by this
+audit.
+
+**Separate three populations:**
+
+1. `CorpusTrainingSample`: reservoir/stratified sample of base
+   document embeddings, **never query-derived**. Used to fit K
+   centroids, quantization and eventually proxy graph topology.
+   This can be obtained from the index corpus without end-user
+   query files.
+2. `CalibrationQueries`: representative *embeddings of user
+   queries*, either user-supplied (preferred if genuinely
+   representative), observed online in a privacy-aware bounded
+   reservoir, or provisionally generated from corpus text.
+   Each query needs exhaustive **FP32 top-k over the corresponding
+   full base** for true ANN recall calibration, unless the
+   calibration is explicitly labeled an approximation. Human
+   relevance labels are *not* needed for ANN fidelity.
+3. `ValidationQueries`: disjoint subsequent queries or a
+   separately provided holdout, **not reused for parameter
+   optimization**. Check per-query recall distributions and
+   confidence intervals, not only pooled neighbor occurrences
+   treated as independent samples. Recalibrate on workload
+   drift and if the confidence lower bound drops below the
+   service's policy threshold.
+
+**Mode selection, to preserve the existing user's design intent:**
+
+- **Explicit mode:** allow users to supply calibration and
+  validation query embeddings/texts (after validating model,
+  preprocessing and dimension), without forcing traffic capture.
+- **Observed mode:** if no explicit set is available, sample
+  X live queries per index/shard with bounded, opt-in and
+  privacy-conscious buffering, stratification where available,
+  de-duplication, temporal holdout and minimum coverage checks.
+  Do not auto-assert recall from a tiny or highly repetitive X.
+- **Cold-start mode:** fit a basic codebook from corpus data and
+  start from a conservative known-compatible graph/ef setting.
+  Corpus-derived pseudoqueries (with self-matches excluded)
+  can provide a useful *provisional* smoke test but are
+  **biased toward corpus-neighbor geometry** and cannot
+  validate a real end-user workload. Once enough real queries
+  arrive, run oracle-based offline calibration and build a
+  candidate upgraded profile; promote atomically only after
+  independent validation, or report "uncalibrated" explicitly.
+
+**Important feasibility constraint:** The test harness keeps all
+original FP32 corpus embeddings resident for exact top-k and rerank.
+Production one-bit HIX may not. To truthfully measure recall against
+the full corpus one must have an exact reference source (e.g.
+FP32 corpus available during construction, a temporary
+disk-streaming exact scan, or a separately retained oracle).
+Scanning only a subset gives sampled-subindex recall, not
+full-index recall. If an exact baseline is unavailable, the
+tuner can monitor latency and surrogate diagnostics, but
+must **not claim a verified recall floor**.
+
+**Runtime guardrail:** Leave `K`, centroid vectors, graph M and
+efConstruction immutable for an active index. Existing latency
+autotune may vary efSearch **within the validated range** of
+its index profile. That range is empirical and workload-specific,
+not a mathematical guarantee; if latency cannot be met without
+falling below it, surface the recall/latency conflict. New K
+or M requires rebuild and a profile/version-compatible switchover.
+
+This clarification records the architecture decision only.
+No new query collector, autotuner implementation, production
+HIX serialization or query-data retention policy was added.
