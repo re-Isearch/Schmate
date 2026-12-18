@@ -281,13 +281,18 @@ public:
           qmode_(qmode), use_normalization_(normalize) {
 
         assert(dim>0);
+        // RaBitQ uses an asymmetric query code and a different payload.
+        // Construct SpaceRaBitQ through UnifiedIndex, never this legacy space.
+        if (bin_mode_ == OptBinMode::RABITQ)
+            throw std::invalid_argument("RaBitQ requires SpaceRaBitQ, not the legacy residual quantizer");
+
 
 	count_         = 0;
 	buffer_count_  = 0;
         use_rotation_  = (bin_mode_ == OptBinModeIP::ROTATIONAL);
-        use_rabitq_    = (bin_mode_ == OptBinModeIP::RABITQ || bin_mode_ == OptBinModeIP::RABITQ_EXTENDED);
+        use_rabitq_    = (bin_mode_ == OptBinModeIP::RESIDUAL_BIN || bin_mode_ == OptBinModeIP::RESIDUAL_BIN_EXTENDED);
         residual_dims_ = (use_rabitq_ ?
-                        (bin_mode_ == OptBinModeIP::RABITQ_EXTENDED ?
+                        (bin_mode_ == OptBinModeIP::RESIDUAL_BIN_EXTENDED ?
                          std::min(size_t(64), dim_ / 4) :
                          std::min(size_t(16), dim_ / 8))
                         : 0);
@@ -301,7 +306,7 @@ public:
         
 #if 0
         if (use_rabitq_) {
-            if (bin_mode_ == OptBinModeIP::RABITQ_EXTENDED) {
+            if (bin_mode_ == OptBinModeIP::RESIDUAL_BIN_EXTENDED) {
                 HNSWDEBUG << "  [RaBitQ-Extended IP: keeping " << residual_dims_ << " residual dims]";
             } else {
                 HNSWDEBUG << "  [RaBitQ IP: keeping " << residual_dims_ << " residual dims]";
@@ -331,7 +336,7 @@ public:
             training_samples = &rotated_samples;
         }
 
-        if (bin_mode == OptBinModeIP::CENTROID || bin_mode == OptBinModeIP::RABITQ) {
+        if (bin_mode == OptBinModeIP::CENTROID || bin_mode == OptBinModeIP::RESIDUAL_BIN) {
             if (centroid_.empty()) {
                 centroid_.assign(dim_, T(0));
                 sum_.assign(dim_, T(0));
@@ -356,7 +361,7 @@ public:
             if (training_samples) {
                 compute_mean(*training_samples);
                 
-                if (bin_mode == OptBinModeIP::CENTROID || bin_mode == OptBinModeIP::RABITQ) {
+                if (bin_mode == OptBinModeIP::CENTROID || bin_mode == OptBinModeIP::RESIDUAL_BIN) {
                     train_centroid(*training_samples);
                 }
             }
@@ -743,7 +748,7 @@ public:
     compute_mean(*calibration_samples);
     
     // Initialize centroid if using CENTROID or RaBitQ modes
-    if (bin_mode_ == OptBinModeIP::CENTROID || bin_mode_ == OptBinModeIP::RABITQ) {
+    if (bin_mode_ == OptBinModeIP::CENTROID || bin_mode_ == OptBinModeIP::RESIDUAL_BIN) {
         train_centroid(*calibration_samples);
     }
     
@@ -1072,7 +1077,7 @@ private:
                 }
 #endif
                 
-                float residual_weight = (bin_mode_ == OptBinModeIP::RABITQ_EXTENDED) ? 0.5f : 0.3f;
+                float residual_weight = (bin_mode_ == OptBinModeIP::RESIDUAL_BIN_EXTENDED) ? 0.5f : 0.3f;
                 dot_product = (1.0f - residual_weight) * dot_product + 
                              residual_weight * residual_dot / residual_dims_;
             }
@@ -1604,7 +1609,7 @@ bool save_quantization_params(std::ofstream &out) const override {
     }
     
     // Write centroid if used
-    if (bin_mode_ == OptBinModeIP::CENTROID || bin_mode_ == OptBinModeIP::RABITQ) {
+    if (bin_mode_ == OptBinModeIP::CENTROID || bin_mode_ == OptBinModeIP::RESIDUAL_BIN) {
         out.write(reinterpret_cast<const char*>(centroid_.data()), dim_ * sizeof(T));
         out.write(reinterpret_cast<const char*>(sum_.data()), dim_ * sizeof(T));
         out.write(reinterpret_cast<const char*>(&count_), sizeof(count_));
@@ -1677,7 +1682,7 @@ bool load_quantization_params(std::ifstream &in) override {
     }
     
     // Read centroid if used
-    if (bin_mode_ == OptBinModeIP::CENTROID || bin_mode_ == OptBinModeIP::RABITQ) {
+    if (bin_mode_ == OptBinModeIP::CENTROID || bin_mode_ == OptBinModeIP::RESIDUAL_BIN) {
         centroid_.resize(dim_);
         sum_.resize(dim_);
         in.read(reinterpret_cast<char*>(centroid_.data()), dim_ * sizeof(T));

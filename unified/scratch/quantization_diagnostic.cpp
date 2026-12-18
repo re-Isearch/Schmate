@@ -288,13 +288,13 @@ TANDARD, BETTER, CENTROID, ROTATIONAL, RABITQ, RABITQ_EXTENDED
 
     test_quantization_correlation(
         hnswlib::QuantMode::BIN1,
-        hnswlib::OptBinMode::RABITQ,
+        hnswlib::OptBinMode::RESIDUAL_BIN,
         "BIN1-RABITQ"
     );
 
     test_quantization_correlation(
         hnswlib::QuantMode::BIN1,
-        hnswlib::OptBinMode::RABITQ_EXTENDED,
+        hnswlib::OptBinMode::RESIDUAL_BIN_EXTENDED,
         "BIN1-RABITQ-EXTENDED"
     );
     

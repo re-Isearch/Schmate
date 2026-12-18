@@ -113,6 +113,18 @@ static double recall(const Neighbors& hits, const Neighbors& truth) {
     return expected ? double(matches) / expected : 0.0;
 }
 
+// Extract the first depth neighbors of an exhaustive ranking without
+// reevaluating distances for every diagnostic candidate-pool size.
+static Neighbors prefix(const Neighbors& ranked, size_t depth) {
+    Neighbors selected;
+    selected.reserve(ranked.size());
+    for (const auto& neighbors : ranked) {
+        const size_t count = std::min(depth, neighbors.size());
+        selected.emplace_back(neighbors.begin(), neighbors.begin() + count);
+    }
+    return selected;
+}
+
 static Neighbors search(hnswlib::HierarchicalNSW<float>& index,
                         const std::vector<std::vector<uint8_t>>& query_codes,
                         size_t k) {
@@ -153,6 +165,12 @@ struct Result {
     double query_encode_us = 0, search_us = 0;
     double oracle_fp32 = 0, hnsw_fp32 = 0, hnsw_oracle = 0;
     double boundary_tie_percent = 0;
+    // FP32 top-k coverage within the codec's HNSW top 50/100/200.
+    // These are also the recall@k values *after exact FP32 reranking*
+    // of the retrieved candidates, provided the original vectors exist.
+    double candidate_50 = 0, candidate_100 = 0, candidate_200 = 0;
+    // Exhaustive ranking by codec distance, without any graph traversal.
+    double exhaustive_50 = 0, exhaustive_100 = 0, exhaustive_200 = 0;
 };
 
 struct Mode {
@@ -184,6 +202,15 @@ static Result run_fp32(const Dataset& dataset, const Neighbors& exact,
     r.search_us = 1000.0 * millis(t2, t3) / dataset.queries.size();
     r.oracle_fp32 = 1.0;
     r.hnsw_fp32 = r.hnsw_oracle = recall(hits, exact);
+    const auto coverage = [&](size_t candidate_count) {
+        const size_t count = std::min(dataset.corpus.size(),
+                                      std::max(k, candidate_count));
+        return recall(search_fp32(index, dataset, count), exact);
+    };
+    r.candidate_50 = coverage(50);
+    r.candidate_100 = coverage(100);
+    r.candidate_200 = coverage(200);
+    r.exhaustive_50 = r.exhaustive_100 = r.exhaustive_200 = 1.0;
     return r;
 }
 
@@ -198,7 +225,9 @@ static Result run_quant(const Dataset& dataset, const Neighbors& exact,
 
     const auto t0 = Clock::now();
     std::unique_ptr<Space> space;
-    if (ip)
+    if (mode.bin == hnswlib::OptBinMode::RABITQ)
+        space = std::make_unique<hnswlib::SpaceRaBitQ>(dim, ip);
+    else if (ip)
         space = std::make_unique<hnswlib::SpaceQuantizedIP<float>>(
             dim, mode.storage, mode.quant, mode.bin, &training);
     else
@@ -217,10 +246,10 @@ static Result run_quant(const Dataset& dataset, const Neighbors& exact,
     r.corpus_encode_ms = millis(t2, t3);
 
     std::vector<std::vector<uint8_t>> query_codes(
-        dataset.queries.size(), std::vector<uint8_t>(r.bytes));
+        dataset.queries.size(), std::vector<uint8_t>(space->get_query_data_size()));
     const auto t4 = Clock::now();
     for (size_t q = 0; q < query_codes.size(); ++q)
-        space->quantize(dataset.queries[q].data(), query_codes[q].data());
+        space->quantize_query(dataset.queries[q].data(), query_codes[q].data());
     const auto t5 = Clock::now();
     r.query_encode_us = 1000.0 * millis(t4, t5) / query_codes.size();
 
@@ -241,17 +270,44 @@ static Result run_quant(const Dataset& dataset, const Neighbors& exact,
     // Exhaustive search is deliberately outside timed graph/search measurements.
     const auto func = space->get_dist_func();
     const auto* param = space->get_dist_func_param();
-    size_t kth_ties = 0;
-    const auto oracle = exhaustive(query_codes.size(), corpus_codes.size(), k,
-        [&](size_t q, size_t i) {
-            return func(query_codes[q].data(), corpus_codes[i].data(),
-                        const_cast<void*>(param));
-        }, &kth_ties);
+    const auto codec_distance = [&](size_t q, size_t i) {
+        return func(query_codes[q].data(), corpus_codes[i].data(),
+                    const_cast<void*>(param));
+    };
+    // Retrieve all desired candidate-pool depths with just one exhaustive
+    // distance pass per query. Include k+1 so ties at rank k can be checked.
+    const size_t oracle_depth =
+        std::min(corpus_codes.size(), std::max(k + 1, size_t(200)));
+    const auto oracle_candidates = exhaustive(query_codes.size(),
+        corpus_codes.size(), oracle_depth, codec_distance);
+    const auto oracle = prefix(oracle_candidates, k);
 
+    size_t kth_ties = 0;
+    for (size_t q = 0; q < query_codes.size(); ++q) {
+        const auto& ranked = oracle_candidates[q];
+        if (codec_distance(q, ranked[k-1]) == codec_distance(q, ranked[k]))
+            ++kth_ties;
+    }
     r.boundary_tie_percent = 100.0 * double(kth_ties) / query_codes.size();
     r.oracle_fp32 = recall(oracle, exact);
     r.hnsw_fp32 = recall(hits, exact);
     r.hnsw_oracle = recall(hits, oracle);
+    const auto coverage = [&](size_t candidate_count) {
+        const size_t count = std::min(dataset.corpus.size(),
+                                      std::max(k, candidate_count));
+        return recall(search(index, query_codes, count), exact);
+    };
+    r.candidate_50 = coverage(50);
+    r.candidate_100 = coverage(100);
+    r.candidate_200 = coverage(200);
+
+    const auto exhaustive_coverage = [&](size_t candidate_count) {
+        return recall(prefix(oracle_candidates,
+            std::max(k, candidate_count)), exact);
+    };
+    r.exhaustive_50 = exhaustive_coverage(50);
+    r.exhaustive_100 = exhaustive_coverage(100);
+    r.exhaustive_200 = exhaustive_coverage(200);
     return r;
 }
 
@@ -306,7 +362,9 @@ int main(int argc, char** argv) {
                 hnswlib::OptBinMode::ROTATIONAL, hnswlib::StorageType::BIN1},
             {"BIN1 better", hnswlib::QuantMode::BIN1,
                 hnswlib::OptBinMode::BETTER, hnswlib::StorageType::BIN1},
-            {"BIN1 RaBitQ exp", hnswlib::QuantMode::BIN1,
+            {"BIN1 residual OLD", hnswlib::QuantMode::BIN1,
+                hnswlib::OptBinMode::RESIDUAL_BIN, hnswlib::StorageType::BIN1},
+            {"BIN1 RaBitQ v1", hnswlib::QuantMode::BIN1,
                 hnswlib::OptBinMode::RABITQ, hnswlib::StorageType::BIN1},
             {"INT158 standard", hnswlib::QuantMode::INT158,
                 hnswlib::OptBinMode::STANDARD, hnswlib::StorageType::INT2},
@@ -340,17 +398,53 @@ int main(int argc, char** argv) {
                   << std::setw(10) << "build ms"
                   << std::setw(10) << "qenc us"
                   << std::setw(10) << "search us" << '\n';
-        print_result(run_fp32(data, exact, dim, k, ef, ip), dim);
+        std::vector<Result> results;
+        results.reserve(1 + modes.size());
+        results.push_back(run_fp32(data, exact, dim, k, ef, ip));
+        print_result(results.back(), dim);
         for (const Mode& mode : modes) {
-            const Result result = run_quant(data, exact, mode, dim, k, ef, ip);
-            print_result(result, dim);
+            results.push_back(run_quant(data, exact, mode, dim, k, ef, ip));
+            print_result(results.back(), dim);
             std::cout.flush();
         }
+
+        std::cout << "\n=== FP32 top-" << k << " candidate coverage / exact reranking ===\n";
+        std::cout << std::left << std::setw(19) << "Mode"
+                  << std::right << std::setw(12) << "top50"
+                  << std::setw(12) << "top100"
+                  << std::setw(12) << "top200" << '\n';
+        for (const auto& result : results)
+            std::cout << std::left << std::setw(19) << result.name
+                      << std::right << std::fixed << std::setprecision(3)
+                      << std::setw(12) << result.candidate_50
+                      << std::setw(12) << result.candidate_100
+                      << std::setw(12) << result.candidate_200 << '\n';
+        std::cout << "\n=== Exact codec-distance candidate coverage (NO HNSW) ===\n";
+        std::cout << std::left << std::setw(19) << "Mode"
+                  << std::right << std::setw(12) << "scan50"
+                  << std::setw(12) << "scan100"
+                  << std::setw(12) << "scan200" << '\n';
+        for (const auto& result : results)
+            std::cout << std::left << std::setw(19) << result.name
+                      << std::right << std::fixed << std::setprecision(3)
+                      << std::setw(12) << result.exhaustive_50
+                      << std::setw(12) << result.exhaustive_100
+                      << std::setw(12) << result.exhaustive_200 << '\n';
+
+        std::cout << "Coverage is the fraction of true FP32 top-" << k
+                  << " neighbors present in each candidate pool. "
+                  << "After exact FP32 reranking, recall@" << k
+                  << " equals coverage, assuming no exact-distance ties.\n"
+                  << "Top-N HNSW versus scan-N separates graph loss from "
+                  << "quantized-estimator loss at the same candidate depth.\n"
+                  << "Candidate counts are capped at corpus size, and floored at k. "
+                  << "Coverage search and exhaustive scans are excluded "
+                  << "from the latency column above.\n";
         std::cout << "\nAll recall values are recall@" << k
                   << " (averaged across held-out queries).\n"
                   << "B/vec is payload only. Search excludes query encoding.\n"
                   << "HNSW/oracle is tie-sensitive, particularly for BIN1.\n"
-                  << "RaBitQ exp is Schmate's historical experimental codec, "
+                  << "Residual OLD is Schmate's historical residual-binary codec, "
                   << "not a reference implementation of the published algorithm.\n";
         return 0;
     } catch (const std::exception& e) {

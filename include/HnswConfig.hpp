@@ -151,6 +151,14 @@ struct HnswConfig {
     }
     void set_mode(OptBinMode val)         {
 	specification.mode_ = val;
+        if (val == OptBinMode::RABITQ ||
+            val == OptBinMode::RESIDUAL_BIN ||
+            val == OptBinMode::RESIDUAL_BIN_EXTENDED) {
+            specification.quantization_ = QuantMode::BIN1;
+            specification.storage_type_ = StorageType::BIN1;
+            specification.use_storage_ = false;
+            return;
+        }
 	if (val == OptBinMode::PASS) {
 	  if (specification.storage_type_ != StorageType::FLOAT32)
 	    specification.use_storage_ = true;

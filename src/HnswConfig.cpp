@@ -11,7 +11,7 @@ extern "C" {
 }
 #endif
 
-static const uint16_t config_version = 2;
+static const uint16_t config_version = 3;
 
 
 namespace hnswlib {
@@ -94,8 +94,9 @@ std::optional<OptBinMode>  string_to_bin_mode(const std::string& s) {
    if (s == "Better")     return OptBinMode::BETTER;
    if (s == "Centroid")   return OptBinMode::CENTROID;
    if (s == "Rotational") return OptBinMode::ROTATIONAL;
-   if (s == "RaBitQ")     return OptBinMode::RABITQ;
-   if (s == "RaBitQ-Ex")  return OptBinMode::RABITQ_EXTENDED; 
+   if (s == "RaBitQ")                    return OptBinMode::RABITQ;
+   if (s == "ResidualBin")               return OptBinMode::RESIDUAL_BIN;
+   if (s == "ResidualBinEx")                  return OptBinMode::RESIDUAL_BIN_EXTENDED;
    LOG_ERROR_S() << "Unknown/unsupported bin_mode: " << s << "\n";
    return std::nullopt;
 }
@@ -108,8 +109,9 @@ std::string bin_mode_to_string(OptBinMode mode)
       case OptBinMode::BETTER:          return "Better";
       case OptBinMode::CENTROID:        return "Centroid";
       case OptBinMode::ROTATIONAL:      return "Rotational";
-      case OptBinMode::RABITQ:          return "RaBitQ";
-      case OptBinMode::RABITQ_EXTENDED: return "RaBitQ-Ex";
+      case OptBinMode::RABITQ:                       return "RaBitQ";
+      case OptBinMode::RESIDUAL_BIN:          return "ResidualBin";
+      case OptBinMode::RESIDUAL_BIN_EXTENDED: return "ResidualBinEx";
    }
   // NOT REACHED
   return "";
@@ -393,10 +395,29 @@ StorageType string_to_storage_type(const std::string& s)
         // Read version
         uint16_t version;
         read_value(version);
-        if (version != 1 && version != config_version) {
+        if (version != 1 && version != 2 && version != config_version) {
             throw std::runtime_error("Unsupported config version");
         }
-        specification = read_string(is); // Get the specification
+        std::string serialized_spec = read_string(is);
+        // HIX v4 repurposes the textual "RaBitQ" name for the actual
+        // asymmetric estimator. Old .hyp files must retain their original
+        // residual-binary meaning when loaded and rewritten as config v3.
+        if (version < 3) {
+            const std::string old_extended = "-RaBitQ-Ex";
+            const std::string old_regular = "-RaBitQ";
+            if (serialized_spec.size() >= old_extended.size() &&
+                serialized_spec.compare(serialized_spec.size() - old_extended.size(),
+                                        old_extended.size(), old_extended) == 0) {
+                serialized_spec.replace(serialized_spec.size() - old_extended.size(),
+                                        old_extended.size(), "-ResidualBinEx");
+            } else if (serialized_spec.size() >= old_regular.size() &&
+                       serialized_spec.compare(serialized_spec.size() - old_regular.size(),
+                                               old_regular.size(), old_regular) == 0) {
+                serialized_spec.replace(serialized_spec.size() - old_regular.size(),
+                                        old_regular.size(), "-ResidualBin");
+            }
+        }
+        specification = serialized_spec; // Get the specification
         model_name = read_string(is); // Get the model name
         // Read each field individually
         read_value(default_search_mode);
@@ -871,8 +892,11 @@ bool SpecificationString::parse(const std::string& s) {
         }
         auto mode = string_to_bin_mode(tokens[2]);
         if (mode) mode_ = *mode;
-	if (mode_ == OptBinMode::RABITQ || mode_ == OptBinMode::RABITQ_EXTENDED)
+	if (mode_ == OptBinMode::RABITQ || mode_ == OptBinMode::RESIDUAL_BIN ||
+            mode_ == OptBinMode::RESIDUAL_BIN_EXTENDED) {
 	  quantization_ = QuantMode::BIN1;
+          storage_type_ = StorageType::BIN1;
+        }
         use_storage_ = false;
     }
 

@@ -408,8 +408,8 @@ int main() {
         {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::BETTER, "BIN1-BETTER"},
         {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::CENTROID, "BIN1-CENTROID"},
         {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::ROTATIONAL, "BIN1-ROTATIONAL"},
-        {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::RABITQ, "BIN1-RABITQ"},
-        {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::RABITQ_EXTENDED, "BIN1-RABITQ-EXT"},
+        {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::RESIDUAL_BIN, "BIN1-RABITQ"},
+        {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::RESIDUAL_BIN_EXTENDED, "BIN1-RABITQ-EXT"},
     };
     
     vector<BenchmarkResult> results;
