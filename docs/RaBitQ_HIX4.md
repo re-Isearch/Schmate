@@ -1913,14 +1913,19 @@ No new query collector, autotuner implementation, production
 HIX serialization or query-data retention policy was added.
 
 
-### Deferred roadmap: MS RAG-GraphZero-inspired code sketch
+### Deferred roadmap: independent code sketch inspired by MS RAG-GraphZero ideas
 
 **Author-confirmed sequencing (December 2026):** after the
 RaBitQ implementation becomes production-ready, revisit
-the previously discussed **MS RAG-GraphZero-inspired code sketch**
-as a separate, follow-on project. It is intentionally **out
-of scope for draft PR #12 and the current RaBitQ benchmark/
-production-hardening work**.
+the previously discussed **independently generated code sketch
+inspired by readings about Microsoft's RAG-GraphZero ideas**
+as a separate, follow-on project. The sketch is **not Microsoft's
+project source code**, nor is it represented as code that
+Microsoft published, licensed, or open-sourced. We make **no
+claim** about the availability of Microsoft's own implementation.
+
+This work is intentionally **out of scope for draft PR #12
+and the current RaBitQ benchmark/production-hardening work**.
 
 **Gate before starting the follow-on:** the RaBitQ HIX path
 must have validated codec and index-identity persistence,
@@ -1933,17 +1938,17 @@ beyond the fixed 50 Shakespeare queries. The present
 `rabitq_centroid_probe` remains experimental and cannot
 be described as production-ready on these data alone.
 
-**Source status:** a search of the accessible Schmate
-repository for `GraphZero`, `RAG-GraphZero` and
-`GraphRAG` did **not** locate the referenced code sketch.
-The exact design, dependencies and interfaces of the
-author's previously discussed sketch are therefore **not
-verified**; do not infer them from similarly named
-public projects or implement a substitute. Retrieve the
-specific sketch/reference when the follow-on begins
-and assess its intended interaction with Schmate's
-then-stable retrieval API as a new scoped change.
+**Sketch status:** the author reports that a generated sketch
+already exists from their reading of those ideas. A search of
+the accessible Schmate repository did not locate it under
+`GraphZero`, `RAG-GraphZero` or `GraphRAG`; the sketch's
+actual contents, dependencies and interfaces have **not
+yet been inspected** in this work. When RaBitQ reaches the
+readiness gate, retrieve that **specific user-generated
+sketch** and review it against the then-stable Schmate
+retrieval API. Do not invent a substitute or conflate it
+with any external project's source implementation.
 
 This is a **roadmap note only**, not a claim that the
-GraphZero-inspired feature has been designed, tested,
-implemented, or scheduled.
+follow-on feature has been implemented, tested or scheduled
+in Schmate.
