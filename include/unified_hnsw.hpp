@@ -430,6 +430,9 @@ private:
 
     // meta.print(); // DEBUG 
     
+    // Learned-centroid RaBitQ K belongs to the CRP2 codebook, not the fixed
+    // HIX v4 header. It is discovered before graph allocation on reopen.
+    size_t rabitq_centroid_count_ = 0;
     std::unique_ptr<HierarchicalNSW<float>> index_;
     std::unique_ptr<SpaceInterface<float>> space_;
 
@@ -534,6 +537,10 @@ public:
                  size_t flush_threshold = 10000);
 
     void fit(const std::vector<std::vector<float>>& sample_embeddings);
+    // Build-time-only: must be called before the first graph insertion.
+    // Fixed K/centers are then saved inside the distinct RaBitQCentroid HIX.
+    void fit_centroid_rabitq(size_t k,
+              const std::vector<std::vector<float>>& corpus_samples);
     void addPoint(const float* data, labeltype label);
     
     // We don't want to use searchKnn but the CloserFirst variant!
