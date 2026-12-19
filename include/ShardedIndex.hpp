@@ -10,6 +10,7 @@
 // shards or silently publishes a replacement of live .hix/.obn/.txt files.
 enum class ShardMergePath {
     FastReuseFp32,      // Same embedding model; no inference, new HNSW/codebook
+    FastReusePacked,    // Compatible PASS packed bytes; no requantization or inference
     RebuildWithModel    // Reconstruct source text and run target embedder anew
 };
 
