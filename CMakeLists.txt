@@ -95,7 +95,7 @@ target_link_libraries(sbert_core
 if(SCHMATE_BUILD_ENERGY_TESTS)
     enable_testing()
     find_package(Threads REQUIRED)
-    foreach(test_name vector_energy vector_persistence search_energy header_layout test_lowbit_pass rotational_quantization rabitq_v1)
+    foreach(test_name vector_energy vector_persistence search_energy header_layout test_lowbit_pass rotational_quantization rabitq_v1 rabitq_centroid_space)
         add_executable(${test_name}_test tests/${test_name}.cpp)
         target_link_libraries(${test_name}_test PRIVATE sbert_core Threads::Threads)
         add_test(NAME ${test_name} COMMAND ${test_name}_test)
