@@ -2131,3 +2131,121 @@ recall/latency/actual-memory evaluation.
 The new HIX mode is **not production-ready**,
 and no Microsoft-inspired label propagation
 or RAG-GraphZero work was performed.
+
+
+### BertIndex first-flush centroid training: bounded corpus reservoir
+
+The user subsequently verified the initial learned-centroid HIX milestone
+against real Schmate on macOS: **3/3 CTests PASS** —
+`rabitq_v1` 0.47s, `rabitq_centroid_space` 0.16s,
+`rabitq_centroid_hix` 0.15s (0.77s total). These results
+**precede** the new `BertIndex`/shard integration below.
+
+**New, not yet Mac-tested:** an opt-in
+`L2-Binary-RaBitQCentroid` index now collects its
+*initial corpus embeddings* using the existing durable
+`.hix.deferred` vector queue, even with
+`InsertionPolicy::Immediate`. No new user-supplied
+training dataset or collected query embeddings are
+required to fit centroids. The first explicit `flush()`
+(or finalization) closes that queue, streams a bounded
+deterministic reservoir of its FP32 corpus embeddings,
+calls `UnifiedIndex::fit_centroid_rabitq` **before the
+first graph insertion**, then replays all staged vectors
+into the newly trained graph and saves the CRP2
+codebook and graph in the HIX checkpoint.
+Subsequent immediate inserts use the already-trained
+codebook; deferred/adaptive admission continues using
+its existing on-disk queue and graph release behavior.
+An existing HIX always loads its persisted K/centers
+rather than fitting again.
+
+**Provisional first-index config, not tuned:**
+`HnswConfig::rabitq_centroid_k = 10` and
+`rabitq_training_sample = 4096`. These are **only**
+seed values for new opt-in indexes; neither is
+validated as optimal for any particular model/corpus.
+The effective K of the first graph is
+`min(requested_K, actual_reservoir_size)` so a tiny
+index still works; its exact trained K is persisted
+inside CRP2 and never silently changed by a later
+config update. **Training timing matters:** an early
+flush, including finalization of a very small batch,
+can permanently select a small effective K and an
+unrepresentative corpus sample. The finalized HIX
+will require a separate rebuild to change K, and
+its recall is **not** guaranteed or calibrated.
+Query sampling for a future recall-constrained tuner
+remains a separate research/implementation milestone.
+
+The streaming reservoir uses fixed RNG seed
+`0x524142495451`, caller-configured sample limit,
+and a separate **128 MiB cap** on resident FP32 sample
+bytes. On failure (bad/truncated/nonfinite queued
+embeddings, inability to fit), the method raises
+rather than building an unfitted graph.
+The existing durable queue is removed only after
+the save succeeds, as in the previous deferred
+path. This is not yet a full transactional replay
+or concurrent-ingestion proof.
+
+**.hyp config migration:** `HnswConfig` serialization
+is now **v4**, appending exactly
+`rabitq_centroid_k` and `rabitq_training_sample`
+after the v3 field layout. The loader still accepts
+v1/v2/**v3** and assigns defaults for the new fields.
+Dynamic `set/get`, `get_all_keys`,
+`merge_overrides` and validation expose the
+new controls (K 1..1024; sample between K and
+1,048,576, with additional runtime memory cap).
+The HIX itself **retains the unchanged v4 header**:
+there is no new fixed-header field and no change
+to zero-centroid RBQ1.
+
+**Lifecycle boundaries:** a `ShardedIndex` automatically
+flushes any staged learned-centroid corpus before
+rolling over its first uncommitted shard, ensuring
+the old shard has a discoverable HIX checkpoint.
+The existing `merge_last_two()` implementation
+does not yet atomically rebuild and swap a fitted
+CRP2 codebook, graph and offsets, so learned-centroid
+shard merges **fail explicitly** before mutation.
+The standalone `UnifiedIndex::clear` resets
+learned-centroid K, fitted state and space so that
+a new corpus cannot reuse the previous codebook;
+regular modes retain their old clear behavior.
+
+**New focused test:** `tests/rabitq_centroid_ingest.cpp`
+/ `rabitq_centroid_ingest_test`, registered under
+`SCHMATE_BUILD_ENERGY_TESTS`, covers first-flush
+training with no explicit query/training set,
+small-corpus effective K, further immediate inserts,
+search and reopen, deferred graph release/reopen,
+shard rollover and safe merge rejection,
+and v4 .hyp round-trip plus v3 compatibility.
+The HIX regression additionally now tests codebook
+invalidation and refit after `UnifiedIndex::clear`.
+
+**Verification is pending for these new changes.**
+From an existing `build/` directory on the
+user's real Schmate checkout:
+
+```bash
+git pull
+cmake -S .. -B . -DSCHMATE_BUILD_ENERGY_TESTS=ON
+cmake --build . --target rabitq_centroid_ingest_test \
+  rabitq_centroid_hix_test rabitq_centroid_space_test rabitq_v1_test
+ctest -R '(rabitq_centroid_ingest|rabitq_centroid_hix|rabitq_centroid_space|rabitq_v1)' \
+  --output-on-failure
+```
+
+**After this passes:** improve startup-window sampling
+and crash/recovery guarantees, implement a validated
+codebook-aware atomic shard-merge workflow,
+then develop a **recall-constrained per-model/corpus
+RaBitQIndexTuner** (K, M, efConstruction and search
+budget), with true full-corpus FP32 oracle calibration
+and representative, held-out query coverage.
+This first-flush default is *not* a substitute for
+recall-constrained tuning or a production readiness
+claim; no GraphZero code was added.
