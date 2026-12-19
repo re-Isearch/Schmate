@@ -87,6 +87,11 @@ friend class ShardedIndex;
     void ensure_graph(bool for_insert, size_t capacity = 0);
     std::ofstream deferred_out;
     void add_or_defer(const float* vector, hnswlib::labeltype label);
+    // Merge-only: insert one existing chunk with its original FP32 embedding,
+    // preserving its SID/span/token coordinates without invoking the model.
+    // Called only by ShardedIndex on a fresh output namespace.
+    void append_preembedded(std::string_view chunk, const float* embedding,
+                            const OffsetEntry& source_entry);
     void replay_deferred();
     void drop_deferred();
 
