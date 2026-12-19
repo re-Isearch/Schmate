@@ -932,6 +932,17 @@ void UnifiedIndex::clear() {
      original_vectors_.clear();
 #endif
    }
+   if (bin_mode_ == OptBinMode::RABITQ_CENTROID) {
+       // A cleared corpus must not inherit its old fitted centroid codebook.
+       index_.reset();
+       space_.reset();
+       rabitq_centroid_count_ = 0;
+       quantizer_fitted_ = false;
+       pathname_.clear();
+       additions_since_flush_ = 0;
+       changes_since_save_ = 0;
+       return;
+   }
    create_index();
    additions_since_flush_ = 0;
    ++changes_since_save_;
