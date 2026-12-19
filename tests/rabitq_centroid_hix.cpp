@@ -82,6 +82,11 @@ int main() {
         const auto top = not_fitted.searchKnnCloserFirst(data[0].data(), 5);
         require(!top.empty() && top.front().second < 16,
                 "live learned-centroid HNSW did not retrieve correct cluster");
+        const auto packed = not_fitted.copy_packed_record(0);
+        require(packed.size() == not_fitted.get_data_size() && !packed.empty(),
+                "packed record must have the exact codec payload size");
+        reject([&] { (void)not_fitted.copy_packed_record(999); },
+               "missing packed record label was accepted");
         require(not_fitted.saveIndex(path), "cannot save learned-centroid HIX");
     }
 
@@ -95,6 +100,12 @@ int main() {
                 "cannot reopen persisted learned-centroid HIX");
         require(reopened.getCurrentElementCount() == data.size(),
                 "reloaded HIX lost indexed vectors");
+        const auto persisted_packed = reopened.copy_packed_record(0);
+        require(!persisted_packed.empty() &&
+                persisted_packed.size() == reopened.get_data_size(),
+                "reopened packed record has incorrect payload size");
+        reject([&] { (void)reopened.copy_packed_record(999); },
+               "reopened graph accepted missing packed record");
         reopened.setEf(60);
         const auto top = reopened.searchKnnCloserFirst(data[0].data(), 5);
         const auto other = reopened.searchKnnCloserFirst(data[16].data(), 5);
