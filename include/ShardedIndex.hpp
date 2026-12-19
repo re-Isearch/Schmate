@@ -6,6 +6,13 @@
 #include <memory>
 #include <mutex>
 
+// Both strategies write a NEW index namespace; neither rewrites source
+// shards or silently publishes a replacement of live .hix/.obn/.txt files.
+enum class ShardMergePath {
+    FastReuseFp32,      // Same embedding model; no inference, new HNSW/codebook
+    RebuildWithModel    // Reconstruct source text and run target embedder anew
+};
+
 class ShardedIndex {
     SBertGGML & embedder;
     hnswlib::HnswConfig & cfg;
@@ -89,6 +96,18 @@ std::cerr << "Setting OPAQUE POINTER to " << (long long) ptr << std::endl;
 
     bool merge(); // Merge all the way
     bool merge_last_two();
+    // Explicit, out-of-place merge/rebuild. FastReuseFp32 requires every
+    // participating source to retain its exact FP32 originals, and requires
+    // target_embedder to be the *same* embedder instance. This never copies
+    // unrelated RaBitQ centroid codes across separately trained codebooks.
+    // RebuildWithModel re-embeds reconstructed source text using a target
+    // embedder/config and can change dimensionality or quantization.
+    // The returned value is the new number of indexed vectors (which may
+    // differ on model change due to target-model re-chunking).
+    size_t export_merged(const std::string& output_basename,
+                         ShardMergePath path,
+                         SBertGGML& target_embedder,
+                         hnswlib::HnswConfig target_config);
 
     OffsetEntry get_offset_entry(size_t shard, size_t label);
 private:
