@@ -2249,3 +2249,127 @@ and representative, held-out query coverage.
 This first-flush default is *not* a substitute for
 recall-constrained tuning or a production readiness
 claim; no GraphZero code was added.
+
+
+### New two-path shard merge export: FP32 reuse or model rebuild
+
+**Author-directed architecture:** shard merge has two intentionally different
+purposes: **fast compaction without embedding-model inference**, and
+**full re-embedding/reindexing when the model (or its embedding dimension,
+preprocessing, or index codec) is changed**. Do not mix these responsibilities
+in one unqualified `merge()` operation.
+
+**New, not yet validated in the user's full Schmate/Mac build:**
+`ShardedIndex::export_merged(output_directory, path,
+target_embedder, target_config)`, with two explicit modes defined
+in `include/ShardedIndex.hpp`:
+
+| Path | Input | Work performed | Preflight limitation |
+| --- | --- | --- | --- |
+| `ShardMergePath::FastReuseFp32` | Each live chunk's **exact retained FP32 embedding**, source text and offsets | No embedding-model calls; trains a new shared CRP2 codebook on merged corpus if using RaBitQCentroid, re-encodes and builds a new HNSW graph | Exact FP32 originals must be retained for **every** live source vector, all shards must be checkpointed, same embedder instance, matching embedding dimension and metric |
+| `ShardMergePath::RebuildWithModel` | Reconstructed original text grouped by SID within each source shard | Calls the **target embedder**, permits new model identity/dimension/config and target-model re-chunking; builds one or more fresh HIX shards | Source must contain readable natural-language text, not solely serialized vector payloads; target model and config supplied explicitly |
+
+Both modes require the **standalone file-backed SentenceStore**,
+the source shards to have been flushed (no dirty or pending deferred
+vectors), and the caller to quiesce writes throughout export.
+External/backend-owned sentence stores and concurrent writer snapshots
+require separate contracts and are **not implemented**.
+
+**Why no raw-code splice for learned centroids:** two independent
+RaBitQCentroid shards can have equal K but *different FP32
+center vectors and therefore different stored sign-code semantics*.
+Even their M/ef settings may differ. Copying compact residual
+records into a newly unified HNSW while interpreting them using
+one of the source codebooks is incorrect. This first fast path
+therefore requires retained exact FP32 originals and trains a
+single new merged codebook without model inference. This may
+be more expensive than a future validated codebook-identical
+raw-copy optimization, but it does not claim one-bit codes
+are interchangeable across separate training runs.
+If originals are unavailable, fast mode **throws**;
+it does *not* silently run the model or approximate-decode
+the 1-bit payload.
+
+**Output and publication:** both strategies build in a
+**new sibling directory** named
+`<target-directory>.merge-staging`, containing
+`index.hix`, `index.obn`, `index.txt`,
+`index.hyp` (configuration v4, with target model name),
+and any `index_sN.*` resulting shards.
+After full save and a read-only reopen/count check, the
+staging **directory is atomically renamed** to the
+caller-specified **new output directory** on the
+same filesystem. Existing target or staging paths are
+rejected; failed exports remove only their own
+staging directory. This avoids overwriting or deleting
+source shard files and makes a separate validated
+generation available for later activation.
+It does **not** yet implement automatic activation or
+transactional in-place swapping of the currently
+live shard collection. A higher-level generation
+pointer/manifest should be introduced before
+replacing live shards in production.
+
+**Metadata and semantics:** fast mode copies all live
+chunks, per-chunk SID/span/token-range metadata and
+the true source FP32 embeddings through a new internal
+`BertIndex::append_preembedded` method. The method
+does not tokenize or infer, yet still trains the new
+target HNSW quantizer as needed. Model-rebuild mode
+reconstructs each SID's source text once **per source
+shard**, then lets the target model tokenize,
+embed and insert fresh chunks; the resulting vector
+count may change. Rebuilding source-only
+serialized-FP32-vector text is refused because the
+generic append API would otherwise bypass inference.
+Multi-field reuse of one SID and backend-specific
+document reconstruction need separate validation.
+
+**Why existing merges remain unchanged:** the original
+`merge_two_parallel` pushes to one vector from
+multiple worker tasks without synchronization, and
+both original `merge_two_parallel` and
+`merge_two_serial` write a merged HIX path
+without consistently promoting its sentence/offset
+files and live references. The new
+`export_merged` does **not** call either of those
+paths. Previous `merge()` and `merge_last_two()`
+still exist for legacy callers; learned-centroid
+use remains explicitly blocked there. Do not
+assume those existing in-place functions have
+been hardened by this change.
+
+**New focused optional CTest:** `shard_merge_paths_test`
+in `tests/shard_merge_paths.cpp` uses fake FP32
+model embeddings and a small source shard rollover
+to check: no model inference in the fast path,
+one new merged shard, HIX/OBN/TXT/HYP publication
+and reopen, source SID retention, full source HIX
+file-byte immutability, target-model/dimension
+change with fresh inference and reopen, rejecting
+existing destinations, rejecting fast model
+mismatches and refusing fast merge when FP32
+originals were not retained.
+
+**Verification gate** from the user's Schmate
+`build/` directory, with optional tests enabled:
+
+```bash
+git pull
+cmake -S .. -B . -DSCHMATE_BUILD_ENERGY_TESTS=ON
+cmake --build . --target shard_merge_paths_test \
+  rabitq_centroid_ingest_test rabitq_centroid_hix_test \
+  rabitq_centroid_space_test rabitq_v1_test
+ctest -R '(shard_merge_paths|rabitq_centroid_ingest|rabitq_centroid_hix|rabitq_centroid_space|rabitq_v1)' \
+  --output-on-failure
+```
+
+**Status:** only the prior three focused codec/HIX tests
+are confirmed on the user's Mac; the first-flush
+ingestion tests and **new shard merge test remain pending**.
+The high-level two-path architecture is now expressed
+in concrete, explicitly opt-in code but is **not
+a production merge guarantee** until tested with
+larger shards, deletes, concurrent activity,
+recovery, external sentence stores, and the
+recall-constrained RaBitQ tuning path.
