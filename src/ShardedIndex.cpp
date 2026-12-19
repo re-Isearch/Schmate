@@ -10,6 +10,7 @@
 #include <cmath>
 
 #include "Logger.hpp"
+#include "StringUtils.hpp" // detect source records that are already encoded vectors
 using namespace std;
 using namespace hnswlib;
 
@@ -398,6 +399,7 @@ size_t ShardedIndex::export_merged(
             std::max(target_config.max_elements, active + 16);
     }
     target_config.insertion_policy = InsertionPolicy::Deferred;
+    target_config.model_name = std::string(target_embedder.model_name());
 
     fs::create_directory(staging);
     const std::string staged_name = (staging / "index").string();
@@ -423,11 +425,25 @@ size_t ShardedIndex::export_merged(
                         if (text.empty())
                             throw std::runtime_error(
                                 "Cannot reconstruct source document for re-embedding");
+                        // The generic append API detects serialized FP32
+                        // vector text and bypasses inference. That must never
+                        // masquerade as an embedding-model migration.
+                        if (schmate_util::isEncodedFloat32Vector(
+                                text, embedder.n_embd) ||
+                            schmate_util::isBase64Float32Vector(
+                                text, embedder.n_embd) ||
+                            schmate_util::isFloatArrayVector(
+                                text, embedder.n_embd))
+                            throw std::runtime_error(
+                                "Cannot re-embed an encoded-vector-only source; "
+                                "original natural-language text is required");
                         result.append(text, e.sid, e.span);
                     }
                 });
             }
             result.flush();
+            if (!target_config.save_to_file((staging / "index.hyp").string()))
+                throw std::runtime_error("Cannot save rebuilt index configuration");
             for (size_t i = 0; i < result.shard_count(); ++i)
                 written += result.get_shard(i).size();
             if (!written || (fast && written != active))
