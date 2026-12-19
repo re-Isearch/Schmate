@@ -97,10 +97,11 @@ std::cerr << "Setting OPAQUE POINTER to " << (long long) ptr << std::endl;
 
     bool merge(); // Merge all the way
     bool merge_last_two();
-    // Explicit, out-of-place merge/rebuild. FastReuseFp32 requires every
-    // participating source to retain its exact FP32 originals, and requires
-    // target_embedder to be the *same* embedder instance. This never copies
-    // unrelated RaBitQ centroid codes across separately trained codebooks.
+    // Explicit, out-of-place merge/rebuild. FastReuseFp32 requires retained
+    // FP32 originals. FastReusePacked uses identical deterministic PASS codecs,
+    // does not require originals, and copies stored bytes without requantizing.
+    // Both require the *same* embedder instance; neither copies learned
+    // RaBitQ codebooks across independently fitted shards.
     // RebuildWithModel re-embeds reconstructed source text using a target
     // embedder/config and can change dimensionality or quantization.
     // The output is a NEW DIRECTORY containing index.hix, index.obn,
