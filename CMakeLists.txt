@@ -108,6 +108,13 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     add_executable(sentence_store_test tests/sentence_store.cpp)
     target_link_libraries(sentence_store_test PRIVATE sbert_core Threads::Threads)
     add_test(NAME sentence_store COMMAND sentence_store_test)
+    add_executable(shard_merge_paths_test tests/shard_merge_paths.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(shard_merge_paths_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME shard_merge_paths COMMAND shard_merge_paths_test)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/shard_merge_paths")
+    set_tests_properties(shard_merge_paths PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/shard_merge_paths")
     add_executable(rabitq_centroid_ingest_test tests/rabitq_centroid_ingest.cpp
                    src/StandaloneSentenceStore.cpp)
     target_link_libraries(rabitq_centroid_ingest_test PRIVATE sbert_core Threads::Threads)
