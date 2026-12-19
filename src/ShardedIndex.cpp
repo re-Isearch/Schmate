@@ -82,6 +82,13 @@ BertIndex & ShardedIndex::current_shard() {
     if (shards.empty()) throw runtime_error("No shards");
     auto &sh = shards.back();
     if (sh->label_count() >= cfg.max_elements) {
+        // A virgin learned-centroid shard can still consist entirely of
+        // deferred FP32 corpus embeddings. Fit and checkpoint its CRP2
+        // codebook before it stops being the active shard; otherwise a
+        // restart would not discover the shard (no HIX file exists yet).
+        if (cfg.mode() == OptBinMode::RABITQ_CENTROID &&
+            sh->pending_vectors() > 0)
+            sh->flush();
         add_shard(shards.size());
     }
     return *shards.back();
