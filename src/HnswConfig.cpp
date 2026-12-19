@@ -11,7 +11,7 @@ extern "C" {
 }
 #endif
 
-static const uint16_t config_version = 3;
+static const uint16_t config_version = 4;
 
 
 namespace hnswlib {
@@ -281,6 +281,16 @@ StorageType string_to_storage_type(const std::string& s)
             LOG_ERROR_S() << "max_tokens_per_chunk must be > 0";
             return false;
         }
+        if (specification.mode_ == OptBinMode::RABITQ_CENTROID) {
+            if (rabitq_centroid_k == 0 || rabitq_centroid_k > 1024 ||
+                rabitq_training_sample == 0 ||
+                rabitq_training_sample > 1048576 ||
+                rabitq_training_sample < rabitq_centroid_k) {
+                LOG_ERROR_S() << "RaBitQCentroid needs K 1..1024 and a corpus"
+                              << " training sample between K and 1048576";
+                return false;
+            }
+        }
         if (default_k == 0) {
             LOG_ERROR_S() << "default_k must be > 0";
             return false;
@@ -387,6 +397,9 @@ StorageType string_to_storage_type(const std::string& s)
         const uint8_t policy = static_cast<uint8_t>(insertion_policy);
         write_value(policy);
         write_value(cache_size);
+        // Config v4: appended fields; older v1/v2/v3 .hyp files keep defaults.
+        write_value(rabitq_centroid_k);
+        write_value(rabitq_training_sample);
     }
 
     void HnswConfig::load(std::ifstream& is) {
@@ -397,7 +410,7 @@ StorageType string_to_storage_type(const std::string& s)
         // Read version
         uint16_t version;
         read_value(version);
-        if (version != 1 && version != 2 && version != config_version) {
+        if (version != 1 && version != 2 && version != 3 && version != config_version) {
             throw std::runtime_error("Unsupported config version");
         }
         std::string serialized_spec = read_string(is);
@@ -465,6 +478,11 @@ StorageType string_to_storage_type(const std::string& s)
             read_value(cache_size);
             if (!is) throw std::runtime_error("Truncated configuration");
         }
+        if (version >= 4) {
+            read_value(rabitq_centroid_k);
+            read_value(rabitq_training_sample);
+            if (!is) throw std::runtime_error("Truncated RaBitQ centroid configuration");
+        }
 
         if (!validate()) {
             throw std::runtime_error("Loaded invalid configuration");
@@ -518,7 +536,9 @@ StorageType string_to_storage_type(const std::string& s)
             }
         OVERRIDE_IF_DIFFERENT(model_name);
         OVERRIDE_IF_DIFFERENT(insertion_policy);
-        OVERRIDE_IF_DIFFERENT(cache_size); 
+        OVERRIDE_IF_DIFFERENT(cache_size);
+        OVERRIDE_IF_DIFFERENT(rabitq_centroid_k);
+        OVERRIDE_IF_DIFFERENT(rabitq_training_sample); 
         OVERRIDE_IF_DIFFERENT(default_search_mode);
         OVERRIDE_IF_DIFFERENT(max_elements);
         OVERRIDE_IF_DIFFERENT(M);
@@ -659,6 +679,8 @@ StorageType string_to_storage_type(const std::string& s)
                 return true;
             }
             if (key == "cache_size") { cache_size = value == "auto" ? 0 : std::stoull(value); return true; }
+            if (key == "rabitq_centroid_k") { rabitq_centroid_k = std::stoull(value); return true; }
+            if (key == "rabitq_training_sample") { rabitq_training_sample = std::stoull(value); return true; }
             if (key == "max_elements") { max_elements = std::stoull(value); return true; }
             if (key == "M") { M = std::stoull(value); return true; }
             if (key == "ef_construction") { ef_construction = std::stoull(value); return true; }
@@ -755,6 +777,8 @@ StorageType string_to_storage_type(const std::string& s)
             }
         }
         if (key == "cache_size") return cache_size ? std::to_string(cache_size) : "auto";
+        if (key == "rabitq_centroid_k") return std::to_string(rabitq_centroid_k);
+        if (key == "rabitq_training_sample") return std::to_string(rabitq_training_sample);
         if (key == "max_elements") return std::to_string(max_elements);
         if (key == "M") return std::to_string(M);
         if (key == "ef_construction") return std::to_string(ef_construction);
