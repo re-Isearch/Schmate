@@ -304,6 +304,11 @@ bool ShardedIndex::merge()
 
 bool ShardedIndex::merge_last_two()
 {
+    const size_t n = shards.size();
+    if (n < 2) {
+        LOG_WARN_S() << "merge_last_two(): need at least 2 shards to merge.";
+        return false;
+    }
     // Merging changes the corpus distribution and must retrain/freeze a new
     // CRP2 codebook in one atomic checkpoint alongside rebuilt offsets and
     // graph. The existing shard merge file-swapping path is not yet validated
@@ -311,11 +316,6 @@ bool ShardedIndex::merge_last_two()
     if (cfg.mode() == OptBinMode::RABITQ_CENTROID)
         throw std::logic_error(
             "RaBitQCentroid shard merge requires a separately validated atomic rebuild");
-    const size_t n = shards.size();
-    if (n < 2) {
-        LOG_WARN_S() << "merge_last_two(): need at least 2 shards to merge.";
-        return false;
-    }
     size_t available_shards = discover_shards(base_name);
     if (n < available_shards) {
       LOG_ERROR_S() << "Another process already merged (" 
