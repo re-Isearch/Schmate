@@ -224,6 +224,31 @@ int main() {
         }, "fast merge accepted RaBitQ without FP32 originals");
         require(!fs::exists("must-not-exist"),
                 "rejected fast merge created output directory");
+
+        // A new embedding model can rebuild from old text and offsets even
+        // when NO old FP32 vector originals were retained.
+        MockEmbedder replacement(19, "replacement-without-old-vectors");
+        const size_t rebuilt_without_vectors = ShardedIndex::rebuild_stored(
+            "compressed-only", "rebuilt-without-fp32",
+            replacement, config(false));
+        require(rebuilt_without_vectors >= 2 && replacement.calls >= 2,
+                "model replacement incorrectly required old FP32 vector storage");
+    }
+
+    {
+        // Source documents with the same SID but independently restarted
+        // token ranges must not be silently concatenated as one field.
+        ShardedIndex ambiguous(first, without_fp32, "ambiguous");
+        ambiguous.append("left field alpha", 400);
+        ambiguous.append("right field beta", 400);
+        ambiguous.flush();
+        MockEmbedder destination(17, "ambiguous-target");
+        reject([&] {
+            ShardedIndex::rebuild_stored("ambiguous", "should-not-publish",
+                                          destination, config(false));
+        }, "model rebuild concatenated multiple independent fields under one SID");
+        require(!fs::exists("should-not-publish"),
+                "failed source reconstruction published a partial index");
     }
 
     fs::current_path(previous);
