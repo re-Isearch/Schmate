@@ -480,6 +480,10 @@ public:
   }
 
    void* get_raw_data(labeltype label) const;
+   // Owned, byte-exact quantized payload (not the surrounding HNSW row).
+   // Throws for missing/deleted labels; caller must validate codec identity
+   // before reinserting the bytes into another graph.
+   std::vector<uint8_t> copy_packed_record(labeltype label) const;
 
    inline size_t get_data_size() {
        if (space_) return space_->get_data_size();
