@@ -152,5 +152,20 @@ int main() {
         fs::remove(corrupt);
     }
 
+    {
+        // Clearing a corpus invalidates its old trained codebook. A subsequent
+        // new corpus must explicitly refit before adding any stored codes.
+        UnifiedIndex reset(meta);
+        reset.fit_centroid_rabitq(2, data);
+        reset.addPoint(data[0].data(), 0);
+        reset.clear();
+        reject([&] { reset.addPoint(data[0].data(), 0); },
+               "clear must invalidate learned-centroid codebook");
+        reset.fit_centroid_rabitq(1, data);
+        reset.addPoint(data[0].data(), 0);
+        require(reset.getCurrentElementCount() == 1,
+                "refit after explicit clear cannot build a fresh graph");
+    }
+
     fs::remove(path);
 }
