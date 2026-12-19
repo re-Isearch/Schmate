@@ -1384,11 +1384,27 @@ bool save_quantization_params(std::ofstream &out) const override{
     
     // Write quantization parameters based on mode
     if (qmode == QuantMode::BIN1) {
-        out.write(reinterpret_cast<const char*>(thresholds.data()), dim * sizeof(T));
+        if (bin_mode == OptBinMode::PASS) {
+            const std::vector<T> zeros(dim, T(0));
+            out.write(reinterpret_cast<const char*>(zeros.data()), dim * sizeof(T));
+        } else {
+            if (thresholds.size() != dim)
+                throw std::runtime_error("Cannot persist BIN1 without fitted thresholds");
+            out.write(reinterpret_cast<const char*>(thresholds.data()), dim * sizeof(T));
+        }
     } else if (qmode == QuantMode::INT158) {
-        out.write(reinterpret_cast<const char*>(ternary_threshold_low_.data()), dim * sizeof(T));
-        out.write(reinterpret_cast<const char*>(ternary_threshold_high_.data()), dim * sizeof(T));
-        out.write(reinterpret_cast<const char*>(ternary_scale_.data()), dim * sizeof(T));
+        if (bin_mode == OptBinMode::PASS) {
+            const std::vector<T> zeros(dim, T(0));
+            for (int n = 0; n < 3; ++n)
+                out.write(reinterpret_cast<const char*>(zeros.data()), dim * sizeof(T));
+        } else {
+            if (ternary_threshold_low_.size() != dim ||
+                ternary_threshold_high_.size() != dim || ternary_scale_.size() != dim)
+                throw std::runtime_error("Cannot persist INT158 without fitted thresholds");
+            out.write(reinterpret_cast<const char*>(ternary_threshold_low_.data()), dim * sizeof(T));
+            out.write(reinterpret_cast<const char*>(ternary_threshold_high_.data()), dim * sizeof(T));
+            out.write(reinterpret_cast<const char*>(ternary_scale_.data()), dim * sizeof(T));
+        }
     } else if (qmode == QuantMode::INT4 || qmode == QuantMode::INT8) {
         // PASS uses fixed signed integer scaling, not fitted per-axis
         // calibration. Keep the existing HIX layout (three dim-sized
