@@ -639,6 +639,29 @@ size_t ShardedIndex::export_merged(
             if (reopened_count != written)
                 throw std::runtime_error(
                     "Staged merged index did not survive full reopen");
+            if (packed_merge) {
+                if (verification.shard_count() != 1)
+                    throw std::runtime_error("Packed merge published more than one graph");
+                BertIndex& merged_shard = verification.get_shard(0);
+                size_t destination_label = 0;
+                for (auto& holder : shards) {
+                    BertIndex& source = *holder;
+                    source.offsets->for_each([&](size_t source_label, const OffsetEntry& e) {
+                        if (!e.is_valid() || e.file_end <= e.file_start) return;
+                        const auto stored = merged_shard.offsets->get(destination_label);
+                        if (stored.sid != e.sid || stored.span != e.span ||
+                            stored.start_tok != e.start_tok ||
+                            stored.end_tok != e.end_tok ||
+                            merged_shard.index->copy_packed_record(destination_label) !=
+                                source.index->copy_packed_record(source_label))
+                            throw std::runtime_error(
+                                "Packed merged record or source identity changed after reopen");
+                        ++destination_label;
+                    });
+                }
+                if (destination_label != written)
+                    throw std::runtime_error("Packed merge verification skipped records");
+            }
         }
         // Atomic directory publication (same-parent rename). No original
         // source HIX/.obn/.txt is moved or removed by either strategy.
