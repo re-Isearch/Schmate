@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <random>
 #include <cmath>
+#include <limits>
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
@@ -1368,6 +1369,37 @@ void BertIndex::set_adaptive_defer(bool defer) {
     if (!defer && deferred_count)
         flush();
     adaptive_defer = defer;
+}
+
+// Out-of-place fast shard merge: source text and offset coordinates are
+// already chunked and the FP32 corpus embedding is reusable for this *same*
+// model. No text inference is performed, but graph and per-index CRP2 are
+// regenerated from the complete merged FP32 sample.
+void BertIndex::append_preembedded(
+    std::string_view chunk, const float* embedding,
+    const OffsetEntry& source_entry) {
+    if (searchOnly || !sentences || !offsets)
+        throw std::logic_error("Cannot merge preembedded vectors into read-only index");
+    if (chunk.empty() || !embedding ||
+        source_entry.file_end <= source_entry.file_start)
+        throw std::invalid_argument("Invalid preembedded shard merge input");
+    for (size_t d = 0; d < embedder.n_embd; ++d)
+        if (!std::isfinite(embedding[d]))
+            throw std::invalid_argument("Nonfinite preembedded merge vector");
+    const auto label = allocate_label();
+    const int64_t start = sentences->append(chunk);
+    if (start < 0 ||
+        chunk.size() > static_cast<size_t>(std::numeric_limits<int64_t>::max() - start))
+        throw std::runtime_error("Cannot persist merged source chunk");
+    add_or_defer(embedding, static_cast<hnswlib::labeltype>(label));
+    OffsetEntry e = source_entry;
+    e.file_start = start;
+    e.file_end = start + static_cast<int64_t>(chunk.size());
+    offsets->set(label, e);
+    if (cfg.flush_offsets_each) offsets->flush(label);
+    ++dirty_count;
+    if (dirty_count >= cfg.flush_threshold && deferred_count == 0)
+        flush();
 }
 
 void BertIndex::add_or_defer(const float* vector, hnswlib::labeltype label) {
