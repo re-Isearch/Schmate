@@ -302,6 +302,11 @@ bool ShardedIndex::Exists(const string &name)
 
 bool ShardedIndex::merge()
 {
+    // Do not report a successful merge or enter the old file-swapping path
+    // before codebook-aware atomic rebuilding is implemented for CRP2.
+    if (cfg.mode() == OptBinMode::RABITQ_CENTROID && shards.size() >= 2)
+        throw std::logic_error(
+            "RaBitQCentroid shard merge requires a separately validated atomic rebuild");
    if (shards.size() < 2) return false;
     while (shards.size() > 2) {
       if (merge_last_two()) return false;
