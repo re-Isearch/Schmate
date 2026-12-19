@@ -17,12 +17,16 @@ enum class QuantMode {
 enum class OptBinMode : int {
     PASS=0, STANDARD=1, BETTER=2, CENTROID=3, ROTATIONAL=4,
     RABITQ=5,
-    RESIDUAL_BIN=6, RESIDUAL_BIN_EXTENDED=7
+    RESIDUAL_BIN=6, RESIDUAL_BIN_EXTENDED=7,
+    RABITQ_CENTROID=8  // learned-centroid RaBitQ, distinct CRP2 params
 };
 static_assert(static_cast<int>(OptBinMode::RABITQ) == 5,
               "HIX v4 RaBitQ mode ID must be stable");
 static_assert(static_cast<int>(OptBinMode::RESIDUAL_BIN) == 6,
               "HIX v4 residual-binary mode ID must be stable");
+
+static_assert(static_cast<int>(OptBinMode::RABITQ_CENTROID) == 8,
+              "HIX centroid RaBitQ mode ID must be stable");
 
 // hnswlib.h imports SpaceQuantized while this header is still being read.
 // Make the PASS decoder visible before that include cycle reaches its caller.
