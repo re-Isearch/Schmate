@@ -326,7 +326,9 @@ size_t ShardedIndex::rebuild_stored(
     if (!target_config.validate())
         throw std::invalid_argument("Invalid target model/index configuration");
 
-    const fs::path finished = fs::absolute(fs::path(output_directory)).lexically_normal();
+    fs::path finished = fs::absolute(fs::path(output_directory)).lexically_normal();
+    // Normalize "output/" and "output" to the same sibling staging target.
+    if (finished.filename().empty()) finished = finished.parent_path();
     fs::path staging = finished;
     staging += ".merge-staging";
     if (fs::exists(finished) || fs::exists(staging))
@@ -511,7 +513,9 @@ size_t ShardedIndex::export_merged(
         throw std::invalid_argument(
             "Fast shard merge must reuse the same embedding model and metric");
 
-    const fs::path finished = fs::absolute(fs::path(output_directory)).lexically_normal();
+    fs::path finished = fs::absolute(fs::path(output_directory)).lexically_normal();
+    // Normalize "output/" and "output" to the same sibling staging target.
+    if (finished.filename().empty()) finished = finished.parent_path();
     fs::path staging = finished;
     staging += ".merge-staging";
     if (fs::exists(finished) || fs::exists(staging))
