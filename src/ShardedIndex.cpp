@@ -356,9 +356,9 @@ size_t ShardedIndex::export_merged(
     size_t active = 0;
     for (auto& holder : shards) {
         BertIndex& source = *holder;
-        if (source.pending_vectors())
+        if (source.pending_vectors() || source.dirty_count)
             throw std::runtime_error(
-                "Flush source deferred vectors before exporting a shard merge");
+                "Flush and checkpoint every source shard before merge export");
         if (!source.sentences || source.sentences->backend_id() != "file")
             throw std::runtime_error(
                 "Shard merge export requires a standalone file sentence store");
