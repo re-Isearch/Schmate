@@ -86,9 +86,13 @@ BertIndex & ShardedIndex::current_shard() {
         // deferred FP32 corpus embeddings. Fit and checkpoint its CRP2
         // codebook before it stops being the active shard; otherwise a
         // restart would not discover the shard (no HIX file exists yet).
-        if (cfg.mode() == OptBinMode::RABITQ_CENTROID &&
-            sh->pending_vectors() > 0)
-            sh->flush();
+        if (cfg.mode() == OptBinMode::RABITQ_CENTROID) {
+            if (sh->pending_vectors() > 0) sh->flush();
+            if (sh->pending_vectors() != 0 ||
+                !UnifiedIndex::index_available(sh->index_path))
+                throw std::runtime_error(
+                    "Cannot roll over RaBitQ centroid shard without persisted HIX");
+        }
         add_shard(shards.size());
     }
     return *shards.back();
