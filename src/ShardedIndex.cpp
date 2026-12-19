@@ -411,6 +411,19 @@ size_t ShardedIndex::rebuild_stored(
                 });
 
                 for (auto& doc : docs) {
+                    // A SID should describe one logical source. Multiple
+                    // independent fields can also share an SID in some
+                    // backends, but this standalone reconstruction cannot
+                    // infer those boundaries. Reject ambiguous spans/token
+                    // starts instead of concatenating unrelated fields.
+                    std::unordered_set<uint32_t> seen_token_starts;
+                    for (const auto& part : doc.chunks) {
+                        if (part.span != doc.span ||
+                            !seen_token_starts.insert(part.start_tok).second)
+                            throw std::runtime_error(
+                                "Ambiguous multiple source fields share a SID; "
+                                "cannot safely re-embed as one document");
+                    }
                     auto text = store.get_source(doc.sid, doc.chunks);
                     if (text.empty())
                         throw std::runtime_error(
