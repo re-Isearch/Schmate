@@ -11,6 +11,8 @@
 
 #include "Logger.hpp"
 #include "StringUtils.hpp" // detect source records that are already encoded vectors
+#include "SentenceStore.hpp" // source-only rebuild from standalone text files
+#include <unordered_map>
 using namespace std;
 using namespace hnswlib;
 
@@ -309,6 +311,146 @@ bool ShardedIndex::Exists(const string &name)
 
 #include <future>
 #include <thread>
+
+// Rebuild from source *files*, not from a source model instance. This is the
+// intended path when a checkpoint is being retired: we only require old
+// standalone HIX headers, offset files and the original source text.
+// No old HNSW graph or old embedding weights are opened or executed.
+size_t ShardedIndex::rebuild_stored(
+    const std::string& source_shard_basename,
+    const std::string& output_directory,
+    SBertGGML& target_embedder, HnswConfig target_config) {
+    namespace fs = std::filesystem;
+    if (source_shard_basename.empty() || output_directory.empty())
+        throw std::invalid_argument("Source shard name and new output directory required");
+    if (!target_config.validate())
+        throw std::invalid_argument("Invalid target model/index configuration");
+
+    const fs::path finished = fs::absolute(fs::path(output_directory)).lexically_normal();
+    fs::path staging = finished;
+    staging += ".merge-staging";
+    if (fs::exists(finished) || fs::exists(staging))
+        throw std::runtime_error("Rebuild output or staging directory already exists");
+    if (!fs::is_directory(finished.parent_path()))
+        throw std::runtime_error("Model rebuild output parent directory does not exist");
+
+    struct SourceFiles {
+        std::string prefix;
+        size_t dimension = 0;
+    };
+    std::vector<SourceFiles> sources;
+    std::string source_model_identity;
+    size_t live_entries = 0;
+    // The usual root shard is source_base, then source_base_s1, _s2, ...
+    // Validate *all* source filenames/metadata before creating any output.
+    for (size_t shard = 0;; ++shard) {
+        const std::string prefix =
+            source_shard_basename + (shard ? "_s" + std::to_string(shard) : "");
+        const std::string hix = prefix + IndexFileExtensions::hnsw;
+        const std::string offsets_path = prefix + IndexFileExtensions::offsets;
+        const std::string sentences_path = prefix + IndexFileExtensions::sentences;
+        if (!fs::is_regular_file(hix)) {
+            if (shard == 0)
+                throw std::runtime_error("No saved source HIX at given base path");
+            break;
+        }
+        if (!fs::is_regular_file(offsets_path) ||
+            !fs::is_regular_file(sentences_path))
+            throw std::runtime_error("Source shard lacks persisted text or offsets");
+
+        std::ifstream input(hix, std::ios::binary);
+        UnifiedIndexMeta meta;
+        if (!meta.load(input))
+            throw std::runtime_error("Cannot read source HIX metadata");
+        const auto model_id = meta.identifier();
+        if (shard == 0) source_model_identity = model_id;
+        else if (model_id != source_model_identity)
+            throw std::runtime_error("Source shard collection mixes model identities");
+
+        OffsetFile offset_file(offsets_path, 1, true); // read-only, real size in header
+        offset_file.for_each([&](size_t, const OffsetEntry& e) {
+            if (e.is_valid() && e.file_end > e.file_start) ++live_entries;
+        });
+        sources.push_back({prefix, meta.dim_});
+        if (shard == std::numeric_limits<size_t>::max())
+            throw std::length_error("Source shard count overflow");
+    }
+    if (!live_entries) throw std::runtime_error("No live source documents to rebuild");
+
+    target_config.insertion_policy = InsertionPolicy::Deferred;
+    target_config.model_name = std::string(target_embedder.model_name());
+    fs::create_directory(staging);
+    const std::string staged_name = (staging / "index").string();
+    size_t written = 0;
+    try {
+        {
+            ShardedIndex result(target_embedder, target_config, staged_name,
+                                false, nullptr, InsertionPolicy::Deferred);
+            for (const auto& source : sources) {
+                FileSentenceStore store(source.prefix + IndexFileExtensions::sentences,
+                                        StoreOpenMode::ReadOnly);
+                OffsetFile offset_file(source.prefix + IndexFileExtensions::offsets,
+                                       1, true);
+
+                // Re-chunk logical source documents for the TARGET model:
+                // each SID in this standalone source shard corresponds to one
+                // source document with potentially several old vector chunks.
+                struct Document {
+                    int64_t sid = 0;
+                    uint32_t span = 0;
+                    std::vector<OffsetEntry> chunks;
+                };
+                std::vector<Document> docs;
+                std::unordered_map<int64_t, size_t> by_sid;
+                offset_file.for_each([&](size_t, const OffsetEntry& e) {
+                    if (!e.is_valid() || e.file_end <= e.file_start) return;
+                    auto [it, created] = by_sid.emplace(e.sid, docs.size());
+                    if (created) docs.push_back({e.sid, e.span, {}});
+                    docs[it->second].chunks.push_back(e);
+                });
+
+                for (auto& doc : docs) {
+                    auto text = store.get_source(doc.sid, doc.chunks);
+                    if (text.empty())
+                        throw std::runtime_error(
+                            "Cannot reconstruct text for model-change rebuild");
+                    // The generic append() recognizes and passes through
+                    // serialized FP32 vectors; those are not original text.
+                    if (schmate_util::isEncodedFloat32Vector(text, source.dimension) ||
+                        schmate_util::isBase64Float32Vector(text, source.dimension) ||
+                        schmate_util::isFloatArrayVector(text, source.dimension))
+                        throw std::runtime_error(
+                            "Cannot migrate vector-only source without natural-language text");
+                    result.append(text, doc.sid, doc.span);
+                }
+            }
+            result.flush();
+            if (!target_config.save_to_file((staging / "index.hyp").string()))
+                throw std::runtime_error("Cannot save target model configuration");
+            for (size_t i = 0; i < result.shard_count(); ++i)
+                written += result.get_shard(i).size();
+            if (!written)
+                throw std::runtime_error("Model rebuild emitted no indexed vectors");
+        }
+        {
+            ShardedIndex verification(target_embedder, target_config,
+                                      staged_name, true, nullptr,
+                                      InsertionPolicy::Immediate);
+            size_t reopened_count = 0;
+            for (size_t i = 0; i < verification.shard_count(); ++i)
+                reopened_count += verification.get_shard(i).size();
+            if (reopened_count != written)
+                throw std::runtime_error(
+                    "Model rebuild failed full HIX/text/offset reopen");
+        }
+        fs::rename(staging, finished);
+        return written;
+    } catch (...) {
+        std::error_code cleanup_error;
+        fs::remove_all(staging, cleanup_error);
+        throw;
+    }
+}
 
 // An explicit two-path export is separate from the legacy destructive
 // merge_last_two() implementation. It writes one new index namespace inside
