@@ -380,8 +380,7 @@ size_t ShardedIndex::rebuild_stored(
     }
     if (!live_entries) throw std::runtime_error("No live source documents to rebuild");
 
-    target_config.insertion_policy = packed_merge ? InsertionPolicy::Immediate
-                                                   : InsertionPolicy::Deferred;
+    target_config.insertion_policy = InsertionPolicy::Deferred;
     target_config.model_name = std::string(target_embedder.model_name());
     if (!fs::create_directory(staging))
         throw std::runtime_error("Cannot claim unique shard merge staging directory");
@@ -390,8 +389,7 @@ size_t ShardedIndex::rebuild_stored(
     try {
         {
             ShardedIndex result(target_embedder, target_config, staged_name,
-                                false, nullptr, packed_merge ? InsertionPolicy::Immediate
-                                                             : InsertionPolicy::Deferred);
+                                false, nullptr, InsertionPolicy::Deferred);
             for (const auto& source : sources) {
                 FileSentenceStore store(source.prefix + IndexFileExtensions::sentences,
                                         StoreOpenMode::ReadOnly);
@@ -534,7 +532,10 @@ size_t ShardedIndex::export_merged(
         throw std::invalid_argument("Packed export requires deterministic PASS codec");
     if (packed_merge && target_config.enable_rescoring())
         throw std::invalid_argument("Packed export cannot populate FP32 rescoring storage");
-    const UnifiedIndexMeta target_meta(target_embedder.embedding_dim(), target_config);
+    HnswConfig target_signature_config = target_config;
+    target_signature_config.model_name = std::string(target_embedder.model_name());
+    UnifiedIndexMeta target_meta(target_embedder.embedding_dim(), target_signature_config);
+    target_meta.normalize_ = target_config.metric() == Metric::Cosine;
 
     // Preflight EVERYTHING before touching the destination. The source must
     // have a saved graph and a local byte-addressable sentence store. A
@@ -592,7 +593,8 @@ size_t ShardedIndex::export_merged(
         throw std::length_error("Merged index capacity overflow");
     target_config.max_elements =
         std::max(target_config.max_elements, active + 16);
-    target_config.insertion_policy = InsertionPolicy::Deferred;
+    target_config.insertion_policy = packed_merge ? InsertionPolicy::Immediate
+                                                   : InsertionPolicy::Deferred;
     target_config.model_name = std::string(target_embedder.model_name());
 
     if (!fs::create_directory(staging))
@@ -602,7 +604,8 @@ size_t ShardedIndex::export_merged(
     try {
         {
             ShardedIndex result(target_embedder, target_config, staged_name,
-                                false, nullptr, InsertionPolicy::Deferred);
+                                false, nullptr, packed_merge ? InsertionPolicy::Immediate
+                                                             : InsertionPolicy::Deferred);
             for (auto& holder : shards) {
                 BertIndex& source = *holder;
                 source.offsets->for_each([&](size_t label, const OffsetEntry& e) {
