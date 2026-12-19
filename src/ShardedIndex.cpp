@@ -471,13 +471,25 @@ size_t ShardedIndex::export_merged(
         throw std::invalid_argument("Unknown shard merge path");
     if (output_directory.empty() || shards.empty())
         throw std::invalid_argument("Shard merge requires an output directory and source");
+    if (path == ShardMergePath::RebuildWithModel) {
+        for (const auto& source : shards)
+            if (source->pending_vectors() || source->dirty_count)
+                throw std::runtime_error(
+                    "Flush and checkpoint source shards before model rebuild");
+        const std::string hix_path = shards.front()->index_path;
+        const std::string extension = IndexFileExtensions::hnsw;
+        if (hix_path.size() < extension.size() ||
+            hix_path.compare(hix_path.size() - extension.size(),
+                             extension.size(), extension) != 0)
+            throw std::runtime_error("Cannot determine old source shard base path");
+        return rebuild_stored(hix_path.substr(0, hix_path.size() - extension.size()),
+                              output_directory, target_embedder, target_config);
+    }
     if (!target_config.validate())
         throw std::invalid_argument("Invalid target shard merge configuration");
-    const bool fast = path == ShardMergePath::FastReuseFp32;
-    if (fast &&
-        (&target_embedder != &embedder ||
-         target_embedder.embedding_dim() != embedder.embedding_dim() ||
-         target_config.metric() != cfg.metric()))
+    if (&target_embedder != &embedder ||
+        target_embedder.embedding_dim() != embedder.embedding_dim() ||
+        target_config.metric() != cfg.metric())
         throw std::invalid_argument(
             "Fast shard merge must reuse the same embedding model and metric");
 
@@ -507,7 +519,7 @@ size_t ShardedIndex::export_merged(
         source.ensure_graph(false);
         if (!source.graph_resident() || !source.index)
             throw std::runtime_error("Source shard graph cannot be read");
-        if (fast && !source.index->is_rescoring_enabled())
+        if (!source.index->is_rescoring_enabled())
             throw std::runtime_error(
                 "Fast shard merge requires retained original FP32 vectors; "
                 "use RebuildWithModel otherwise");
@@ -515,14 +527,12 @@ size_t ShardedIndex::export_merged(
             if (!e.is_valid() || e.file_end <= e.file_start) return;
             if (source.get_text_by_label(label).empty())
                 throw std::runtime_error("Shard merge source text is unreadable");
-            if (fast) {
-                const float* original = source.index->getOriginalVector(label);
-                if (!original)
-                    throw std::runtime_error("Missing FP32 original for fast shard merge");
-                for (size_t d = 0; d < embedder.embedding_dim(); ++d)
-                    if (!std::isfinite(original[d]))
-                        throw std::runtime_error("Nonfinite original in fast shard merge");
-            }
+            const float* original = source.index->getOriginalVector(label);
+            if (!original)
+                throw std::runtime_error("Missing FP32 original for fast shard merge");
+            for (size_t d = 0; d < embedder.embedding_dim(); ++d)
+                if (!std::isfinite(original[d]))
+                    throw std::runtime_error("Nonfinite original in fast shard merge");
             if (active == std::numeric_limits<size_t>::max())
                 throw std::length_error("Shard merge population overflow");
             ++active;
@@ -531,15 +541,11 @@ size_t ShardedIndex::export_merged(
     if (active == 0)
         throw std::runtime_error("No live source vectors to merge");
 
-    // The FP32-reuse path preserves every chunk, so one destination HIX
-    // can hold the entire population. The model-rebuild path may re-chunk
-    // source documents, so it can produce more than one output shard.
-    if (fast) {
-        if (active > std::numeric_limits<size_t>::max() - 16)
-            throw std::length_error("Merged index capacity overflow");
-        target_config.max_elements =
-            std::max(target_config.max_elements, active + 16);
-    }
+    // Fast reuse preserves every chunk and produces one destination shard.
+    if (active > std::numeric_limits<size_t>::max() - 16)
+        throw std::length_error("Merged index capacity overflow");
+    target_config.max_elements =
+        std::max(target_config.max_elements, active + 16);
     target_config.insertion_policy = InsertionPolicy::Deferred;
     target_config.model_name = std::string(target_embedder.model_name());
 
@@ -552,35 +558,11 @@ size_t ShardedIndex::export_merged(
                                 false, nullptr, InsertionPolicy::Deferred);
             for (auto& holder : shards) {
                 BertIndex& source = *holder;
-                // Rebuild by original logical source, not by old embedding
-                // chunks. The target model owns the new chunking and vectors.
-                std::unordered_set<int64_t> seen_sids;
                 source.offsets->for_each([&](size_t label, const OffsetEntry& e) {
                     if (!e.is_valid() || e.file_end <= e.file_start) return;
-                    if (fast) {
-                        auto text = source.get_text_by_label(label);
-                        const float* vector = source.index->getOriginalVector(label);
-                        result.current_shard().append_preembedded(
-                            text, vector, e);
-                    } else if (seen_sids.insert(e.sid).second) {
-                        auto text = source.reconstruct_sentence(e.sid);
-                        if (text.empty())
-                            throw std::runtime_error(
-                                "Cannot reconstruct source document for re-embedding");
-                        // The generic append API detects serialized FP32
-                        // vector text and bypasses inference. That must never
-                        // masquerade as an embedding-model migration.
-                        if (schmate_util::isEncodedFloat32Vector(
-                                text, embedder.n_embd) ||
-                            schmate_util::isBase64Float32Vector(
-                                text, embedder.n_embd) ||
-                            schmate_util::isFloatArrayVector(
-                                text, embedder.n_embd))
-                            throw std::runtime_error(
-                                "Cannot re-embed an encoded-vector-only source; "
-                                "original natural-language text is required");
-                        result.append(text, e.sid, e.span);
-                    }
+                    auto text = source.get_text_by_label(label);
+                    const float* vector = source.index->getOriginalVector(label);
+                    result.current_shard().append_preembedded(text, vector, e);
                 });
             }
             result.flush();
@@ -588,7 +570,7 @@ size_t ShardedIndex::export_merged(
                 throw std::runtime_error("Cannot save rebuilt index configuration");
             for (size_t i = 0; i < result.shard_count(); ++i)
                 written += result.get_shard(i).size();
-            if (!written || (fast && written != active))
+            if (!written || written != active)
                 throw std::runtime_error(
                     "Staged merge lost vectors while rebuilding the graph");
         }  // Close the text store, mmapped offsets, HIX and tuner state.
