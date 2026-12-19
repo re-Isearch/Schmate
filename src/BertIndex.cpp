@@ -1402,6 +1402,38 @@ void BertIndex::append_preembedded(
         flush();
 }
 
+// Out-of-place packed shard compaction: no embedding inference and no
+// encode/decode/quantize pass. Source codec compatibility is checked by
+// UnifiedIndex before insertion into the destination graph.
+void BertIndex::append_packed(
+    std::string_view chunk, const hnswlib::UnifiedIndex& source,
+    hnswlib::labeltype source_label, const OffsetEntry& source_entry) {
+    if (searchOnly || !sentences || !offsets || deferred_count ||
+        insertion_policy != InsertionPolicy::Immediate)
+        throw std::logic_error("Packed merge requires a writable immediate destination");
+    if (chunk.empty() || source_entry.file_end <= source_entry.file_start)
+        throw std::invalid_argument("Invalid packed shard merge input");
+    // Perform compatibility and source-label validation before writing text.
+    if (!(index->get_meta() == source.get_meta()) ||
+        source.copy_packed_record(source_label).empty())
+        throw std::invalid_argument("Incompatible or missing packed shard record");
+    ensure_graph(true, cfg.max_elements);
+    const auto label = allocate_label();
+    const int64_t start = sentences->append(chunk);
+    if (start < 0 ||
+        chunk.size() > static_cast<size_t>(std::numeric_limits<int64_t>::max() - start))
+        throw std::runtime_error("Cannot persist merged packed source chunk");
+    index->add_compatible_packed_record(source, source_label,
+                                        static_cast<hnswlib::labeltype>(label));
+    OffsetEntry e = source_entry;
+    e.file_start = start;
+    e.file_end = start + static_cast<int64_t>(chunk.size());
+    offsets->set(label, e);
+    if (cfg.flush_offsets_each) offsets->flush(label);
+    ++dirty_count;
+    if (dirty_count >= cfg.flush_threshold) flush();
+}
+
 void BertIndex::add_or_defer(const float* vector, hnswlib::labeltype label) {
     // Even Immediate insertion must stage its FIRST learned-centroid corpus.
     // Inserting directly before codebook fit would produce incompatible codes.
