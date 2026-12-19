@@ -102,9 +102,12 @@ std::cerr << "Setting OPAQUE POINTER to " << (long long) ptr << std::endl;
     // unrelated RaBitQ centroid codes across separately trained codebooks.
     // RebuildWithModel re-embeds reconstructed source text using a target
     // embedder/config and can change dimensionality or quantization.
+    // The output is a NEW DIRECTORY containing index.hix, index.obn,
+    // index.txt (and additional index_sN shards if the new model re-chunks).
+    // A same-parent staging directory is atomically renamed after validation.
     // The returned value is the new number of indexed vectors (which may
     // differ on model change due to target-model re-chunking).
-    size_t export_merged(const std::string& output_basename,
+    size_t export_merged(const std::string& output_directory,
                          ShardMergePath path,
                          SBertGGML& target_embedder,
                          hnswlib::HnswConfig target_config);
