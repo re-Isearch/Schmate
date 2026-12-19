@@ -379,7 +379,8 @@ size_t ShardedIndex::rebuild_stored(
 
     target_config.insertion_policy = InsertionPolicy::Deferred;
     target_config.model_name = std::string(target_embedder.model_name());
-    fs::create_directory(staging);
+    if (!fs::create_directory(staging))
+        throw std::runtime_error("Cannot claim unique shard merge staging directory");
     const std::string staged_name = (staging / "index").string();
     size_t written = 0;
     try {
@@ -443,6 +444,10 @@ size_t ShardedIndex::rebuild_stored(
                 throw std::runtime_error(
                     "Model rebuild failed full HIX/text/offset reopen");
         }
+        // Prevent deliberately overwriting a directory created meanwhile.
+        // A cross-process no-replace publication primitive remains future work.
+        if (fs::exists(finished))
+            throw std::runtime_error("Merge destination appeared during staging");
         fs::rename(staging, finished);
         return written;
     } catch (...) {
@@ -549,7 +554,8 @@ size_t ShardedIndex::export_merged(
     target_config.insertion_policy = InsertionPolicy::Deferred;
     target_config.model_name = std::string(target_embedder.model_name());
 
-    fs::create_directory(staging);
+    if (!fs::create_directory(staging))
+        throw std::runtime_error("Cannot claim unique shard merge staging directory");
     const std::string staged_name = (staging / "index").string();
     size_t written = 0;
     try {
@@ -587,6 +593,10 @@ size_t ShardedIndex::export_merged(
         }
         // Atomic directory publication (same-parent rename). No original
         // source HIX/.obn/.txt is moved or removed by either strategy.
+        // Prevent deliberately overwriting a directory created meanwhile.
+        // A cross-process no-replace publication primitive remains future work.
+        if (fs::exists(finished))
+            throw std::runtime_error("Merge destination appeared during staging");
         fs::rename(staging, finished);
         return written;
     } catch (...) {
