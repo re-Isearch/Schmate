@@ -380,7 +380,8 @@ size_t ShardedIndex::rebuild_stored(
     }
     if (!live_entries) throw std::runtime_error("No live source documents to rebuild");
 
-    target_config.insertion_policy = InsertionPolicy::Deferred;
+    target_config.insertion_policy = packed_merge ? InsertionPolicy::Immediate
+                                                   : InsertionPolicy::Deferred;
     target_config.model_name = std::string(target_embedder.model_name());
     if (!fs::create_directory(staging))
         throw std::runtime_error("Cannot claim unique shard merge staging directory");
@@ -389,7 +390,8 @@ size_t ShardedIndex::rebuild_stored(
     try {
         {
             ShardedIndex result(target_embedder, target_config, staged_name,
-                                false, nullptr, InsertionPolicy::Deferred);
+                                false, nullptr, packed_merge ? InsertionPolicy::Immediate
+                                                             : InsertionPolicy::Deferred);
             for (const auto& source : sources) {
                 FileSentenceStore store(source.prefix + IndexFileExtensions::sentences,
                                         StoreOpenMode::ReadOnly);
@@ -488,6 +490,7 @@ size_t ShardedIndex::export_merged(
     SBertGGML& target_embedder, HnswConfig target_config) {
     namespace fs = std::filesystem;
     if (path != ShardMergePath::FastReuseFp32 &&
+        path != ShardMergePath::FastReusePacked &&
         path != ShardMergePath::RebuildWithModel)
         throw std::invalid_argument("Unknown shard merge path");
     if (output_directory.empty() || shards.empty())
@@ -526,6 +529,13 @@ size_t ShardedIndex::export_merged(
     if (!fs::is_directory(parent))
         throw std::runtime_error("Merge output parent directory does not exist");
 
+    const bool packed_merge = path == ShardMergePath::FastReusePacked;
+    if (packed_merge && target_config.mode() != OptBinMode::PASS)
+        throw std::invalid_argument("Packed export requires deterministic PASS codec");
+    if (packed_merge && target_config.enable_rescoring())
+        throw std::invalid_argument("Packed export cannot populate FP32 rescoring storage");
+    const UnifiedIndexMeta target_meta(target_embedder.embedding_dim(), target_config);
+
     // Preflight EVERYTHING before touching the destination. The source must
     // have a saved graph and a local byte-addressable sentence store. A
     // backend-specific external store needs its own snapshot/rebuild protocol.
@@ -542,20 +552,33 @@ size_t ShardedIndex::export_merged(
         source.ensure_graph(false);
         if (!source.graph_resident() || !source.index)
             throw std::runtime_error("Source shard graph cannot be read");
-        if (!source.index->is_rescoring_enabled())
+        if (packed_merge) {
+            if (!(source.index->get_meta() == target_meta) ||
+                !source.index->is_quantized() ||
+                source.index->get_meta().bin_mode_ != OptBinMode::PASS ||
+                source.index->is_rescoring_enabled())
+                throw std::runtime_error(
+                    "Packed merge requires matching PASS codec metadata without FP32 rescoring");
+        } else if (!source.index->is_rescoring_enabled()) {
             throw std::runtime_error(
                 "Fast shard merge requires retained original FP32 vectors; "
                 "use RebuildWithModel otherwise");
+        }
         source.offsets->for_each([&](size_t label, const OffsetEntry& e) {
             if (!e.is_valid() || e.file_end <= e.file_start) return;
             if (source.get_text_by_label(label).empty())
                 throw std::runtime_error("Shard merge source text is unreadable");
-            const float* original = source.index->getOriginalVector(label);
-            if (!original)
-                throw std::runtime_error("Missing FP32 original for fast shard merge");
-            for (size_t d = 0; d < embedder.embedding_dim(); ++d)
-                if (!std::isfinite(original[d]))
-                    throw std::runtime_error("Nonfinite original in fast shard merge");
+            if (packed_merge) {
+                if (source.index->copy_packed_record(label).empty())
+                    throw std::runtime_error("Missing packed source vector");
+            } else {
+                const float* original = source.index->getOriginalVector(label);
+                if (!original)
+                    throw std::runtime_error("Missing FP32 original for fast shard merge");
+                for (size_t d = 0; d < embedder.embedding_dim(); ++d)
+                    if (!std::isfinite(original[d]))
+                        throw std::runtime_error("Nonfinite original in fast shard merge");
+            }
             if (active == std::numeric_limits<size_t>::max())
                 throw std::length_error("Shard merge population overflow");
             ++active;
@@ -585,8 +608,13 @@ size_t ShardedIndex::export_merged(
                 source.offsets->for_each([&](size_t label, const OffsetEntry& e) {
                     if (!e.is_valid() || e.file_end <= e.file_start) return;
                     auto text = source.get_text_by_label(label);
-                    const float* vector = source.index->getOriginalVector(label);
-                    result.current_shard().append_preembedded(text, vector, e);
+                    if (packed_merge) {
+                        result.current_shard().append_packed(
+                            text, *source.index, static_cast<hnswlib::labeltype>(label), e);
+                    } else {
+                        const float* vector = source.index->getOriginalVector(label);
+                        result.current_shard().append_preembedded(text, vector, e);
+                    }
                 });
             }
             result.flush();
