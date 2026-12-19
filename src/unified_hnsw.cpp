@@ -1343,6 +1343,24 @@ void UnifiedIndex::printStats() const {
 
 
 
+// Return only the bytes consumed by the Space distance function, never the
+// level-0 links or external label stored alongside them. The owned copy
+// survives changes to the source graph's allocation or residency.
+std::vector<uint8_t> UnifiedIndex::copy_packed_record(labeltype label) const {
+    if (!index_ || !space_)
+        throw std::logic_error("Cannot copy packed record without a resident graph");
+    std::lock_guard<std::mutex> lock(index_->label_lookup_lock);
+    const auto it = index_->label_lookup_.find(label);
+    if (it == index_->label_lookup_.end() || index_->isMarkedDeleted(it->second))
+        throw std::out_of_range("Packed record label is missing or deleted");
+    const size_t bytes = space_->get_data_size();
+    if (bytes == 0 || bytes != index_->data_size_)
+        throw std::runtime_error("Packed record length does not match HNSW storage");
+    const auto* payload = reinterpret_cast<const uint8_t*>(
+        index_->getDataByInternalId(it->second));
+    return std::vector<uint8_t>(payload, payload + bytes);
+}
+
 void* UnifiedIndex::get_raw_data(labeltype label) const {
     if (!index_) return nullptr;
 
