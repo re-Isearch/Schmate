@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <utility>
 #include <unistd.h>
 
 using namespace hnswlib;
@@ -121,8 +122,9 @@ int main() {
                 "fast merge unexpectedly ran embedding model");
         require(fs::is_regular_file("merged-fast/index.hix") &&
                 fs::is_regular_file("merged-fast/index.obn") &&
-                fs::is_regular_file("merged-fast/index.txt"),
-                "fast merge output is missing one of its HIX/offset/text files");
+                fs::is_regular_file("merged-fast/index.txt") &&
+                fs::is_regular_file("merged-fast/index.hyp"),
+                "fast merge output is missing index, source, offsets, or config");
         require(!fs::exists("merged-fast.merge-staging"),
                 "fast merge left unpublished staging directory");
         {
@@ -146,6 +148,11 @@ int main() {
             newer, target_cfg);
         require(newer.calls > 0,
                 "model rebuild did not run the target embedding model");
+        HnswConfig restored_target;
+        require(restored_target.load_from_file("merged-rebuilt/index.hyp"),
+                "rebuilt index did not persist target configuration");
+        require(restored_target.model_name == std::string(newer.model_name()),
+                "rebuilt index config did not record target model identity");
         require(rebuilt >= 3, "model rebuild lost source documents");
         {
             ShardedIndex merged(newer, target_cfg,
