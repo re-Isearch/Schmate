@@ -2373,3 +2373,74 @@ a production merge guarantee** until tested with
 larger shards, deletes, concurrent activity,
 recovery, external sentence stores, and the
 recall-constrained RaBitQ tuning path.
+
+
+### Source-only model migration: no old embedding weights required
+
+**Important follow-up refinement** to the two-path merge implementation:
+model replacement should work when the *previous embedding
+checkpoint is unavailable or retired*, not merely when an
+old `ShardedIndex` object is still live.
+
+A new **static API**,
+`ShardedIndex::rebuild_stored(source_shard_basename,
+output_directory, target_embedder, target_config)`,
+provides that route for **standalone file-backed**
+source shards. It discovers `source.hix` plus
+`source_s1.hix`, etc.; loads only the **HIX v4
+metadata header** to validate source model identity and
+obtain the old vector dimension, and opens old
+`.obn` offsets and `.txt` sources in **read-only**
+mode. It does **not** create/load the old HNSW graph,
+decode old quantization, or instantiate/run the old
+embedding model. It groups existing live source chunks
+by SID **within each source shard**, reconstructs
+the natural-language source with `FileSentenceStore`,
+rejects vector-only serialized text (which would
+bypass inference), and calls the new target model
+for chunking/embedding. The output is checkpointed,
+reopened for validation and atomically published
+as a **new output directory** with its target model
+identifier and new HIX/codebook.
+
+The model-changing branch of the member
+`export_merged(..., ShardMergePath::RebuildWithModel,...)`
+now delegates to this static file-based API.
+The existing source `ShardedIndex` must be flushed
+before the member call; callers that no longer have
+the old embedder can use the static API directly
+on its saved files. A separate **`FastReuseFp32`**
+member path still explicitly requires the current
+model instance and the exact original FP32
+embeddings retained for reranking; both paths
+remain out-of-place and do not replace the source.
+
+**Source-side caveats:** the static API requires
+a quiescent, complete standalone `.hix/.obn/.txt`
+snapshot, compatible HIX v4 header, contiguous
+shard prefix numbering and one logical source per
+SID in a given shard. It does **not** yet handle
+a former model's external/re-Isearch-owned
+sentence-store backend, older incompatible HIX
+metadata versions, concurrent writers,
+multi-field references sharing the same SID,
+or dynamic source snapshots; those require a
+backend-aware source iteration contract.
+Header validation is *not* full old graph
+verification (which is unnecessary when
+re-embedding the retained text). For output
+publication, sibling staging directory creation
+must succeed exclusively and target directory
+collisions are checked again before rename;
+a race-free cross-process no-replace
+publication/activation mechanism remains pending.
+
+`tests/shard_merge_paths.cpp` now additionally
+covers `rebuild_stored` after closing the old
+source index, including different embedding
+dimension, new model inference, successful
+reopen and no calls to the retired source
+embedding model. These additions, like the
+rest of the shard export code, are
+**unverified on the user's actual build** until
+the full CTest gate above runs.
