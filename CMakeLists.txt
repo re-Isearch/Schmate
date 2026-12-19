@@ -108,6 +108,13 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     add_executable(sentence_store_test tests/sentence_store.cpp)
     target_link_libraries(sentence_store_test PRIVATE sbert_core Threads::Threads)
     add_test(NAME sentence_store COMMAND sentence_store_test)
+    add_executable(rabitq_centroid_ingest_test tests/rabitq_centroid_ingest.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(rabitq_centroid_ingest_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME rabitq_centroid_ingest COMMAND rabitq_centroid_ingest_test)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/rabitq_centroid_ingest")
+    set_tests_properties(rabitq_centroid_ingest PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/rabitq_centroid_ingest")
     add_executable(index_open_safety_test tests/index_open_safety.cpp
                    src/StandaloneSentenceStore.cpp)
     target_link_libraries(index_open_safety_test PRIVATE sbert_core Threads::Threads)
