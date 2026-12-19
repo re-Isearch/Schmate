@@ -1,0 +1,200 @@
+// Out-of-place two-path shard merge/regression (standalone backend only).
+// Fast path: reuse exact FP32 originals, retrain CRP2 on merged corpus,
+// construct new graph WITHOUT calling embedding model.
+// Rebuild path: reconstruct source documents and embed with a NEW model.
+// Both publish a separate directory and leave source shards untouched.
+#include "ShardedIndex.hpp"
+#include "SentenceStore.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <unistd.h>
+
+using namespace hnswlib;
+
+static void require(bool good, const char* message) {
+    if (!good) throw std::runtime_error(message);
+}
+
+template <class Fn>
+static void reject(Fn&& f, const char* message) {
+    bool threw = false;
+    try { f(); } catch (const std::exception&) { threw = true; }
+    require(threw, message);
+}
+
+struct MockEmbedder final : SBertGGML {
+    size_t calls = 0;
+    explicit MockEmbedder(size_t dim, std::string id)
+        : SBertGGML(dim) {
+        name = std::move(id);
+        arch = "bert";
+    }
+    std::vector<float> make(const std::string& text) const {
+        std::vector<float> x(n_embd);
+        x[0] = text.find("right") != std::string::npos ? 0.96f : -0.96f;
+        for (size_t d = 1; d < x.size(); ++d)
+            x[d] = 0.015f * float(int((text.size() * 7 + d * 11) % 17) - 8);
+        double norm2 = 0.0;
+        for (float v : x) norm2 += double(v) * v;
+        for (float& v : x) v /= float(std::sqrt(norm2));
+        return x;
+    }
+    std::vector<float> encode_text(const std::string& s, bool = false) override {
+        ++calls;
+        return make(s);
+    }
+    std::vector<std::vector<float>> encode_batch(
+        const std::vector<std::string>& texts, bool = false) override {
+        calls += texts.size();
+        std::vector<std::vector<float>> result;
+        result.reserve(texts.size());
+        for (const auto& text : texts) result.push_back(make(text));
+        return result;
+    }
+};
+
+static HnswConfig config(bool rescore) {
+    HnswConfig cfg;
+    cfg.set_metric(Metric::L2);
+    cfg.set_mode(OptBinMode::RABITQ_CENTROID);
+    cfg.set_enable_rescoring(rescore);
+    cfg.max_elements = 2;  // 3 source documents produce two shards.
+    cfg.M = 4;
+    cfg.ef_construction = 40;
+    cfg.ef_search = 32;
+    cfg.lock_on_append = false;
+    cfg.flush_threshold = 10000;
+    cfg.max_tokens_per_chunk = 16;
+    cfg.rabitq_centroid_k = 2;
+    cfg.rabitq_training_sample = 8;
+    require(cfg.validate(), "invalid merge regression config");
+    return cfg;
+}
+
+static std::string read_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    require(bool(in), "cannot open regression fixture");
+    return {std::istreambuf_iterator<char>(in),
+            std::istreambuf_iterator<char>()};
+}
+
+int main() {
+    namespace fs = std::filesystem;
+    const auto previous = fs::current_path();
+    auto temp = (previous / "shard-merge-paths-XXXXXX").string();
+    require(::mkdtemp(temp.data()) != nullptr,
+            "cannot create shard merge test directory");
+    fs::current_path(temp);
+
+    MockEmbedder first(15, "merge-source-model");
+    auto source_cfg = config(true);
+    {
+        ShardedIndex source(first, source_cfg, "original");
+        source.append("left part one", 101);
+        source.append("right part two", 102);
+        source.append("left part three", 103);
+        require(source.shard_count() == 2,
+                "three documents should have produced two source shards");
+        source.flush();
+        require(fs::exists("original.hix") && fs::exists("original_s1.hix"),
+                "source shards not persisted");
+        const auto first_hix = read_file("original.hix");
+        const auto second_hix = read_file("original_s1.hix");
+
+        // Explicit and non-destructive: no text inference during fast merge.
+        const size_t inference_before_fast = first.calls;
+        const size_t merged_fast = source.export_merged(
+            "merged-fast", ShardMergePath::FastReuseFp32,
+            first, source_cfg);
+        require(merged_fast == 3, "fast merge did not preserve all three vectors");
+        require(first.calls == inference_before_fast,
+                "fast merge unexpectedly ran embedding model");
+        require(fs::is_regular_file("merged-fast/index.hix") &&
+                fs::is_regular_file("merged-fast/index.obn") &&
+                fs::is_regular_file("merged-fast/index.txt"),
+                "fast merge output is missing one of its HIX/offset/text files");
+        require(!fs::exists("merged-fast.merge-staging"),
+                "fast merge left unpublished staging directory");
+        {
+            ShardedIndex merged(first, source_cfg,
+                                "merged-fast/index", true);
+            require(merged.shard_count() == 1,
+                    "fast merge did not produce one compacted shard");
+            require(merged.get_shard(0).size() == 3,
+                    "fast merge did not survive complete reopening");
+            require(!merged.knn("right search", 2).empty(),
+                    "fast merged graph failed kNN");
+            require(merged.get_shard(0).get_sentence_id(1) > 0,
+                    "fast merge lost source sentence ID");
+        }
+
+        // Rebuild must genuinely call a DIFFERENT model and may change dim.
+        MockEmbedder newer(21, "merge-target-model");
+        auto target_cfg = config(false);
+        const size_t rebuilt = source.export_merged(
+            "merged-rebuilt", ShardMergePath::RebuildWithModel,
+            newer, target_cfg);
+        require(newer.calls > 0,
+                "model rebuild did not run the target embedding model");
+        require(rebuilt >= 3, "model rebuild lost source documents");
+        {
+            ShardedIndex merged(newer, target_cfg,
+                                "merged-rebuilt/index", true);
+            require(merged.shard_count() >= 1,
+                    "model rebuild did not persist any shard");
+            require(!merged.knn("right search", 2).empty(),
+                    "model rebuild output did not support search");
+        }
+        reject([&] {
+            ShardedIndex wrong_model(first, source_cfg,
+                                     "merged-rebuilt/index", true);
+        }, "old model opened the rebuilt new-model index");
+
+        reject([&] {
+            source.export_merged("merged-fast",
+                                 ShardMergePath::FastReuseFp32,
+                                 first, source_cfg);
+        }, "existing output directory was overwritten");
+        reject([&] {
+            source.export_merged("wrong-model-fast",
+                                 ShardMergePath::FastReuseFp32,
+                                 newer, target_cfg);
+        }, "fast path accepted a different model");
+        require(!fs::exists("wrong-model-fast"),
+                "failed merge created a target directory");
+
+        require(read_file("original.hix") == first_hix &&
+                read_file("original_s1.hix") == second_hix,
+                "out-of-place merge mutated original HIX shards");
+    }
+
+    // Without externally retained FP32 originals, independently fitted CRP2
+    // shards cannot safely be combined by copying their 1-bit payloads.
+    auto without_fp32 = config(false);
+    {
+        ShardedIndex source(first, without_fp32, "compressed-only");
+        source.append("left compressed", 201);
+        source.append("right compressed", 202);
+        source.flush();
+        reject([&] {
+            source.export_merged("must-not-exist",
+                                 ShardMergePath::FastReuseFp32,
+                                 first, without_fp32);
+        }, "fast merge accepted RaBitQ without FP32 originals");
+        require(!fs::exists("must-not-exist"),
+                "rejected fast merge created output directory");
+    }
+
+    fs::current_path(previous);
+    fs::remove_all(temp);
+}
