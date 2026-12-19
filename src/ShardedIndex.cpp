@@ -11,6 +11,7 @@
 
 #include "Logger.hpp"
 #include "StringUtils.hpp" // detect source records that are already encoded vectors
+#include "StringEmbedding.hpp" // FP32 vector pass-through detection
 #include "SentenceStore.hpp" // source-only rebuild from standalone text files
 #include <unordered_map>
 using namespace std;
