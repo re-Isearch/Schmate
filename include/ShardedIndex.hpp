@@ -111,6 +111,14 @@ std::cerr << "Setting OPAQUE POINTER to " << (long long) ptr << std::endl;
                          ShardMergePath path,
                          SBertGGML& target_embedder,
                          hnswlib::HnswConfig target_config);
+    // Source-only model migration: opens persisted standalone .obn/.txt
+    // and validates HIX headers, but does NOT load the former embedding model
+    // or decode old vector codes. Group source chunks by SID and re-embed
+    // natural-language text with the supplied new target model.
+    static size_t rebuild_stored(const std::string& source_shard_basename,
+                                 const std::string& output_directory,
+                                 SBertGGML& target_embedder,
+                                 hnswlib::HnswConfig target_config);
 
     OffsetEntry get_offset_entry(size_t shard, size_t label);
 private:
