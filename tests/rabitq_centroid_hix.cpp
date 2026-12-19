@@ -65,6 +65,7 @@ int main() {
             spec.storage_type_ == StorageType::BIN1,
             "centroid specification parsed incorrectly");
 
+    std::vector<uint8_t> saved_payload;
     {
         UnifiedIndex not_fitted(meta);
         reject([&] { not_fitted.addPoint(data[0].data(), 0); },
@@ -82,8 +83,8 @@ int main() {
         const auto top = not_fitted.searchKnnCloserFirst(data[0].data(), 5);
         require(!top.empty() && top.front().second < 16,
                 "live learned-centroid HNSW did not retrieve correct cluster");
-        const auto packed = not_fitted.copy_packed_record(0);
-        require(packed.size() == not_fitted.get_data_size() && !packed.empty(),
+        saved_payload = not_fitted.copy_packed_record(0);
+        require(saved_payload.size() == not_fitted.get_data_size() && !saved_payload.empty(),
                 "packed record must have the exact codec payload size");
         reject([&] { (void)not_fitted.copy_packed_record(999); },
                "missing packed record label was accepted");
@@ -101,7 +102,7 @@ int main() {
         require(reopened.getCurrentElementCount() == data.size(),
                 "reloaded HIX lost indexed vectors");
         const auto persisted_packed = reopened.copy_packed_record(0);
-        require(!persisted_packed.empty() &&
+        require(persisted_packed == saved_payload &&
                 persisted_packed.size() == reopened.get_data_size(),
                 "reopened packed record has incorrect payload size");
         reject([&] { (void)reopened.copy_packed_record(999); },
