@@ -1408,7 +1408,15 @@ void BertIndex::replay_deferred() {
     // source; never use end-user queries to fit the centroid codebook.
     if (cfg.mode() == OptBinMode::RABITQ_CENTROID &&
         !index->has_graph() && !UnifiedIndex::index_available(index_path)) {
-        const size_t budget = cfg.rabitq_training_sample;
+        // Limit the resident training reservoir to 128 MiB regardless of a
+        // generous user sample limit. Full deferred FP32 corpus stays on disk.
+        const size_t bytes_per_vector = embedder.n_embd * sizeof(float);
+        const size_t max_by_memory =
+            bytes_per_vector ? (size_t(128) << 20) / bytes_per_vector : 0;
+        if (!max_by_memory)
+            throw std::runtime_error("RaBitQ centroid training dimension exceeds memory budget");
+        const size_t budget =
+            std::min(cfg.rabitq_training_sample, max_by_memory);
         std::vector<std::vector<float>> reservoir;
         reservoir.reserve(std::min(budget, deferred_count));
         std::mt19937_64 rng(0x524142495451ULL);
