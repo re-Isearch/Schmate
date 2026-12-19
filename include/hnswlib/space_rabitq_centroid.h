@@ -153,6 +153,29 @@ public:
     SpaceCentroidRaBitQ(const SpaceCentroidRaBitQ&) = delete;
     SpaceCentroidRaBitQ& operator=(const SpaceCentroidRaBitQ&) = delete;
 
+    // Inspect only the CRP2 header, leaving the stream positioned at the
+    // start of the parameters. HIX must know K before constructing this Space
+    // (the HNSW graph records carry K-dependent query-code geometry).
+    static size_t read_centroid_count(std::istream& input, size_t expected_dim) {
+        const auto start = input.tellg();
+        if (start == std::streampos(-1))
+            throw std::runtime_error("Cannot locate centroid RaBitQ parameters");
+        uint32_t magic = 0, version = 0, count = 0;
+        uint64_t dim = 0;
+        input.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+        input.read(reinterpret_cast<char*>(&version), sizeof(version));
+        input.read(reinterpret_cast<char*>(&dim), sizeof(dim));
+        input.read(reinterpret_cast<char*>(&count), sizeof(count));
+        const bool valid = bool(input) && magic == kParams &&
+                           version == kVersion && dim == expected_dim &&
+                           count > 0 && count <= kMaxExperimentalK;
+        input.clear();
+        input.seekg(start);
+        if (!valid || !input)
+            throw std::runtime_error("Invalid centroid RaBitQ parameter header");
+        return count;
+    }
+
     size_t centroid_count() const { return k_; }
     bool fitted() const { return fitted_; }
     const std::vector<std::vector<float>>& centroids() const { return centers_; }
