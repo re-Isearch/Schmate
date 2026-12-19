@@ -152,6 +152,10 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # No HNSW graph; report exhaustive FP32-neighbor candidate coverage.
     add_executable(rabitq_centroid_probe tests/rabitq_centroid_probe.cpp)
     target_link_libraries(rabitq_centroid_probe PRIVATE sbert_core Threads::Threads)
+    # Manual two-shard PASS compaction benchmark; excludes model inference.
+    # Deliberately not registered with CTest.
+    add_executable(packed_merge_bench tests/packed_merge_bench.cpp)
+    target_link_libraries(packed_merge_bench PRIVATE sbert_core Threads::Threads)
     # No model weights required: check the binary export contract.
     add_executable(fvecs_export_test tests/fvecs_export.cpp)
     target_include_directories(fvecs_export_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
