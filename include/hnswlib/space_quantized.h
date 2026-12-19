@@ -1390,9 +1390,20 @@ bool save_quantization_params(std::ofstream &out) const override{
         out.write(reinterpret_cast<const char*>(ternary_threshold_high_.data()), dim * sizeof(T));
         out.write(reinterpret_cast<const char*>(ternary_scale_.data()), dim * sizeof(T));
     } else if (qmode == QuantMode::INT4 || qmode == QuantMode::INT8) {
-        out.write(reinterpret_cast<const char*>(scale.data()), dim * sizeof(T));
-        out.write(reinterpret_cast<const char*>(minval.data()), dim * sizeof(T));
-        out.write(reinterpret_cast<const char*>(scale_sq.data()), dim * sizeof(T));
+        // PASS uses fixed signed integer scaling, not fitted per-axis
+        // calibration. Keep the existing HIX layout (three dim-sized
+        // arrays), but never read from empty scale/minval vectors.
+        if (bin_mode == OptBinMode::PASS) {
+            const std::vector<T> zeros(dim, T(0));
+            for (int n = 0; n < 3; ++n)
+                out.write(reinterpret_cast<const char*>(zeros.data()), dim * sizeof(T));
+        } else {
+            if (scale.size() != dim || minval.size() != dim || scale_sq.size() != dim)
+                throw std::runtime_error("Cannot persist INT4/INT8 without fitted calibration");
+            out.write(reinterpret_cast<const char*>(scale.data()), dim * sizeof(T));
+            out.write(reinterpret_cast<const char*>(minval.data()), dim * sizeof(T));
+            out.write(reinterpret_cast<const char*>(scale_sq.data()), dim * sizeof(T));
+        }
     }
     
     // Write rotation matrix if used
