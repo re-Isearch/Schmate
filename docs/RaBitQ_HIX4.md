@@ -1952,3 +1952,93 @@ with any external project's source implementation.
 This is a **roadmap note only**, not a claim that the
 follow-on feature has been implemented, tested or scheduled
 in Schmate.
+
+
+### Implementation milestone: separate fitted-centroid RaBitQ space (pre-HIX)
+
+Added `include/hnswlib/space_rabitq_centroid.h` with
+`hnswlib::SpaceCentroidRaBitQ` as a **new, explicitly experimental
+L2-only SpaceInterface**, *not* a mutation of existing RBQ1
+zero-centroid `SpaceRaBitQ`. It is exposed by
+`hnswlib/hnswlib.h` for direct use in focused benchmarks/tests,
+**but `UnifiedIndex::create_quantized_space()` still creates the
+original RBQ1 space for `OptBinMode::RABITQ`**. Production HIX
+serialization, metadata and specification mode have not changed.
+
+The new experimental stored record comprises **4-byte CRD2
+marker + 2-byte centroid ID + full RBQ1 residual data code**
+(66 B at 384D, excluding HNSW link arrays); a query is a
+**4-byte CRQ2 marker + K RBQ1 asymmetric residual query codes**.
+For a stored centroid ID c, query/data scoring applies the
+existing one-bit asymmetric estimator to
+`x-c` and `q-c`; stored/stored HNSW construction scores
+`||c_a-c_b||² + d_symmetric_proxy(r_a,r_b)`.
+This is the same intentionally cross-term-omitting
+construction proxy measured by the probe. For now the class
+uses **squared L2 only**; directly using the residual
+inner-product estimator would *not* preserve original IP
+ranking. On normalized FP32 originals, squared L2 ranking
+also serves cosine/IP comparisons, but explicit API support
+must be handled during integration.
+
+Its `fit(samples)` uses deterministic K-means++
+initialization and six Lloyd updates over a caller-supplied
+corpus sample; candidate K is fixed at construction, limited
+to **1..1024** in this experimental implementation to bound
+the K×K centroid proxy table and per-query code size.
+The **query path currently re-rotates every residual for
+each centroid**. Performance work to share Rq across
+centroids is still required before broad K tuning.
+
+The separate **CRP2 v1 parameter stream** contains
+magic/version/dimension/K, full FP32 center coordinates,
+followed by the existing validated RBQ1 rotation parameters.
+Loading requires matching dimension and K, rejects
+unknown/truncated/nonfinite parameters, and does not
+reinterpret a legacy RBQ1 stream. A fitted instance
+cannot be refitted: changing its centers invalidates
+stored codes and graph topology. This is a standalone
+codec parameter stream, **not an approved production
+HIX format**; full-file checksums/atomic profile binding
+remain for later.
+
+Added `tests/rabitq_centroid_space.cpp` to the optional
+`SCHMATE_BUILD_ENERGY_TESTS` CTest group. Checks:
+unfitted guards, malformed/nonfinite training samples,
+fit/refit behavior, byte widths, asymmetric distances,
+symmetric data-data proxy, invalid markers/IDs, codebook
+save/reload with byte-identical codes, mismatched K/dim,
+corrupt params, legacy RBQ1 rejection and a small HNSW
+graph query.
+
+**Verification status:** the new wrapper/test compiled
+and executed locally against a minimal interface stub;
+a full build against Schmate's actual HNSWlib and existing
+regression suite **has not been performed** in this
+assistant environment (no GitHub network checkout).
+No GitHub Actions run/status check was available for
+the commit. Verify from the user's existing CMake
+build tree before proceeding:
+
+```bash
+git pull
+cmake -S .. -B . -DSCHMATE_BUILD_ENERGY_TESTS=ON
+cmake --build . --target rabitq_centroid_space_test rabitq_v1_test
+ctest -R '(rabitq_centroid_space|rabitq_v1)' --output-on-failure
+```
+
+**Next integration gate after tests pass:** introduce a
+**distinct, versioned HIX mode/metadata contract** for
+learned-centroid RaBitQ, so readers select the correct
+Space (and know K) *before* graph allocation, and
+validate model/dimension/codec/codebook identity.
+Fit centroids from a bounded corpus sample before the
+first insertion, bind the codebook to each index or
+shard and its crash-safe save/reload checkpoint,
+and preserve old RBQ1 indexes unchanged. At that
+point add corpus/model-specific **offline recall-
+constrained K/M/efConstruction selection** and let
+the existing online efSearch tuner respect validated
+ranges. Performance claims still require more
+representative held-out queries and actual HNSW
+link-memory accounting. No GraphZero work was done.
