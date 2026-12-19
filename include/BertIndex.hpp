@@ -92,6 +92,10 @@ friend class ShardedIndex;
     // Called only by ShardedIndex on a fresh output namespace.
     void append_preembedded(std::string_view chunk, const float* embedding,
                             const OffsetEntry& source_entry);
+    // Merge-only: copy a compatible stored packed record directly into a
+    // fresh HNSW graph and relocate standalone source-text byte offsets.
+    void append_packed(std::string_view chunk, const hnswlib::UnifiedIndex& source,
+                       hnswlib::labeltype source_label, const OffsetEntry& source_entry);
     void replay_deferred();
     void drop_deferred();
 
