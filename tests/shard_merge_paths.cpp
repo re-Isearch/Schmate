@@ -185,6 +185,30 @@ int main() {
                 "out-of-place merge mutated original HIX shards");
     }
 
+    // The true model-migration API must work from saved text and offset files
+    // WITHOUT loading/instantiating the previous embedding model's index.
+    {
+        MockEmbedder successor(23, "retired-model-replacement");
+        auto target_cfg = config(false);
+        const size_t old_model_calls = first.calls;
+        const size_t replaced = ShardedIndex::rebuild_stored(
+            "original", "rebuilt-from-sources", successor, target_cfg);
+        require(replaced >= 3, "source-only model rebuild lost source documents");
+        require(successor.calls >= 3,
+                "source-only rebuild did not infer with the replacement model");
+        require(first.calls == old_model_calls,
+                "source-only model rebuild called the retired embedding model");
+        require(fs::is_regular_file("rebuilt-from-sources/index.hix") &&
+                fs::is_regular_file("rebuilt-from-sources/index.hyp"),
+                "source-only rebuild did not atomically publish HIX and config");
+        ShardedIndex reopened(successor, target_cfg,
+                              "rebuilt-from-sources/index", true);
+        require(reopened.shard_count() >= 1,
+                "source-only rebuilt shards failed model-specific reopen");
+        require(!reopened.knn("right new-model query", 2).empty(),
+                "source-only model replacement failed query");
+    }
+
     // Without externally retained FP32 originals, independently fitted CRP2
     // shards cannot safely be combined by copying their 1-bit payloads.
     auto without_fp32 = config(false);
