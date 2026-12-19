@@ -2,6 +2,7 @@
 // RaBitQ graph from corpus embeddings in its existing durable deferred queue.
 // No end-user queries or pre-supplied training set are used for codebook fit.
 #include "BertIndex.hpp"
+#include "ShardedIndex.hpp"
 #include "SentenceStore.hpp"
 
 #include <algorithm>
@@ -150,6 +151,32 @@ static void check_deferred_and_small_corpus(FakeEmbedder& embedder) {
     }
 }
 
+static void check_shard_rollover_and_merge_guard(FakeEmbedder& embedder) {
+    auto cfg = config();
+    cfg.max_elements = 2;
+    cfg.rabitq_centroid_k = 3;
+    cfg.rabitq_training_sample = 8;
+    {
+        ShardedIndex shards(embedder, cfg, "rollover");
+        shards.append("left shard passage", 301);
+        shards.append("right shard passage", 302);
+        // The third append rolls to another shard. The first shard must have
+        // persisted its learned CRP2 codebook and HNSW before rollover.
+        shards.append("left next shard", 303);
+        require(shards.shard_count() == 2,
+                "learned-centroid shard rollover did not create second shard");
+        require(std::filesystem::exists("rollover.hix"),
+                "rollover discarded the first shard before CRP2 persistence");
+        require(read_k("rollover.hix", embedder.embedding_dim()) == 2,
+                "rollover lost the fitted first-shard K");
+        shards.flush();
+        reject([&] { (void)shards.merge_last_two(); },
+               "unvalidated RaBitQ centroid merge must fail closed");
+        require(std::filesystem::exists("rollover.hix"),
+                "rejected merge mutated source shard");
+    }
+}
+
 static void check_config_backwards_compat() {
     auto cfg = config();
     cfg.rabitq_centroid_k = 23;
@@ -198,6 +225,7 @@ int main() {
     check_config_backwards_compat();
     check_immediate_and_reopen(embedder);
     check_deferred_and_small_corpus(embedder);
+    check_shard_rollover_and_merge_guard(embedder);
 
     fs::current_path(previous);
     fs::remove_all(temp);
