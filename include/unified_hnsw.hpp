@@ -484,6 +484,10 @@ public:
    // Throws for missing/deleted labels; caller must validate codec identity
    // before reinserting the bytes into another graph.
    std::vector<uint8_t> copy_packed_record(labeltype label) const;
+   // Zero-requantization transfer for deterministic PASS encodings only.
+   // The destination owns its labels; source labels never become HNSW IDs.
+   void add_compatible_packed_record(const UnifiedIndex& source,
+                                     labeltype source_label, labeltype destination_label);
 
    inline size_t get_data_size() {
        if (space_) return space_->get_data_size();
