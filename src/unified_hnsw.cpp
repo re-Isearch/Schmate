@@ -1343,6 +1343,28 @@ void UnifiedIndex::printStats() const {
 
 
 
+// Only PASS has an encoding independent of per-shard fitted calibration.
+// This is intentionally narrower than a matching UnifiedIndexMeta: even
+// STANDARD INT4 or binary modes can have different trained parameters.
+void UnifiedIndex::add_compatible_packed_record(
+    const UnifiedIndex& source, labeltype source_label, labeltype destination_label) {
+    if (&source == this)
+        throw std::invalid_argument("Packed transfer requires distinct source and destination indexes");
+    if (!(meta_ == source.meta_))
+        throw std::invalid_argument("Packed transfer requires identical vector representation metadata");
+    if (bin_mode_ != OptBinMode::PASS || !is_quantized() ||
+        enable_rescoring_ || source.enable_rescoring_)
+        throw std::invalid_argument(
+            "Packed transfer currently supports quantized PASS without FP32 rescoring only");
+    if (!source.index_ || !source.space_)
+        throw std::logic_error("Packed transfer requires a resident source graph");
+    if (!space_) create_space();
+    if (space_->get_data_size() != source.space_->get_data_size())
+        throw std::invalid_argument("Packed transfer codec payload sizes differ");
+    const auto packed = source.copy_packed_record(source_label);
+    rawAddPoint(packed.data(), destination_label);
+}
+
 // Return only the bytes consumed by the Space distance function, never the
 // level-0 links or external label stored alongside them. The owned copy
 // survives changes to the source graph's allocation or residency.
