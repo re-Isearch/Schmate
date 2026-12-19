@@ -171,6 +171,8 @@ static void check_shard_rollover_and_merge_guard(FakeEmbedder& embedder) {
                 "rollover lost the fitted first-shard K");
         shards.flush();
         reject([&] { (void)shards.merge_last_two(); },
+               "unvalidated RaBitQ centroid merge_last_two must fail closed");
+        reject([&] { (void)shards.merge(); },
                "unvalidated RaBitQ centroid merge must fail closed");
         require(std::filesystem::exists("rollover.hix"),
                 "rejected merge mutated source shard");
