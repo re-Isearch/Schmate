@@ -115,6 +115,12 @@ struct HnswConfig {
     size_t max_elements = 500000;
     InsertionPolicy insertion_policy = InsertionPolicy::Immediate;
     size_t cache_size = 0; // 0 = automatic (64 for deferred/adaptive indexing)
+    // Only for the opt-in L2-Binary-RaBitQCentroid representation.
+    // These are a provisional first-build policy, not recall-tuned defaults.
+    // Actual K is min(requested K, buffered corpus population), persisted
+    // with the fitted CRP2 codebook in HIX.
+    size_t rabitq_centroid_k = 10;
+    size_t rabitq_training_sample = 4096;
     size_t M = 16;
     size_t ef_construction = 200;
 
@@ -311,6 +317,7 @@ struct HnswConfig {
     static std::vector<std::string> get_all_keys() {
         return {
             "model", "insertion_policy", "cache_size",
+            "rabitq_centroid_k", "rabitq_training_sample",
             "max_elements", "M", "ef_construction", "ef_search", "metric",
             "bert_n_threads", "max_tokens_per_chunk", "overlap_percent",
             "debug", "default_k", "default_radius", "default_alpha",
