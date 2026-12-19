@@ -12,6 +12,8 @@
 #include <sstream>
 #include <chrono>
 #include <algorithm>
+#include <random>
+#include <cmath>
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
@@ -288,6 +290,18 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
     LOG_DEBUG_S() << "BertIndex: Quantization is " << quantization_to_string(meta.quantization_) << "\n";
     LOG_DEBUG_S() << "BertIndex: Bin_mode is " << bin_mode_to_string(meta.bin_mode_) << "\n";
 
+    if (cfg.mode() == OptBinMode::RABITQ_CENTROID) {
+        // New indexes collect corpus samples before graph construction.
+        // Existing CRP2 indexes load fitted centers from HIX instead.
+        if (cfg.metric() != Metric::L2 ||
+            cfg.quantization() != QuantMode::BIN1 ||
+            cfg.storage_type() != StorageType::BIN1 ||
+            cfg.rabitq_centroid_k == 0 || cfg.rabitq_centroid_k > 1024 ||
+            cfg.rabitq_training_sample < cfg.rabitq_centroid_k ||
+            cfg.rabitq_training_sample > 1048576)
+            throw std::invalid_argument(
+                "RaBitQCentroid requires L2/BIN1, K 1..1024 and sample limit K..1048576");
+    }
     index = std::make_unique<hnswlib::UnifiedIndex>(meta);
     // An existing HIX must never be treated as a virgin index, even if it is
     // too short to pass index_available(). Validate before opening stores or
@@ -1357,7 +1371,14 @@ void BertIndex::set_adaptive_defer(bool defer) {
 }
 
 void BertIndex::add_or_defer(const float* vector, hnswlib::labeltype label) {
-    const bool defer = insertion_policy == InsertionPolicy::Deferred ||
+    // Even Immediate insertion must stage its FIRST learned-centroid corpus.
+    // Inserting directly before codebook fit would produce incompatible codes.
+    // After flush creates HIX, normal Immediate/Deferred/Adaptive semantics resume.
+    const bool needs_first_centroid_fit =
+        cfg.mode() == OptBinMode::RABITQ_CENTROID &&
+        !index->has_graph() && !UnifiedIndex::index_available(index_path);
+    const bool defer = needs_first_centroid_fit ||
+                       insertion_policy == InsertionPolicy::Deferred ||
                        (insertion_policy == InsertionPolicy::Adaptive && adaptive_defer);
     if (!defer) {
         ensure_graph(true, cfg.max_elements);
@@ -1381,6 +1402,44 @@ void BertIndex::replay_deferred() {
         deferred_out.flush();
         if (!deferred_out) throw std::runtime_error("Cannot flush deferred vector queue");
         deferred_out.close();
+    }
+    // A virgin learned-centroid index must train on corpus embeddings before
+    // building any graph nodes. The durable deferred file is also the training
+    // source; never use end-user queries to fit the centroid codebook.
+    if (cfg.mode() == OptBinMode::RABITQ_CENTROID &&
+        !index->has_graph() && !UnifiedIndex::index_available(index_path)) {
+        const size_t budget = cfg.rabitq_training_sample;
+        std::vector<std::vector<float>> reservoir;
+        reservoir.reserve(std::min(budget, deferred_count));
+        std::mt19937_64 rng(0x524142495451ULL);
+        std::ifstream samples(deferred_path, std::ios::binary);
+        if (!samples) throw std::runtime_error("Cannot sample deferred RaBitQ corpus");
+        std::vector<float> embedding(embedder.n_embd);
+        for (size_t n = 0; n < deferred_count; ++n) {
+            uint64_t stored_label = 0;
+            samples.read(reinterpret_cast<char*>(&stored_label), sizeof(stored_label));
+            samples.read(reinterpret_cast<char*>(embedding.data()),
+                         embedding.size() * sizeof(float));
+            if (!samples) throw std::runtime_error("Truncated deferred RaBitQ training corpus");
+            for (float v : embedding)
+                if (!std::isfinite(v))
+                    throw std::runtime_error("Nonfinite deferred RaBitQ corpus vector");
+            if (n < budget) reservoir.push_back(embedding);
+            else {
+                const size_t slot =
+                    std::uniform_int_distribution<size_t>(0, n)(rng);
+                if (slot < budget) reservoir[slot] = embedding;
+            }
+        }
+        if (reservoir.empty())
+            throw std::runtime_error("Cannot train centroid RaBitQ from empty corpus");
+        // Small indexes use fewer centers than the provisional K target.
+        // Actual K is stored in the CRP2 codebook and recovered on reopen.
+        const size_t actual_k = std::min(cfg.rabitq_centroid_k, reservoir.size());
+        index->fit_centroid_rabitq(actual_k, reservoir);
+        if (cfg.debug)
+            LOG_INFO_S() << "Trained RaBitQCentroid on " << reservoir.size()
+                         << " corpus embeddings, K=" << actual_k;
     }
     ensure_graph(true, std::max<size_t>(1, std::min(cfg.max_elements, next_label)));
     std::ifstream in(deferred_path, std::ios::binary);
