@@ -251,6 +251,65 @@ int main() {
                 "failed source reconstruction published a partial index");
     }
 
+    // Production packed merge: two independent INT4 PASS shards compact into
+    // a single graph without retained FP32 originals or model inference.
+    {
+        MockEmbedder packed_model(16, "packed-merge-model");
+        HnswConfig packed_cfg = config(false);
+        packed_cfg.set_storage_type(StorageType::INT4);
+        packed_cfg.set_mode(OptBinMode::PASS);
+        require(packed_cfg.validate(), "invalid packed merge fixture config");
+        ShardedIndex source(packed_model, packed_cfg, "packed-original");
+        source.append("left packed one", 501);
+        source.append("right packed two", 502);
+        source.append("left packed three", 503);
+        require(source.shard_count() == 2, "packed fixture needs two shards");
+        source.flush();
+        const auto calls_before = packed_model.calls;
+        const size_t merged_count = source.export_merged(
+            "merged-packed", ShardMergePath::FastReusePacked,
+            packed_model, packed_cfg);
+        require(merged_count == 3, "packed export lost live vectors");
+        require(packed_model.calls == calls_before,
+                "packed export unexpectedly invoked embedding model");
+        require(fs::exists("merged-packed/index.hix") &&
+                fs::exists("merged-packed/index.obn") &&
+                fs::exists("merged-packed/index.txt") &&
+                fs::exists("merged-packed/index.hyp"),
+                "packed export did not publish complete standalone index");
+        require(!fs::exists("merged-packed.merge-staging"),
+                "packed export left staging artifacts");
+        {
+            ShardedIndex reopened(packed_model, packed_cfg,
+                                "merged-packed/index", true);
+            require(reopened.shard_count() == 1 &&
+                    reopened.get_shard(0).size() == 3,
+                    "packed merge did not reopen as one graph");
+            require(reopened.get_shard(0).get_sentence_id(0) == 501 &&
+                    reopened.get_shard(0).get_sentence_id(1) == 502 &&
+                    reopened.get_shard(0).get_sentence_id(2) == 503,
+                    "packed export changed stable source identities");
+            require(!reopened.knn("right packed search", 2).empty(),
+                    "packed export failed search after reopening");
+        }
+        reject([&] {
+            auto incompatible = packed_cfg;
+            incompatible.set_storage_type(StorageType::INT8);
+            source.export_merged("reject-packed-codec",
+                                 ShardMergePath::FastReusePacked,
+                                 packed_model, incompatible);
+        }, "packed merge accepted incompatible storage type");
+        reject([&] {
+            auto incompatible = config(false);
+            source.export_merged("reject-packed-rabitq",
+                                 ShardMergePath::FastReusePacked,
+                                 packed_model, incompatible);
+        }, "packed merge accepted learned-centroid RaBitQ output");
+        require(!fs::exists("reject-packed-codec") &&
+                !fs::exists("reject-packed-rabitq"),
+                "rejected packed merge published an output directory");
+    }
+
     fs::current_path(previous);
     fs::remove_all(temp);
 }
