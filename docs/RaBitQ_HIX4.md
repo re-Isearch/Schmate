@@ -2042,3 +2042,92 @@ the existing online efSearch tuner respect validated
 ranges. Performance claims still require more
 representative held-out queries and actual HNSW
 link-memory accounting. No GraphZero work was done.
+
+
+### HIX milestone: explicit learned-centroid RaBitQ mode (integration test pending)
+
+Following the user's successful **Mac CTest results on December 19, 2026**:
+`rabitq_v1` **PASS (0.58s)** and
+`rabitq_centroid_space` **PASS (0.15s)**,
+we added an opt-in **HIX-integrated learned-centroid
+codec mode** to the draft branch. The results above
+verify the standalone RBQ1 + learned-space classes,
+**not the new HIX integration test**, which has not
+yet been run on the user's actual build.
+
+**New, distinct mode:** `OptBinMode::RABITQ_CENTROID = 8`
+(append-only relative to existing v4 mode numeric IDs)
+with specification `L2-Binary-RaBitQCentroid`.
+`HnswConfig::set_mode`, text spec parse/print and
+`UnifiedIndex::create_quantized_space()` recognize
+the new variant. It is **L2/BIN1-only**, uses the
+`SpaceCentroidRaBitQ` estimator and proxy, and
+preserves the existing zero-centroid
+`OptBinMode::RABITQ = 5` construction and RBQ1
+on-disk representation.
+
+**Explicit training required:** constructing a new
+learned-centroid HIX must call
+`UnifiedIndex::fit_centroid_rabitq(K,
+corpus_training_embeddings)` before `addPoint`.
+The generic `fit` cannot silently select K,
+and attempt to insert without a fitted codebook
+fails closed. Subsequent fit/refit attempts once
+trained or indexed are rejected. This is a
+**low-level opt-in HIX integration**, *not yet*
+automatic sampling/training from the Schmate
+`BertIndex` or `ShardedIndex` text ingestion
+pipeline. Such a workflow requires choosing K
+and fitting from a corpus sample before the
+first graph insert or rebuilding from a staging
+index. That remains future work.
+
+**HIX serialization:** the on-disk HIX header
+keeps its existing v4 fixed-width layout.
+A new HIX uses the **distinct mode ID=8** and
+writes the **CRP2 v1 parameter stream** (magic,
+version, dimension, K, FP32 centers and embedded
+RBQ1 rotation parameters) before the saved
+HNSW graph. On reopen, the loader and
+`require_compatible_index()` validate the new
+mode/metric/fitted state; `SpaceCentroidRaBitQ::
+read_centroid_count` peeks K from the CRP2
+header, restores the stream position and permits
+constructing the correct K-sized distance space
+*before* consuming the codebook or allocating
+the HNSW graph. Unknown/corrupt headers, mismatched
+metric/mode/dimension and conflicting fitted K
+are rejected rather than being misinterpreted
+as zero-centroid RaBitQ. Codebook and graph
+are checkpointed inside **one HIX file**, not
+via a separately mutable sidecar.
+
+**Focused new CTest:** `tests/rabitq_centroid_hix.cpp`
+(`rabitq_centroid_hix_test`) exercises a
+K2/D15 trained HIX save/reopen, both
+cluster searches, metadata-only preflight,
+K mismatch, wrong RBQ1 reader rejection
+and corrupt CRP2 header rejection. This test
+has **not yet been compiled/executed in a
+full Schmate build**, so completion is gated
+on the following commands, from `build/`:
+
+```bash
+git pull
+cmake -S .. -B . -DSCHMATE_BUILD_ENERGY_TESTS=ON
+cmake --build . --target rabitq_centroid_hix_test \
+  rabitq_centroid_space_test rabitq_v1_test
+ctest -R '(rabitq_centroid_hix|rabitq_centroid_space|rabitq_v1)' \
+  --output-on-failure
+```
+
+**After the HIX test passes:** implement the
+corpus-reservoir training / fitting lifecycle,
+version-aware model/corpus-specific
+recall-constrained tuner, secure validation
+of fit-before-insert and codebook identity
+through sharding/merge, and representative
+recall/latency/actual-memory evaluation.
+The new HIX mode is **not production-ready**,
+and no Microsoft-inspired label propagation
+or RAG-GraphZero work was performed.
