@@ -41,10 +41,13 @@ struct L0Report {
 
 template <typename dist_t>
 L0Report inspect_l0(const hnswlib::HierarchicalNSW<dist_t>& index,
-                    size_t max_passes = 8, uint32_t seed = 42) {
+                    size_t max_passes = 8, uint32_t seed = 42,
+                    const std::vector<uint32_t>* stable_ids = nullptr) {
     const size_t n = index.cur_element_count.load();
     if (n > std::numeric_limits<uint32_t>::max())
         throw std::length_error("Asterism L0 internal IDs require uint32_t");
+    if (stable_ids && stable_ids->size() != n)
+        throw std::invalid_argument("Asterism stable ID vector length mismatch");
     L0Report result;
     result.community.assign(n, L0Report::invalid);
     std::vector<std::vector<uint32_t>> adjacency(n);
@@ -53,7 +56,7 @@ L0Report inspect_l0(const hnswlib::HierarchicalNSW<dist_t>& index,
     // Snapshot once. Never retain pointers to mutable HNSW link arrays.
     for (size_t u = 0; u < n; ++u) {
         if (index.isMarkedDeleted(static_cast<hnswlib::tableint>(u))) continue;
-        result.community[u] = static_cast<uint32_t>(u);
+        result.community[u] = stable_ids ? (*stable_ids)[u] : static_cast<uint32_t>(u);
         order.push_back(static_cast<uint32_t>(u));
         const auto* links = index.get_linklist0(static_cast<hnswlib::tableint>(u));
         const size_t degree = index.getListCount(const_cast<hnswlib::linklistsizeint*>(links));
@@ -72,6 +75,17 @@ L0Report inspect_l0(const hnswlib::HierarchicalNSW<dist_t>& index,
         }
     }
     result.active_nodes = order.size();
+    if (stable_ids) {
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            return (*stable_ids)[a] < (*stable_ids)[b];
+        });
+        for (size_t i = 1; i < order.size(); ++i)
+            if ((*stable_ids)[order[i-1]] == (*stable_ids)[order[i]])
+                throw std::invalid_argument("Asterism requires unique stable IDs");
+        for (auto u : order)
+            if ((*stable_ids)[u] == L0Report::invalid)
+                throw std::invalid_argument("Asterism stable ID collides with invalid sentinel");
+    }
 
     std::mt19937 rng(seed);
     std::unordered_map<uint32_t, uint32_t> freq;
