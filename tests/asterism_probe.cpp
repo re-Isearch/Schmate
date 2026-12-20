@@ -7,6 +7,7 @@
 #include <map>
 #include <numeric>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -275,6 +276,59 @@ static void print_exact_graph(const std::vector<std::vector<size_t>>& exact) {
 //   2: only links at most 4x that radius
 // This does not mutate HNSW, and threshold values are fixture diagnostics,
 // not proposals for production community search.
+// Compare graph connectivity with label-propagation membership on exactly
+// the same directed adjacency snapshot. Weak components ignore edge direction;
+// LP still uses directed votes. A connected component may contain multiple
+// communities, but a community cannot cross disconnected components.
+static void print_weak_evidence(
+    const std::string& name,
+    const asterism::WeakComponents& weak,
+    const asterism::L0Report& communities,
+    const std::vector<uint32_t>& original_ids) {
+    require(weak.component.size() == communities.community.size() &&
+                original_ids.size() == weak.component.size(),
+            "component/community population mismatch");
+    struct Row {
+        std::array<size_t, 3> clouds{};
+        std::set<uint32_t> community_labels;
+        size_t size() const { return clouds[0] + clouds[1] + clouds[2]; }
+    };
+    std::map<uint32_t, Row> rows;
+    size_t counted = 0;
+    for (size_t u = 0; u < original_ids.size(); ++u) {
+        if (weak.component[u] == asterism::L0Report::invalid) {
+            require(communities.community[u] == asterism::L0Report::invalid,
+                    "active community in inactive weak component");
+            continue;
+        }
+        require(original_ids[u] < 90 &&
+                    communities.community[u] != asterism::L0Report::invalid,
+                "invalid weak component fixture membership");
+        auto& row = rows[weak.component[u]];
+        ++row.clouds[original_ids[u] / 30];
+        row.community_labels.insert(communities.community[u]);
+        ++counted;
+    }
+    require(counted == weak.active_nodes && rows.size() == weak.components(),
+            "weak-component accounting mismatch");
+    std::vector<std::pair<uint32_t, Row>> ordered(rows.begin(), rows.end());
+    std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+        return a.second.size() != b.second.size()
+            ? a.second.size() > b.second.size() : a.first < b.first;
+    });
+    std::cout << name << " weak_components=" << weak.components()
+              << " community_count=" << communities.communities()
+              << " (weakly connected; directed links treated undirected)\n";
+    std::cout << "  component  size  cloud_A  cloud_B  cloud_C  LP_communities\n";
+    for (const auto& entry : ordered) {
+        const auto& row = entry.second;
+        std::cout << "  " << entry.first << "  " << row.size() << "  "
+                  << row.clouds[0] << "  " << row.clouds[1] << "  "
+                  << row.clouds[2] << "  "
+                  << row.community_labels.size() << '\n';
+    }
+}
+
 using ViewAssignments = std::array<std::vector<uint32_t>, 3>;
 
 static ViewAssignments inspect_views(
@@ -296,10 +350,10 @@ static ViewAssignments inspect_views(
     for (size_t view = 0; view < 3; ++view) {
         const double multiplier = view == 1 ? 2.0 : 4.0;
         size_t cross_kept = 0;
-        const auto report = view == 0
-            ? asterism::inspect_l0(index, passes, 42, &ids)
-            : asterism::inspect_l0(
-                index, passes, 42, &ids,
+        const auto snapshot = view == 0
+            ? asterism::snapshot_l0(index)
+            : asterism::snapshot_l0(
+                index,
                 [&](hnswlib::tableint u, hnswlib::tableint v) {
                     const size_t source = ids[u], target = ids[v];
                     const bool keep =
@@ -308,6 +362,12 @@ static ViewAssignments inspect_views(
                     if (keep && source / 30 != target / 30) ++cross_kept;
                     return keep;
                 });
+        const auto report = asterism::inspect_adjacency(
+            snapshot.adjacency, passes, 42, &ids, &snapshot.active);
+        const auto weak = asterism::inspect_weak_components(
+            snapshot.adjacency, &snapshot.active);
+        require(weak.active_nodes == report.active_nodes,
+                "connectivity and label propagation disagree on active nodes");
         require(report.active_nodes == exact.size() && report.invalid_edges == 0,
                 "ablation unexpectedly lost or invented nodes");
         if (view == 0) all_edges = report.directed_edges;
@@ -328,6 +388,7 @@ static ViewAssignments inspect_views(
                       << pair_agreement(assignments[view], (*original)[view]);
         std::cout << '\n';
         print_cloud_composition(name.c_str(), report, assignments[view]);
+        print_weak_evidence(name, weak, report, ids);
     }
     return assignments;
 }
@@ -350,6 +411,14 @@ int main() {
             "exhaustive kNN graph has unexpected topology");
     std::cout << "Exact-10 kNN community control (no HNSW graph):\n";
     print_cloud_composition("  Exact-10 kNN", exact_view, exact_view.community);
+    const auto exact_weak = asterism::inspect_weak_components(exact_adjacency);
+    require(exact_weak.active_nodes == 90 && exact_weak.components() == 3 &&
+                exact_weak.component_sizes ==
+                    (std::vector<size_t>{30, 30, 30}),
+            "exact kNN weak connectivity differs from known cloud geometry");
+    std::vector<uint32_t> exact_ids(90);
+    std::iota(exact_ids.begin(), exact_ids.end(), uint32_t{0});
+    print_weak_evidence("  Exact-10 kNN", exact_weak, exact_view, exact_ids);
     // Three deliberately separated clouds. This checks invariants and
     // determinism, NOT whether communities align with semantic relevance.
     for (size_t i = 0; i < 90; ++i) {
