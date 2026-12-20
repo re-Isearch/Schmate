@@ -9,9 +9,9 @@
 // Both strategies write a NEW index namespace; neither rewrites source
 // shards or silently publishes a replacement of live .hix/.obn/.txt files.
 enum class ShardMergePath {
-    FastReuseFp32,      // Same embedding model; no inference, new HNSW/codebook
-    FastReusePacked,    // Compatible PASS packed bytes; no requantization or inference
-    RebuildWithModel    // Reconstruct source text and run target embedder anew
+    FastReuseFp32 = 0,  // Same embedding model; no inference, new HNSW/codebook
+    RebuildWithModel = 1, // Reconstruct source text and run target embedder anew
+    FastReusePacked = 2   // Compatible PASS packed bytes; no requantization or inference
 };
 
 class ShardedIndex {
