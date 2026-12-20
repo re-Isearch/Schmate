@@ -2,11 +2,13 @@
 #include "AsterismProbe.hpp"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <iostream>
 #include <map>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 static void require(bool test, const char* message) {
@@ -167,6 +169,90 @@ static double hnsw_recall_at_k(
     return double(hits) / double(exact.size() * k);
 }
 
+
+static double fixture_distance_squared(size_t a, size_t b) {
+    const auto va = fixture_vector(a), vb = fixture_vector(b);
+    double sum = 0.0;
+    for (size_t d = 0; d < va.size(); ++d) {
+        const double delta = double(va[d]) - double(vb[d]);
+        sum += delta * delta;
+    }
+    return sum;
+}
+
+// Each HNSW edge is compared to the source point's exact 10-NN radius.
+// Cross-cloud edges cannot be exact top-10 neighbors in this fixture.
+// This is a geometric diagnostic, not a suggested edge-pruning policy.
+static void print_edge_distances(
+    const char* label,
+    const hnswlib::HierarchicalNSW<float>& index,
+    const std::vector<std::vector<size_t>>& exact) {
+    const auto ids = stable_ids(index);
+    std::vector<double> within_ratios, cross_ratios;
+    size_t top10_edges = 0, total = 0;
+    for (size_t u = 0; u < ids.size(); ++u) {
+        const size_t source = ids[u];
+        require(!exact[source].empty(), "missing exact reference neighbors");
+        const double radius = std::sqrt(
+            fixture_distance_squared(source, exact[source].back()));
+        require(radius > 0.0, "source exact-10th-neighbor radius must be positive");
+        const auto* links = index.get_linklist0(static_cast<hnswlib::tableint>(u));
+        const size_t degree = index.getListCount(
+            const_cast<hnswlib::linklistsizeint*>(links));
+        require(degree <= index.maxM0_, "L0 node degree out of range");
+        const auto* neighbors = reinterpret_cast<const hnswlib::tableint*>(links + 1);
+        for (size_t j = 0; j < degree; ++j) {
+            require(neighbors[j] < ids.size(), "L0 neighbor out of range");
+            const size_t destination = ids[neighbors[j]];
+            const double ratio =
+                std::sqrt(fixture_distance_squared(source, destination)) / radius;
+            require(std::isfinite(ratio), "invalid edge-distance ratio");
+            if (source / 30 == destination / 30)
+                within_ratios.push_back(ratio);
+            else
+                cross_ratios.push_back(ratio);
+            if (std::find(exact[source].begin(), exact[source].end(),
+                          destination) != exact[source].end())
+                ++top10_edges;
+            ++total;
+        }
+    }
+    auto show = [](const char* kind, std::vector<double>& ratios) {
+        std::sort(ratios.begin(), ratios.end());
+        std::cout << "  " << kind << " edges=" << ratios.size();
+        if (!ratios.empty()) {
+            const size_t last = ratios.size() - 1;
+            std::cout << " min=" << ratios.front()
+                      << " p50=" << ratios[last / 2]
+                      << " p90=" << ratios[last * 9 / 10]
+                      << " max=" << ratios.back();
+        }
+        std::cout << '\n';
+    };
+    std::cout << label
+              << " L0 edge length / source's exact 10th-neighbor distance:\n";
+    show("within-cloud", within_ratios);
+    show("cross-cloud ", cross_ratios);
+    std::cout << "  directed edges present in exact top-10="
+              << top10_edges << "/" << total << '\n';
+}
+
+static void print_recall_sweep(
+    const std::string& label,
+    hnswlib::HierarchicalNSW<float>& index,
+    const std::vector<std::vector<size_t>>& exact, size_t k) {
+    // searchKnn requests k+1 because the query itself is excluded.
+    // ef must be >= k+1 to make the retrieval budget comparable.
+    std::cout << label << " HNSW recall@" << k << " (excluding self):";
+    for (size_t ef : {size_t{11}, size_t{16}, size_t{24},
+                      size_t{40}, size_t{90}}) {
+        require(ef >= k + 1, "ef sweep budget smaller than retrieval size");
+        index.setEf(ef);
+        std::cout << " ef=" << ef << ":" << hnsw_recall_at_k(index, exact, k);
+    }
+    std::cout << '\n';
+}
+
 static void print_exact_graph(const std::vector<std::vector<size_t>>& exact) {
     std::array<std::array<size_t, 3>, 3> matrix{};
     for (size_t u = 0; u < exact.size(); ++u)
@@ -252,9 +338,8 @@ int main() {
               << pair_agreement(by_original_id(index, first), stable_baseline) << '\n';
 
     // Read recall before deleting the original fixture node.
-    index.setEf(90);
-    std::cout << "Original HNSW recall@" << recall_k << "="
-              << hnsw_recall_at_k(index, exact, recall_k) << '\n';
+    print_recall_sweep("Original", index, exact, recall_k);
+    print_edge_distances("Original", index, exact);
     index.markDelete(1004);
     const auto deleted = asterism::inspect_l0(index, 8);
     require(deleted.active_nodes == 89, "deleted node should not count");
@@ -297,10 +382,9 @@ int main() {
                                 center + float(original % 13) * 0.01f};
             shuffled.addPoint(v, original + 1000);
         }
-        shuffled.setEf(90);
-        std::cout << "Shuffle " << permutation_seed << " HNSW recall@"
-                  << recall_k << "="
-                  << hnsw_recall_at_k(shuffled, exact, recall_k) << '\n';
+        print_recall_sweep("Shuffle " + std::to_string(permutation_seed),
+                           shuffled, exact, recall_k);
+        print_edge_distances("Shuffled", shuffled, exact);
         const auto alt = asterism::inspect_l0(shuffled, 8);
         require(alt.active_nodes == 90 && alt.invalid_edges == 0,
                 "shuffled graph invariant violated");
