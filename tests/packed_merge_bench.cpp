@@ -46,29 +46,84 @@ static std::vector<std::vector<float>> vectors(size_t count, size_t dim,
     }
     return out;
 }
-static double recall(UnifiedIndex& graph,
-                     const std::vector<std::vector<float>>& corpus,
-                     const std::vector<std::vector<float>>& queries, size_t k) {
-    graph.setEf(std::max<size_t>(100, k * 5));
-    size_t matches = 0;
-    for (const auto& query : queries) {
-        std::vector<std::pair<double, size_t>> ranks;
-        ranks.reserve(corpus.size());
-        for (size_t i = 0; i < corpus.size(); ++i) {
-            double dist = 0;
-            for (size_t d = 0; d < query.size(); ++d) {
-                const double delta = double(query[d]) - corpus[i][d];
-                dist += delta * delta;
-            }
-            ranks.emplace_back(dist, i);
-        }
-        std::partial_sort(ranks.begin(), ranks.begin() + k, ranks.end());
-        std::unordered_set<size_t> expected;
-        for (size_t j = 0; j < k; ++j) expected.insert(ranks[j].second);
-        const auto found = graph.searchKnnCloserFirst(query.data(), k, false);
-        for (const auto& hit : found) matches += expected.count(size_t(hit.second));
+// Shared exact references distinguish encoding loss from approximate search.
+// The packed oracle invokes the identical SpaceQuantized PASS distance callback
+// HNSW uses, over every stored code (not a decoded-FP32 approximation).
+struct RecallReport {
+    double codec_ceiling = 0;
+    double hnsw_reencode_fp32 = 0;
+    double hnsw_packed_fp32 = 0;
+    double hnsw_reencode_codec = 0;
+    double hnsw_packed_codec = 0;
+};
+static RecallReport measure_recall(
+    UnifiedIndex& reencoded, UnifiedIndex& packed,
+    const std::vector<std::vector<float>>& corpus,
+    const std::vector<std::vector<float>>& queries, size_t k) {
+    const size_t dim = corpus.front().size();
+    const size_t ef = std::max<size_t>(100, k * 5);
+    reencoded.setEf(ef);
+    packed.setEf(ef);
+    SpaceQuantized<float> oracle(dim, StorageType::INT4,
+                                 QuantMode::NONE, OptBinMode::PASS);
+    const auto distance = oracle.get_dist_func();
+    const auto distance_param = oracle.get_dist_func_param();
+    const size_t code_size = oracle.get_data_size();
+    std::vector<std::vector<uint8_t>> codes;
+    codes.reserve(corpus.size());
+    for (size_t i = 0; i < corpus.size(); ++i) {
+        codes.push_back(packed.copy_packed_record(i));
+        if (codes.back().size() != code_size)
+            throw std::runtime_error("Codec oracle payload size mismatch");
     }
-    return double(matches) / double(queries.size() * k);
+    std::vector<uint8_t> query_code(oracle.get_query_data_size());
+    size_t ceiling_hits = 0, reencoded_fp32_hits = 0, packed_fp32_hits = 0;
+    size_t reencoded_codec_hits = 0, packed_codec_hits = 0;
+    for (const auto& query : queries) {
+        oracle.quantize_query(query.data(), query_code.data());
+        std::vector<std::pair<double, size_t>> fp32_ranks, codec_ranks;
+        fp32_ranks.reserve(corpus.size());
+        codec_ranks.reserve(corpus.size());
+        for (size_t i = 0; i < corpus.size(); ++i) {
+            double squared_l2 = 0;
+            for (size_t d = 0; d < dim; ++d) {
+                const double delta = double(query[d]) - corpus[i][d];
+                squared_l2 += delta * delta;
+            }
+            fp32_ranks.emplace_back(squared_l2, i);
+            codec_ranks.emplace_back(
+                double(distance(query_code.data(), codes[i].data(), distance_param)), i);
+        }
+        // Deterministic tie-breaking. INT4 produces many identical distances;
+        // an arbitrary top-k boundary would distort codec ceiling comparisons.
+        const auto rank_less = [](const auto& a, const auto& b) {
+            return a.first < b.first || (a.first == b.first && a.second < b.second);
+        };
+        std::partial_sort(fp32_ranks.begin(), fp32_ranks.begin() + k,
+                          fp32_ranks.end(), rank_less);
+        std::partial_sort(codec_ranks.begin(), codec_ranks.begin() + k,
+                          codec_ranks.end(), rank_less);
+        std::unordered_set<size_t> exact_fp32, exact_codec;
+        for (size_t j = 0; j < k; ++j) {
+            exact_fp32.insert(fp32_ranks[j].second);
+            exact_codec.insert(codec_ranks[j].second);
+        }
+        for (const auto id : exact_codec) ceiling_hits += exact_fp32.count(id);
+        for (const auto& result : reencoded.searchKnnCloserFirst(query.data(), k, false)) {
+            const size_t id = size_t(result.second);
+            reencoded_fp32_hits += exact_fp32.count(id);
+            reencoded_codec_hits += exact_codec.count(id);
+        }
+        for (const auto& result : packed.searchKnnCloserFirst(query.data(), k, false)) {
+            const size_t id = size_t(result.second);
+            packed_fp32_hits += exact_fp32.count(id);
+            packed_codec_hits += exact_codec.count(id);
+        }
+    }
+    const double denom = double(queries.size() * k);
+    return {double(ceiling_hits) / denom,
+            double(reencoded_fp32_hits) / denom, double(packed_fp32_hits) / denom,
+            double(reencoded_codec_hits) / denom, double(packed_codec_hits) / denom};
 }
 int main(int argc, char** argv) {
     try {
@@ -120,21 +175,30 @@ int main(int argc, char** argv) {
                 source.copy_packed_record(i < per ? i : i - per))
                 throw std::runtime_error("Packed transfer changed vector payload");
         }
-        const double recall_reencode = recall(reencoded, corpus, queries, k);
-        const double recall_packed = recall(packed, corpus, queries, k);
+        const auto report = measure_recall(reencoded, packed, corpus, queries, k);
         const double ms_reencode = elapsed(a,b), ms_packed = elapsed(c,d);
         std::cout << std::fixed << std::setprecision(3)
                   << "FP32-carried insertion: " << ms_reencode << " ms; recall@"
-                  << k << " (FP32 exact)=" << recall_reencode << '\n'
+                  << k << " (FP32 exact)=" << report.hnsw_reencode_fp32 << '\\n'
                   << "Packed-code insertion: " << ms_packed << " ms; recall@"
-                  << k << " (FP32 exact)=" << recall_packed << '\n'
+                  << k << " (FP32 exact)=" << report.hnsw_packed_fp32 << '\\n'
                   << "Build-time ratio (FP32/packed): "
-                  << ms_reencode / std::max(ms_packed, 0.001) << "x\n"
+                  << ms_reencode / std::max(ms_packed, 0.001) << "x\\n"
+                  << "Exact packed INT4 vs exact FP32 recall@" << k
+                  << " (codec ceiling): " << report.codec_ceiling << '\\n'
+                  << "FP32-carried HNSW vs exact packed INT4 recall@" << k
+                  << ": " << report.hnsw_reencode_codec << '\\n'
+                  << "Packed-code HNSW vs exact packed INT4 recall@" << k
+                  << ": " << report.hnsw_packed_codec << '\\n'
+                  << "FP32-carried HNSW vs exact FP32 recall@" << k
+                  << ": " << report.hnsw_reencode_fp32 << '\\n'
+                  << "Packed-code HNSW vs exact FP32 recall@" << k
+                  << ": " << report.hnsw_packed_fp32 << '\\n'
                   << "Process peak RSS after FP32 build: " << rss_after_reencode
-                  << " MiB; after packed build: " << rss_after_packed << " MiB\n"
+                  << " MiB; after packed build: " << rss_after_packed << " MiB\\n"
                   << "Peak RSS is cumulative, includes both source graphs and"
-                  << " retained FP32 corpus, and is NOT per-merge memory.\n"
-                  << "Payload byte mismatches: 0\n";
+                  << " retained FP32 corpus, and is NOT per-merge memory.\\n"
+                  << "Payload byte mismatches: 0\\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "packed_merge_bench: " << e.what() << '\n';
