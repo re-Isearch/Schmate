@@ -60,7 +60,8 @@ static void print_cloud_composition(const char* label,
     std::cout << label << ": communities=" << r.communities()
               << " directed_edges=" << r.directed_edges
               << " boundary_fraction=" << r.boundary_fraction()
-              << " passes=" << r.passes << '\n';
+              << " passes=" << r.passes
+              << " converged=" << (r.converged ? "yes" : "no") << '\n';
     std::cout << "  community  size  cloud_A  cloud_B  cloud_C\n";
     for (const auto& row : rows) {
         const auto& v = row.second;
@@ -268,12 +269,87 @@ static void print_exact_graph(const std::vector<std::vector<size_t>>& exact) {
     }
 }
 
+// Compare three interpretations of the *same* HNSW L0 graph:
+//   0: all navigation links (baseline)
+//   1: only links at most 2x the source's exact 10-NN radius
+//   2: only links at most 4x that radius
+// This does not mutate HNSW, and threshold values are fixture diagnostics,
+// not proposals for production community search.
+using ViewAssignments = std::array<std::vector<uint32_t>, 3>;
+
+static ViewAssignments inspect_views(
+    const char* run,
+    const hnswlib::HierarchicalNSW<float>& index,
+    const std::vector<std::vector<size_t>>& exact,
+    const std::vector<uint32_t>& exact_partition,
+    const ViewAssignments* original = nullptr) {
+    constexpr size_t passes = 32;
+    const auto ids = stable_ids(index);
+    std::vector<double> radius_squared(exact.size());
+    for (size_t u = 0; u < exact.size(); ++u) {
+        require(!exact[u].empty(), "missing exact neighbors");
+        radius_squared[u] = fixture_distance_squared(u, exact[u].back());
+        require(radius_squared[u] > 0.0, "zero exact local radius");
+    }
+    ViewAssignments assignments;
+    size_t all_edges = 0;
+    for (size_t view = 0; view < 3; ++view) {
+        const double multiplier = view == 1 ? 2.0 : 4.0;
+        size_t cross_kept = 0;
+        const auto report = view == 0
+            ? asterism::inspect_l0(index, passes, 42, &ids)
+            : asterism::inspect_l0(
+                index, passes, 42, &ids,
+                [&](hnswlib::tableint u, hnswlib::tableint v) {
+                    const size_t source = ids[u], target = ids[v];
+                    const bool keep =
+                        fixture_distance_squared(source, target) <=
+                        multiplier * multiplier * radius_squared[source];
+                    if (keep && source / 30 != target / 30) ++cross_kept;
+                    return keep;
+                });
+        require(report.active_nodes == exact.size() && report.invalid_edges == 0,
+                "ablation unexpectedly lost or invented nodes");
+        if (view == 0) all_edges = report.directed_edges;
+        else require(report.directed_edges <= all_edges,
+                     "restricted view increased edge count");
+        assignments[view] = by_original_id(index, report);
+        const std::string name = std::string(run) +
+            (view == 0 ? " all L0" : view == 1 ? " L0 <=2x radius" :
+                                                  " L0 <=4x radius");
+        std::cout << name << " comparison:"
+                  << " edges=" << report.directed_edges;
+        if (view > 0) std::cout << "/" << all_edges
+                                << " cross_cloud_kept=" << cross_kept;
+        std::cout << " pair_agreement_with_exact_partition="
+                  << pair_agreement(assignments[view], exact_partition);
+        if (original)
+            std::cout << " pair_agreement_with_original_same_view="
+                      << pair_agreement(assignments[view], (*original)[view]);
+        std::cout << '\n';
+        print_cloud_composition(name.c_str(), report, assignments[view]);
+    }
+    return assignments;
+}
+
 int main() {
     hnswlib::L2Space space(4);
     hnswlib::HierarchicalNSW<float> index(&space, 128, 8, 80, 42);
     constexpr size_t recall_k = 10;
     const auto exact = exhaustive_neighbors(recall_k);
     print_exact_graph(exact);
+    // The exact kNN control is independent of HNSW insertion order. Use the
+    // identical propagation routine on its directed 10-NN adjacency graph.
+    std::vector<std::vector<uint32_t>> exact_adjacency(exact.size());
+    for (size_t u = 0; u < exact.size(); ++u)
+        for (size_t v : exact[u])
+            exact_adjacency[u].push_back(static_cast<uint32_t>(v));
+    const auto exact_view = asterism::inspect_adjacency(exact_adjacency, 32, 42);
+    require(exact_view.active_nodes == 90 && exact_view.directed_edges == 900 &&
+                exact_view.invalid_edges == 0,
+            "exhaustive kNN graph has unexpected topology");
+    std::cout << "Exact-10 kNN community control (no HNSW graph):\n";
+    print_cloud_composition("  Exact-10 kNN", exact_view, exact_view.community);
     // Three deliberately separated clouds. This checks invariants and
     // determinism, NOT whether communities align with semantic relevance.
     for (size_t i = 0; i < 90; ++i) {
@@ -337,6 +413,9 @@ int main() {
     std::cout << "Original internal-vs-stable pair agreement="
               << pair_agreement(by_original_id(index, first), stable_baseline) << '\n';
 
+    const auto original_views =
+        inspect_views("Original", index, exact, exact_view.community);
+
     // Read recall before deleting the original fixture node.
     print_recall_sweep("Original", index, exact, recall_k);
     print_edge_distances("Original", index, exact);
@@ -385,6 +464,10 @@ int main() {
         print_recall_sweep("Shuffle " + std::to_string(permutation_seed),
                            shuffled, exact, recall_k);
         print_edge_distances("Shuffled", shuffled, exact);
+        const auto shuffled_views =
+            inspect_views(("Shuffle " + std::to_string(permutation_seed)).c_str(),
+                          shuffled, exact, exact_view.community, &original_views);
+        (void)shuffled_views;
         const auto alt = asterism::inspect_l0(shuffled, 8);
         require(alt.active_nodes == 90 && alt.invalid_edges == 0,
                 "shuffled graph invariant violated");
