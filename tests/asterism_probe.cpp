@@ -546,6 +546,74 @@ static ViewAssignments inspect_views(
     return assignments;
 }
 
+// An alternative use of HNSW: query it for each point's neighbors and
+// build a separate kNN graph, rather than interpreting L0 navigation links
+// as relationships. Adjacency is indexed by fixture original ID and
+// independent of HNSW internal tableint allocation. HNSW is not mutated.
+static std::vector<uint32_t> inspect_query_knn_graph(
+    const char* run,
+    const hnswlib::HierarchicalNSW<float>& index,
+    const std::vector<std::vector<size_t>>& exact,
+    const std::vector<uint32_t>& exact_partition,
+    const std::vector<uint32_t>* original_query_partition = nullptr) {
+    constexpr size_t passes = 32;
+    const size_t k = exact.front().size();
+    require(k > 0 && exact.size() == 90,
+            "query-kNN control needs the 90-vector reference");
+    std::vector<std::vector<uint32_t>> adjacency(exact.size());
+    size_t matches = 0, cross_cloud = 0;
+    for (size_t u = 0; u < exact.size(); ++u) {
+        const auto query = fixture_vector(u);
+        auto found = index.searchKnn(query.data(), k + 1);
+        auto& row = adjacency[u];
+        while (!found.empty()) {
+            const auto label = found.top().second;
+            found.pop();
+            require(label >= 1000 && label < 1090,
+                    "query graph returned an external label outside fixture");
+            const uint32_t v = static_cast<uint32_t>(label - 1000);
+            if (v == u) continue;
+            row.push_back(v);
+        }
+        // Canonicalize adjacency independently of priority-queue order.
+        std::sort(row.begin(), row.end());
+        require(std::adjacent_find(row.begin(), row.end()) == row.end(),
+                "query graph contains duplicate neighbors");
+        require(row.size() == k,
+                "HNSW query did not supply k non-self neighbors");
+        for (uint32_t v : row) {
+            if (std::find(exact[u].begin(), exact[u].end(), v) != exact[u].end())
+                ++matches;
+            if (u / 30 != v / 30) ++cross_cloud;
+        }
+    }
+    const auto report =
+        asterism::inspect_adjacency(adjacency, passes, 42);
+    const auto weak =
+        asterism::inspect_weak_components(adjacency);
+    require(report.active_nodes == exact.size() &&
+                report.invalid_edges == 0 &&
+                report.directed_edges == exact.size() * k,
+            "invalid HNSW-query-based kNN graph");
+    std::vector<uint32_t> ids(exact.size());
+    std::iota(ids.begin(), ids.end(), uint32_t{0});
+    const std::string name = std::string(run) + " HNSW-query-kNN";
+    std::cout << name
+              << " independent graph (not internal L0):"
+              << " exact_top" << k << "_overlap="
+              << matches << "/" << (exact.size() * k)
+              << " cross_cloud_edges=" << cross_cloud
+              << " pair_agreement_with_exact_partition="
+              << pair_agreement(report.community, exact_partition);
+    if (original_query_partition)
+        std::cout << " pair_agreement_with_original_query_graph="
+                  << pair_agreement(report.community, *original_query_partition);
+    std::cout << '\n';
+    print_cloud_composition(name.c_str(), report, report.community);
+    print_weak_evidence(name, weak, report, ids);
+    return report.community;
+}
+
 static void check_symmetry_fixture() {
     // One missing reverse (0->1), plus a mutual pair (1<->2).
     const std::vector<std::vector<uint32_t>> directed{{1}, {2}, {1}};
@@ -684,6 +752,10 @@ int main() {
 
     // Read recall before deleting the original fixture node.
     print_recall_sweep("Original", index, exact, recall_k);
+    // The sweep leaves ef=90. Query before deletion so all 90 labels exist.
+    const auto original_query_partition =
+        inspect_query_knn_graph("Original", index, exact,
+                                exact_view.community);
     print_edge_distances("Original", index, exact);
     index.markDelete(1004);
     const auto deleted = asterism::inspect_l0(index, 8);
@@ -729,6 +801,10 @@ int main() {
         }
         print_recall_sweep("Shuffle " + std::to_string(permutation_seed),
                            shuffled, exact, recall_k);
+        // Same ef=90 budget and 10-neighbor definition as the original.
+        inspect_query_knn_graph(
+            ("Shuffle " + std::to_string(permutation_seed)).c_str(),
+            shuffled, exact, exact_view.community, &original_query_partition);
         print_edge_distances("Shuffled", shuffled, exact);
         const auto shuffled_views =
             inspect_views(("Shuffle " + std::to_string(permutation_seed)).c_str(),
