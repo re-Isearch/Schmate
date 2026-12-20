@@ -5,11 +5,67 @@
 #include <iostream>
 #include <map>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
 static void require(bool test, const char* message) {
     if (!test) throw std::runtime_error(message);
+}
+
+// Compare partitions by original external label, never by HNSW internal ID.
+// Labels in independent runs are arbitrary; pairwise co-assignment is invariant.
+static std::vector<uint32_t> by_original_id(
+    const hnswlib::HierarchicalNSW<float>& index,
+    const asterism::L0Report& report) {
+    std::vector<uint32_t> assignment(90, asterism::L0Report::invalid);
+    for (size_t internal = 0; internal < report.community.size(); ++internal) {
+        const auto label = index.getExternalLabel(static_cast<hnswlib::tableint>(internal));
+        require(label >= 1000 && label < 1090, "external label outside fixture");
+        assignment[static_cast<size_t>(label - 1000)] = report.community[internal];
+    }
+    for (auto v : assignment)
+        require(v != asterism::L0Report::invalid, "missing original ID");
+    return assignment;
+}
+
+static double pair_agreement(const std::vector<uint32_t>& a,
+                             const std::vector<uint32_t>& b) {
+    require(a.size() == b.size(), "partition populations differ");
+    size_t agree = 0, pairs = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+        for (size_t j = i + 1; j < a.size(); ++j) {
+            agree += ((a[i] == a[j]) == (b[i] == b[j]));
+            ++pairs;
+        }
+    return pairs ? double(agree) / double(pairs) : 1.0;
+}
+
+static void print_cloud_composition(const char* label,
+                                    const asterism::L0Report& r,
+                                    const std::vector<uint32_t>& assignment) {
+    std::map<uint32_t, std::array<size_t, 3>> composition;
+    for (size_t original = 0; original < assignment.size(); ++original)
+        ++composition[assignment[original]][original / 30];
+    std::vector<std::pair<uint32_t, std::array<size_t, 3>>> rows(
+        composition.begin(), composition.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        const size_t sa = a.second[0] + a.second[1] + a.second[2];
+        const size_t sb = b.second[0] + b.second[1] + b.second[2];
+        return sa != sb ? sa > sb : a.first < b.first;
+    });
+    require(rows.size() == r.communities(), "reported community count inconsistent");
+    std::cout << label << ": communities=" << r.communities()
+              << " directed_edges=" << r.directed_edges
+              << " boundary_fraction=" << r.boundary_fraction()
+              << " passes=" << r.passes << '\n';
+    std::cout << "  community  size  cloud_A  cloud_B  cloud_C\n";
+    for (const auto& row : rows) {
+        const auto& v = row.second;
+        std::cout << "  " << row.first << "  "
+                  << (v[0] + v[1] + v[2]) << "  "
+                  << v[0] << "  " << v[1] << "  " << v[2] << '\n';
+    }
 }
 
 int main() {
@@ -95,4 +151,31 @@ int main() {
                   << (v[0] + v[1] + v[2]) << "  "
                   << v[0] << "  " << v[1] << "  " << v[2] << '\n';
     }
+    // Same 90 vectors and external labels, different insertion orders.
+    // Hold HNSW and propagation random seeds fixed to isolate insertion order.
+    const auto baseline = by_original_id(index, first);
+    for (uint32_t permutation_seed : {7u, 23u}) {
+        std::vector<size_t> insertion_order(90);
+        std::iota(insertion_order.begin(), insertion_order.end(), size_t{0});
+        std::mt19937 shuffle_rng(permutation_seed);
+        std::shuffle(insertion_order.begin(), insertion_order.end(), shuffle_rng);
+        hnswlib::HierarchicalNSW<float> shuffled(&space, 128, 8, 80, 42);
+        for (size_t original : insertion_order) {
+            const float center = float(original / 30) * 100.0f;
+            const float v[4] = {center + float(original % 5) * 0.02f,
+                                center + float(original % 7) * 0.03f,
+                                center + float(original % 11) * 0.04f,
+                                center + float(original % 13) * 0.01f};
+            shuffled.addPoint(v, original + 1000);
+        }
+        const auto alt = asterism::inspect_l0(shuffled, 8);
+        require(alt.active_nodes == 90 && alt.invalid_edges == 0,
+                "shuffled graph invariant violated");
+        const auto reordered = by_original_id(shuffled, alt);
+        std::cout << "Insertion shuffle seed=" << permutation_seed
+                  << " pair_agreement_with_original="
+                  << pair_agreement(baseline, reordered) << '\n';
+        print_cloud_composition("  Shuffled partition", alt, reordered);
+    }
+
 }
