@@ -68,6 +68,48 @@ static void print_cloud_composition(const char* label,
     }
 }
 
+
+static std::vector<uint32_t> stable_ids(const hnswlib::HierarchicalNSW<float>& index) {
+    std::vector<uint32_t> ids(index.cur_element_count.load());
+    for (size_t u = 0; u < ids.size(); ++u) {
+        const auto label = index.getExternalLabel(static_cast<hnswlib::tableint>(u));
+        require(label >= 1000 && label < 1090, "external label outside fixture");
+        ids[u] = static_cast<uint32_t>(label - 1000);
+    }
+    return ids;
+}
+
+// Each entry counts directed edges from one known cloud to another.
+static void print_cloud_edges(const char* label,
+                              const hnswlib::HierarchicalNSW<float>& index) {
+    std::array<std::array<size_t, 3>, 3> matrix{};
+    const auto ids = stable_ids(index);
+    for (size_t u = 0; u < ids.size(); ++u) {
+        const auto* links = index.get_linklist0(static_cast<hnswlib::tableint>(u));
+        const auto degree = index.getListCount(
+            const_cast<hnswlib::linklistsizeint*>(links));
+        require(degree <= index.maxM0_, "invalid degree");
+        const auto* neighbors = reinterpret_cast<const hnswlib::tableint*>(links + 1);
+        for (size_t j = 0; j < degree; ++j) {
+            require(neighbors[j] < ids.size(), "invalid neighbor");
+            ++matrix[ids[u] / 30][ids[neighbors[j]] / 30];
+        }
+    }
+    std::cout << label << " L0 directed edges (rows=from, columns=to):\n"
+              << "         A    B    C\n";
+    size_t cross = 0, total = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        std::cout << "  " << char('A' + i) << "     ";
+        for (size_t j = 0; j < 3; ++j) {
+            std::cout << matrix[i][j] << "  ";
+            total += matrix[i][j];
+            if (i != j) cross += matrix[i][j];
+        }
+        std::cout << '\n';
+    }
+    std::cout << "  cross_cloud=" << cross << "/" << total << '\n';
+}
+
 int main() {
     hnswlib::L2Space space(4);
     hnswlib::HierarchicalNSW<float> index(&space, 128, 8, 80, 42);
@@ -126,6 +168,14 @@ int main() {
     require(row_total == 90 && column_totals == (std::array<size_t, 3>{30, 30, 30}),
             "contingency totals do not match synthetic clouds");
 
+    const auto original_ids = stable_ids(index);
+    const auto stable_first = asterism::inspect_l0(index, 8, 42, &original_ids);
+    const auto stable_baseline = by_original_id(index, stable_first);
+    print_cloud_edges("Original", index);
+    print_cloud_composition("Stable-ID original", stable_first, stable_baseline);
+    std::cout << "Original internal-vs-stable pair agreement="
+              << pair_agreement(by_original_id(index, first), stable_baseline) << '\n';
+
     index.markDelete(1004);
     const auto deleted = asterism::inspect_l0(index, 8);
     require(deleted.active_nodes == 89, "deleted node should not count");
@@ -172,6 +222,17 @@ int main() {
         require(alt.active_nodes == 90 && alt.invalid_edges == 0,
                 "shuffled graph invariant violated");
         const auto reordered = by_original_id(shuffled, alt);
+        print_cloud_edges("Shuffled", shuffled);
+        const auto permuted_ids = stable_ids(shuffled);
+        const auto stable_alt = asterism::inspect_l0(shuffled, 8, 42, &permuted_ids);
+        const auto stable_reordered = by_original_id(shuffled, stable_alt);
+        std::cout << "Stable-ID shuffle seed=" << permutation_seed
+                  << " pair_agreement_with_stable_original="
+                  << pair_agreement(stable_baseline, stable_reordered)
+                  << " internal_vs_stable="
+                  << pair_agreement(reordered, stable_reordered) << '\n';
+        print_cloud_composition("  Stable-ID shuffled partition",
+                                stable_alt, stable_reordered);
         std::cout << "Insertion shuffle seed=" << permutation_seed
                   << " pair_agreement_with_original="
                   << pair_agreement(baseline, reordered) << '\n';
