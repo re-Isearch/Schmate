@@ -211,6 +211,66 @@ inline WeakComponents inspect_weak_components(
     return result;
 }
 
+// Read-only symmetrized view. Every observed u->v link becomes a vote in
+// both directions, unless v->u already exists. Duplicate edges are removed
+// rather than accidentally given extra votes. The source graph is unchanged.
+struct SymmetrizedAdjacency {
+    std::vector<std::vector<uint32_t>> adjacency;
+    size_t original_directed_edges = 0;
+    size_t reciprocal_original_edges = 0;
+    size_t added_reverse_edges = 0;
+};
+
+inline SymmetrizedAdjacency symmetrize_adjacency(
+    const std::vector<std::vector<uint32_t>>& adjacency,
+    const std::vector<uint8_t>* active = nullptr) {
+    const size_t n = adjacency.size();
+    if (n > std::numeric_limits<uint32_t>::max())
+        throw std::length_error("Asterism adjacency IDs require uint32_t");
+    if (active && active->size() != n)
+        throw std::invalid_argument("Asterism active mask length mismatch");
+    auto live = [&](size_t u) { return !active || (*active)[u] != 0; };
+
+    SymmetrizedAdjacency result;
+    result.adjacency.resize(n);
+    for (size_t u = 0; u < n; ++u) {
+        if (!live(u)) continue;
+        auto& row = result.adjacency[u];
+        for (uint32_t v : adjacency[u]) {
+            if (v >= n)
+                throw std::runtime_error("Asterism symmetry edge out of range");
+            if (live(v)) row.push_back(v);
+        }
+        std::sort(row.begin(), row.end());
+        row.erase(std::unique(row.begin(), row.end()), row.end());
+        result.original_directed_edges += row.size();
+    }
+
+    // Work from an unmodified directed snapshot when measuring reciprocity.
+    std::vector<std::vector<uint32_t>> missing_reverse(n);
+    for (size_t u = 0; u < n; ++u) {
+        if (!live(u)) continue;
+        for (uint32_t v : result.adjacency[u]) {
+            const auto& reverse = result.adjacency[v];
+            if (std::binary_search(reverse.begin(), reverse.end(),
+                                   static_cast<uint32_t>(u))) {
+                ++result.reciprocal_original_edges;
+            } else {
+                missing_reverse[v].push_back(static_cast<uint32_t>(u));
+                ++result.added_reverse_edges;
+            }
+        }
+    }
+    for (size_t u = 0; u < n; ++u) {
+        auto& row = result.adjacency[u];
+        row.insert(row.end(), missing_reverse[u].begin(),
+                   missing_reverse[u].end());
+        std::sort(row.begin(), row.end());
+        row.erase(std::unique(row.begin(), row.end()), row.end());
+    }
+    return result;
+}
+
 // HNSW L0 snapshot. An optional edge predicate acts only during inspection;
 // neither HNSW navigation nor its stored edges are altered.
 // Predicate arguments are HNSW internal IDs, not external labels.
