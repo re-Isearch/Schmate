@@ -179,26 +179,26 @@ int main(int argc, char** argv) {
         const double ms_reencode = elapsed(a,b), ms_packed = elapsed(c,d);
         std::cout << std::fixed << std::setprecision(3)
                   << "FP32-carried insertion: " << ms_reencode << " ms; recall@"
-                  << k << " (FP32 exact)=" << report.hnsw_reencode_fp32 << '\\n'
+                  << k << " (FP32 exact)=" << report.hnsw_reencode_fp32 << '\n'
                   << "Packed-code insertion: " << ms_packed << " ms; recall@"
-                  << k << " (FP32 exact)=" << report.hnsw_packed_fp32 << '\\n'
+                  << k << " (FP32 exact)=" << report.hnsw_packed_fp32 << '\n'
                   << "Build-time ratio (FP32/packed): "
-                  << ms_reencode / std::max(ms_packed, 0.001) << "x\\n"
+                  << ms_reencode / std::max(ms_packed, 0.001) << "x\n"
                   << "Exact packed INT4 vs exact FP32 recall@" << k
-                  << " (codec ceiling): " << report.codec_ceiling << '\\n'
+                  << " (codec ceiling): " << report.codec_ceiling << '\n'
                   << "FP32-carried HNSW vs exact packed INT4 recall@" << k
-                  << ": " << report.hnsw_reencode_codec << '\\n'
+                  << ": " << report.hnsw_reencode_codec << '\n'
                   << "Packed-code HNSW vs exact packed INT4 recall@" << k
-                  << ": " << report.hnsw_packed_codec << '\\n'
+                  << ": " << report.hnsw_packed_codec << '\n'
                   << "FP32-carried HNSW vs exact FP32 recall@" << k
-                  << ": " << report.hnsw_reencode_fp32 << '\\n'
+                  << ": " << report.hnsw_reencode_fp32 << '\n'
                   << "Packed-code HNSW vs exact FP32 recall@" << k
-                  << ": " << report.hnsw_packed_fp32 << '\\n'
+                  << ": " << report.hnsw_packed_fp32 << '\n'
                   << "Process peak RSS after FP32 build: " << rss_after_reencode
-                  << " MiB; after packed build: " << rss_after_packed << " MiB\\n"
+                  << " MiB; after packed build: " << rss_after_packed << " MiB\n"
                   << "Peak RSS is cumulative, includes both source graphs and"
-                  << " retained FP32 corpus, and is NOT per-merge memory.\\n"
-                  << "Payload byte mismatches: 0\\n";
+                  << " retained FP32 corpus, and is NOT per-merge memory.\n"
+                  << "Payload byte mismatches: 0\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "packed_merge_bench: " << e.what() << '\n';
