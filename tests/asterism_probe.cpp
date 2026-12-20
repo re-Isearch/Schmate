@@ -110,9 +110,84 @@ static void print_cloud_edges(const char* label,
     std::cout << "  cross_cloud=" << cross << "/" << total << '\n';
 }
 
+
+static std::array<float, 4> fixture_vector(size_t original) {
+    const float center = float(original / 30) * 100.0f;
+    return {center + float(original % 5) * 0.02f,
+            center + float(original % 7) * 0.03f,
+            center + float(original % 11) * 0.04f,
+            center + float(original % 13) * 0.01f};
+}
+
+static std::vector<std::vector<size_t>> exhaustive_neighbors(size_t k) {
+    std::vector<std::vector<size_t>> exact(90);
+    for (size_t u = 0; u < 90; ++u) {
+        const auto a = fixture_vector(u);
+        std::vector<std::pair<double, size_t>> distances;
+        for (size_t v = 0; v < 90; ++v) {
+            if (v == u) continue;
+            const auto b = fixture_vector(v);
+            double distance = 0.0;
+            for (size_t d = 0; d < a.size(); ++d) {
+                const double delta = double(a[d]) - double(b[d]);
+                distance += delta * delta;
+            }
+            distances.emplace_back(distance, v);
+        }
+        std::sort(distances.begin(), distances.end());
+        for (size_t j = 0; j < k; ++j) exact[u].push_back(distances[j].second);
+    }
+    return exact;
+}
+
+// Query the index with its own vectors. Exclude the query vector itself;
+// only the remaining top-k neighbors count toward recall.
+static double hnsw_recall_at_k(
+    const hnswlib::HierarchicalNSW<float>& index,
+    const std::vector<std::vector<size_t>>& exact, size_t k) {
+    size_t hits = 0;
+    for (size_t u = 0; u < exact.size(); ++u) {
+        const auto query = fixture_vector(u);
+        auto results = index.searchKnn(query.data(), k + 1);
+        std::vector<size_t> returned;
+        while (!results.empty()) {
+            const auto external_label = results.top().second;
+            results.pop();
+            require(external_label >= 1000 && external_label < 1090,
+                    "search returned unknown external label");
+            const size_t original = static_cast<size_t>(external_label - 1000);
+            if (original != u) returned.push_back(original);
+        }
+        // Identical coordinates can create distance ties. This reports
+        // overlap with the deterministic exact ranking, not distance regret.
+        for (size_t v : returned)
+            if (std::find(exact[u].begin(), exact[u].end(), v) != exact[u].end())
+                ++hits;
+    }
+    return double(hits) / double(exact.size() * k);
+}
+
+static void print_exact_graph(const std::vector<std::vector<size_t>>& exact) {
+    std::array<std::array<size_t, 3>, 3> matrix{};
+    for (size_t u = 0; u < exact.size(); ++u)
+        for (size_t v : exact[u])
+            ++matrix[u / 30][v / 30];
+    std::cout << "Exact directed kNN graph (k=" << exact.front().size()
+              << ", independent of insertion order):\n"
+              << "         A    B    C\n";
+    for (size_t i = 0; i < 3; ++i) {
+        std::cout << "  " << char('A' + i) << "     ";
+        for (size_t j = 0; j < 3; ++j) std::cout << matrix[i][j] << "  ";
+        std::cout << '\n';
+    }
+}
+
 int main() {
     hnswlib::L2Space space(4);
     hnswlib::HierarchicalNSW<float> index(&space, 128, 8, 80, 42);
+    constexpr size_t recall_k = 10;
+    const auto exact = exhaustive_neighbors(recall_k);
+    print_exact_graph(exact);
     // Three deliberately separated clouds. This checks invariants and
     // determinism, NOT whether communities align with semantic relevance.
     for (size_t i = 0; i < 90; ++i) {
@@ -176,6 +251,10 @@ int main() {
     std::cout << "Original internal-vs-stable pair agreement="
               << pair_agreement(by_original_id(index, first), stable_baseline) << '\n';
 
+    // Read recall before deleting the original fixture node.
+    index.setEf(90);
+    std::cout << "Original HNSW recall@" << recall_k << "="
+              << hnsw_recall_at_k(index, exact, recall_k) << '\n';
     index.markDelete(1004);
     const auto deleted = asterism::inspect_l0(index, 8);
     require(deleted.active_nodes == 89, "deleted node should not count");
@@ -218,6 +297,10 @@ int main() {
                                 center + float(original % 13) * 0.01f};
             shuffled.addPoint(v, original + 1000);
         }
+        shuffled.setEf(90);
+        std::cout << "Shuffle " << permutation_seed << " HNSW recall@"
+                  << recall_k << "="
+                  << hnsw_recall_at_k(shuffled, exact, recall_k) << '\n';
         const auto alt = asterism::inspect_l0(shuffled, 8);
         require(alt.active_nodes == 90 && alt.invalid_edges == 0,
                 "shuffled graph invariant violated");
