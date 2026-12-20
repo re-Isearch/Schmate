@@ -145,25 +145,91 @@ inline L0Report inspect_adjacency(
     return result;
 }
 
-// HNSW L0 snapshot. An optional edge predicate is used only while copying
-// L0 links for analysis; it does not delete or rewire the original graph.
-// Predicate arguments are HNSW *internal* IDs, not external labels.
+// An immutable-in-memory view of one quiescent HNSW L0 graph.
+// Edges remain directed, and all node indices are HNSW internal tableints.
+struct L0Snapshot {
+    std::vector<std::vector<uint32_t>> adjacency;
+    std::vector<uint8_t> active;
+};
+
+// Weak connectivity treats each directed link as an undirected connection.
+// This does not assign communities or inspect vector distances.
+struct WeakComponents {
+    std::vector<uint32_t> component;  // one root per active internal node
+    std::vector<size_t> component_sizes;  // descending
+    size_t active_nodes = 0;
+    size_t components() const { return component_sizes.size(); }
+};
+
+inline WeakComponents inspect_weak_components(
+    const std::vector<std::vector<uint32_t>>& adjacency,
+    const std::vector<uint8_t>* active = nullptr) {
+    const size_t n = adjacency.size();
+    if (n > std::numeric_limits<uint32_t>::max())
+        throw std::length_error("Asterism adjacency IDs require uint32_t");
+    if (active && active->size() != n)
+        throw std::invalid_argument("Asterism active mask length mismatch");
+    std::vector<uint32_t> parent(n);
+    std::iota(parent.begin(), parent.end(), uint32_t{0});
+    std::vector<size_t> weight(n, 1);
+    auto live = [&](size_t u) { return !active || (*active)[u] != 0; };
+    auto root = [&](uint32_t u) {
+        while (parent[u] != u) {
+            parent[u] = parent[parent[u]];
+            u = parent[u];
+        }
+        return u;
+    };
+    for (size_t u = 0; u < n; ++u) {
+        if (!live(u)) continue;
+        for (uint32_t v : adjacency[u]) {
+            if (v >= n)
+                throw std::runtime_error("Asterism weak-component edge out of range");
+            if (!live(v)) continue;
+            uint32_t a = root(static_cast<uint32_t>(u));
+            uint32_t b = root(v);
+            if (a == b) continue;
+            if (weight[a] < weight[b]) std::swap(a, b);
+            parent[b] = a;
+            weight[a] += weight[b];
+        }
+    }
+    WeakComponents result;
+    result.component.assign(n, L0Report::invalid);
+    std::unordered_map<uint32_t, size_t> sizes;
+    for (size_t u = 0; u < n; ++u) {
+        if (!live(u)) continue;
+        const uint32_t c = root(static_cast<uint32_t>(u));
+        result.component[u] = c;
+        ++sizes[c];
+        ++result.active_nodes;
+    }
+    for (const auto& entry : sizes)
+        result.component_sizes.push_back(entry.second);
+    std::sort(result.component_sizes.begin(), result.component_sizes.end(),
+              std::greater<size_t>());
+    return result;
+}
+
+// HNSW L0 snapshot. An optional edge predicate acts only during inspection;
+// neither HNSW navigation nor its stored edges are altered.
+// Predicate arguments are HNSW internal IDs, not external labels.
 template <typename dist_t>
-L0Report inspect_l0(
+L0Snapshot snapshot_l0(
     const hnswlib::HierarchicalNSW<dist_t>& index,
-    size_t max_passes = 8, uint32_t seed = 42,
-    const std::vector<uint32_t>* stable_ids = nullptr,
     const std::function<bool(hnswlib::tableint, hnswlib::tableint)>&
         allow_edge = {}) {
     const size_t n = index.cur_element_count.load();
     if (n > std::numeric_limits<uint32_t>::max())
         throw std::length_error("Asterism L0 internal IDs require uint32_t");
-    std::vector<uint8_t> active(n);
+    L0Snapshot snapshot;
+    snapshot.active.resize(n);
     for (size_t u = 0; u < n; ++u)
-        active[u] = !index.isMarkedDeleted(static_cast<hnswlib::tableint>(u));
-    std::vector<std::vector<uint32_t>> adjacency(n);
+        snapshot.active[u] =
+            !index.isMarkedDeleted(static_cast<hnswlib::tableint>(u));
+    snapshot.adjacency.resize(n);
     for (size_t u = 0; u < n; ++u) {
-        if (!active[u]) continue;
+        if (!snapshot.active[u]) continue;
         const auto* links =
             index.get_linklist0(static_cast<hnswlib::tableint>(u));
         const size_t degree = index.getListCount(
@@ -174,14 +240,28 @@ L0Report inspect_l0(
             reinterpret_cast<const hnswlib::tableint*>(links + 1);
         for (size_t j = 0; j < degree; ++j) {
             const size_t v = ids[j];
-            if (v < n && !active[v]) continue;
-            if (v < n && allow_edge &&
+            if (v >= n)
+                throw std::runtime_error("Asterism found invalid L0 neighbor ID");
+            if (!snapshot.active[v]) continue;
+            if (allow_edge &&
                 !allow_edge(static_cast<hnswlib::tableint>(u),
                             static_cast<hnswlib::tableint>(v))) continue;
-            adjacency[u].push_back(static_cast<uint32_t>(v));
+            snapshot.adjacency[u].push_back(static_cast<uint32_t>(v));
         }
     }
-    return inspect_adjacency(adjacency, max_passes, seed, stable_ids, &active);
+    return snapshot;
+}
+
+template <typename dist_t>
+L0Report inspect_l0(
+    const hnswlib::HierarchicalNSW<dist_t>& index,
+    size_t max_passes = 8, uint32_t seed = 42,
+    const std::vector<uint32_t>* stable_ids = nullptr,
+    const std::function<bool(hnswlib::tableint, hnswlib::tableint)>&
+        allow_edge = {}) {
+    const auto snapshot = snapshot_l0(index, allow_edge);
+    return inspect_adjacency(snapshot.adjacency, max_passes, seed,
+                             stable_ids, &snapshot.active);
 }
 
 } // namespace asterism
