@@ -450,7 +450,30 @@ static ViewAssignments inspect_views(
     return assignments;
 }
 
+static void check_symmetry_fixture() {
+    // One missing reverse (0->1), plus a mutual pair (1<->2).
+    const std::vector<std::vector<uint32_t>> directed{{1}, {2}, {1}};
+    const auto symmetric = asterism::symmetrize_adjacency(directed);
+    require(symmetric.original_directed_edges == 3 &&
+                symmetric.reciprocal_original_edges == 2 &&
+                symmetric.added_reverse_edges == 1,
+            "small directed-graph reciprocity regression");
+    require(symmetric.adjacency ==
+                (std::vector<std::vector<uint32_t>>{{1}, {0, 2}, {1}}),
+            "symmetrized adjacency does not contain expected reverse");
+    const auto repeated = asterism::symmetrize_adjacency(symmetric.adjacency);
+    require(repeated.added_reverse_edges == 0 &&
+                repeated.adjacency == symmetric.adjacency,
+            "symmetrization should be idempotent");
+    const std::vector<uint8_t> active{1, 0, 1};
+    const auto masked = asterism::symmetrize_adjacency(directed, &active);
+    require(masked.original_directed_edges == 0 &&
+                masked.added_reverse_edges == 0,
+            "deleted/inactive nodes must not cast or receive votes");
+}
+
 int main() {
+    check_symmetry_fixture();
     hnswlib::L2Space space(4);
     hnswlib::HierarchicalNSW<float> index(&space, 128, 8, 80, 42);
     constexpr size_t recall_k = 10;
