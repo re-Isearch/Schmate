@@ -28,6 +28,7 @@ struct L0Report {
     size_t invalid_edges = 0;
     size_t passes = 0;
     size_t changes = 0;
+    bool converged = false;  // false when the pass budget was exhausted
     size_t boundary_edges = 0;
     size_t communities() const { return community_sizes.size(); }
     double largest_fraction() const {
@@ -39,40 +40,45 @@ struct L0Report {
     }
 };
 
-template <typename dist_t>
-L0Report inspect_l0(const hnswlib::HierarchicalNSW<dist_t>& index,
-                    size_t max_passes = 8, uint32_t seed = 42,
-                    const std::vector<uint32_t>* stable_ids = nullptr) {
-    const size_t n = index.cur_element_count.load();
+// Analyze a directed adjacency graph using the same label propagation as
+// the HNSW probe. Nodes are identified by their positions in adjacency;
+// stable_ids only determine initial labels and visitation ordering.
+// Optional active marks deleted nodes without assigning them a community.
+// Graph is a snapshot: no topology changes occur during propagation.
+inline L0Report inspect_adjacency(
+    const std::vector<std::vector<uint32_t>>& adjacency,
+    size_t max_passes = 8, uint32_t seed = 42,
+    const std::vector<uint32_t>* stable_ids = nullptr,
+    const std::vector<uint8_t>* active = nullptr) {
+    const size_t n = adjacency.size();
     if (n > std::numeric_limits<uint32_t>::max())
-        throw std::length_error("Asterism L0 internal IDs require uint32_t");
+        throw std::length_error("Asterism adjacency IDs require uint32_t");
     if (stable_ids && stable_ids->size() != n)
         throw std::invalid_argument("Asterism stable ID vector length mismatch");
+    if (active && active->size() != n)
+        throw std::invalid_argument("Asterism active mask length mismatch");
+
     L0Report result;
     result.community.assign(n, L0Report::invalid);
-    std::vector<std::vector<uint32_t>> adjacency(n);
+    std::vector<std::vector<uint32_t>> valid_edges(n);
     std::vector<uint32_t> order;
     order.reserve(n);
-    // Snapshot once. Never retain pointers to mutable HNSW link arrays.
+    size_t max_degree = 0;
+    auto is_live = [&](size_t u) { return !active || (*active)[u] != 0; };
     for (size_t u = 0; u < n; ++u) {
-        if (index.isMarkedDeleted(static_cast<hnswlib::tableint>(u))) continue;
+        if (!is_live(u)) continue;
         result.community[u] = stable_ids ? (*stable_ids)[u] : static_cast<uint32_t>(u);
         order.push_back(static_cast<uint32_t>(u));
-        const auto* links = index.get_linklist0(static_cast<hnswlib::tableint>(u));
-        const size_t degree = index.getListCount(const_cast<hnswlib::linklistsizeint*>(links));
-        if (degree > index.maxM0_)
-            throw std::runtime_error("Asterism found oversized L0 degree");
-        const auto* ids = reinterpret_cast<const hnswlib::tableint*>(links + 1);
-        for (size_t j = 0; j < degree; ++j) {
-            const size_t v = ids[j];
+        for (uint32_t v : adjacency[u]) {
             if (v >= n) {
                 ++result.invalid_edges;
                 continue;
             }
-            if (index.isMarkedDeleted(static_cast<hnswlib::tableint>(v))) continue;
-            adjacency[u].push_back(static_cast<uint32_t>(v));
+            if (!is_live(v)) continue;
+            valid_edges[u].push_back(v);
             ++result.directed_edges;
         }
+        max_degree = std::max(max_degree, valid_edges[u].size());
     }
     result.active_nodes = order.size();
     if (stable_ids) {
@@ -82,22 +88,23 @@ L0Report inspect_l0(const hnswlib::HierarchicalNSW<dist_t>& index,
         for (size_t i = 1; i < order.size(); ++i)
             if ((*stable_ids)[order[i-1]] == (*stable_ids)[order[i]])
                 throw std::invalid_argument("Asterism requires unique stable IDs");
-        for (auto u : order)
+        for (uint32_t u : order)
             if ((*stable_ids)[u] == L0Report::invalid)
-                throw std::invalid_argument("Asterism stable ID collides with invalid sentinel");
+                throw std::invalid_argument(
+                    "Asterism stable ID collides with invalid sentinel");
     }
 
     std::mt19937 rng(seed);
     std::unordered_map<uint32_t, uint32_t> freq;
-    freq.reserve(index.maxM0_ + 1);
+    freq.reserve(max_degree + 1);
     for (size_t pass = 0; pass < max_passes; ++pass) {
         bool changed = false;
         std::shuffle(order.begin(), order.end(), rng);
         for (uint32_t u : order) {
-            if (adjacency[u].empty()) continue;
+            if (valid_edges[u].empty()) continue;
             freq.clear();
             uint32_t best = result.community[u], best_count = 0;
-            for (uint32_t v : adjacency[u]) {
+            for (uint32_t v : valid_edges[u]) {
                 const uint32_t label = result.community[v];
                 if (label == L0Report::invalid) continue;
                 const uint32_t count = ++freq[label];
@@ -113,7 +120,10 @@ L0Report inspect_l0(const hnswlib::HierarchicalNSW<dist_t>& index,
             }
         }
         ++result.passes;
-        if (!changed) break;
+        if (!changed) {
+            result.converged = true;
+            break;
+        }
     }
 
     std::unordered_map<uint32_t, size_t> sizes;
@@ -128,10 +138,50 @@ L0Report inspect_l0(const hnswlib::HierarchicalNSW<dist_t>& index,
 
     for (size_t u = 0; u < n; ++u) {
         if (result.community[u] == L0Report::invalid) continue;
-        for (uint32_t v : adjacency[u])
-            if (result.community[u] != result.community[v]) ++result.boundary_edges;
+        for (uint32_t v : valid_edges[u])
+            if (result.community[u] != result.community[v])
+                ++result.boundary_edges;
     }
     return result;
+}
+
+// HNSW L0 snapshot. An optional edge predicate is used only while copying
+// L0 links for analysis; it does not delete or rewire the original graph.
+// Predicate arguments are HNSW *internal* IDs, not external labels.
+template <typename dist_t>
+L0Report inspect_l0(
+    const hnswlib::HierarchicalNSW<dist_t>& index,
+    size_t max_passes = 8, uint32_t seed = 42,
+    const std::vector<uint32_t>* stable_ids = nullptr,
+    const std::function<bool(hnswlib::tableint, hnswlib::tableint)>&
+        allow_edge = {}) {
+    const size_t n = index.cur_element_count.load();
+    if (n > std::numeric_limits<uint32_t>::max())
+        throw std::length_error("Asterism L0 internal IDs require uint32_t");
+    std::vector<uint8_t> active(n);
+    for (size_t u = 0; u < n; ++u)
+        active[u] = !index.isMarkedDeleted(static_cast<hnswlib::tableint>(u));
+    std::vector<std::vector<uint32_t>> adjacency(n);
+    for (size_t u = 0; u < n; ++u) {
+        if (!active[u]) continue;
+        const auto* links =
+            index.get_linklist0(static_cast<hnswlib::tableint>(u));
+        const size_t degree = index.getListCount(
+            const_cast<hnswlib::linklistsizeint*>(links));
+        if (degree > index.maxM0_)
+            throw std::runtime_error("Asterism found oversized L0 degree");
+        const auto* ids =
+            reinterpret_cast<const hnswlib::tableint*>(links + 1);
+        for (size_t j = 0; j < degree; ++j) {
+            const size_t v = ids[j];
+            if (v < n && !active[v]) continue;
+            if (v < n && allow_edge &&
+                !allow_edge(static_cast<hnswlib::tableint>(u),
+                            static_cast<hnswlib::tableint>(v))) continue;
+            adjacency[u].push_back(static_cast<uint32_t>(v));
+        }
+    }
+    return inspect_adjacency(adjacency, max_passes, seed, stable_ids, &active);
 }
 
 } // namespace asterism
