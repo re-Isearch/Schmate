@@ -1,6 +1,9 @@
 // Asterism's first Hunt: inspect L0 topology without altering search behavior.
 #include "AsterismProbe.hpp"
+#include <algorithm>
+#include <array>
 #include <iostream>
+#include <map>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -37,6 +40,36 @@ int main() {
     require(first.boundary_edges <= first.directed_edges,
             "invalid boundary count");
 
+    // Known-cloud contingency: a diagnostic, not a correctness oracle.
+    // The test inserts labels 1000..1089 in order, hence internal IDs
+    // 0..29, 30..59 and 60..89 identify the three synthetic clouds.
+    // Group by community label, then display rows by decreasing size.
+    std::map<uint32_t, std::array<size_t, 3>> composition;
+    for (size_t internal_id = 0; internal_id < first.community.size(); ++internal_id) {
+        const uint32_t community = first.community[internal_id];
+        require(community != asterism::L0Report::invalid,
+                "unexpected inactive node in initial snapshot");
+        ++composition[community][internal_id / 30];
+    }
+    std::vector<std::pair<uint32_t, std::array<size_t, 3>>> rows(
+        composition.begin(), composition.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        const auto asize = a.second[0] + a.second[1] + a.second[2];
+        const auto bsize = b.second[0] + b.second[1] + b.second[2];
+        return asize != bsize ? asize > bsize : a.first < b.first;
+    });
+    require(rows.size() == first.communities(),
+            "contingency/community count mismatch");
+    std::array<size_t, 3> column_totals{};
+    size_t row_total = 0;
+    for (const auto& row : rows) {
+        const size_t count = row.second[0] + row.second[1] + row.second[2];
+        row_total += count;
+        for (size_t c = 0; c < 3; ++c) column_totals[c] += row.second[c];
+    }
+    require(row_total == 90 && column_totals == (std::array<size_t, 3>{30, 30, 30}),
+            "contingency totals do not match synthetic clouds");
+
     index.markDelete(1004);
     const auto deleted = asterism::inspect_l0(index, 8);
     require(deleted.active_nodes == 89, "deleted node should not count");
@@ -54,4 +87,12 @@ int main() {
               << " largest_fraction=" << first.largest_fraction()
               << " boundary_fraction=" << first.boundary_fraction()
               << " after_delete=" << deleted.active_nodes << '\n';
+    std::cout << "Community composition (internal IDs, not external labels):\\n"
+              << "  community  size  cloud_A  cloud_B  cloud_C\\n";
+    for (const auto& row : rows) {
+        const auto& v = row.second;
+        std::cout << "  " << row.first << "  "
+                  << (v[0] + v[1] + v[2]) << "  "
+                  << v[0] << "  " << v[1] << "  " << v[2] << '\\n';
+    }
 }
