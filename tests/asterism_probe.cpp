@@ -87,12 +87,12 @@ int main() {
               << " largest_fraction=" << first.largest_fraction()
               << " boundary_fraction=" << first.boundary_fraction()
               << " after_delete=" << deleted.active_nodes << '\n';
-    std::cout << "Community composition (internal IDs, not external labels):\\n"
-              << "  community  size  cloud_A  cloud_B  cloud_C\\n";
+    std::cout << "Community composition (internal IDs, not external labels):\n"
+              << "  community  size  cloud_A  cloud_B  cloud_C\n";
     for (const auto& row : rows) {
         const auto& v = row.second;
         std::cout << "  " << row.first << "  "
                   << (v[0] + v[1] + v[2]) << "  "
-                  << v[0] << "  " << v[1] << "  " << v[2] << '\\n';
+                  << v[0] << "  " << v[1] << "  " << v[2] << '\n';
     }
 }
