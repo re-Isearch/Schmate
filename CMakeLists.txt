@@ -156,6 +156,10 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # Deliberately not registered with CTest.
     add_executable(packed_merge_bench tests/packed_merge_bench.cpp)
     target_link_libraries(packed_merge_bench PRIVATE sbert_core Threads::Threads)
+    # Experimental read-only Asterism topology probe; no search/HIX changes.
+    add_executable(asterism_probe_test tests/asterism_probe.cpp)
+    target_link_libraries(asterism_probe_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME asterism_probe COMMAND asterism_probe_test)
     # No model weights required: check the binary export contract.
     add_executable(fvecs_export_test tests/fvecs_export.cpp)
     target_include_directories(fvecs_export_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
