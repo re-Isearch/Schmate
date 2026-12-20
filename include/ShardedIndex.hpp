@@ -6,6 +6,14 @@
 #include <memory>
 #include <mutex>
 
+// Both strategies write a NEW index namespace; neither rewrites source
+// shards or silently publishes a replacement of live .hix/.obn/.txt files.
+enum class ShardMergePath {
+    FastReuseFp32 = 0,  // Same embedding model; no inference, new HNSW/codebook
+    RebuildWithModel = 1, // Reconstruct source text and run target embedder anew
+    FastReusePacked = 2   // Compatible PASS packed bytes; no requantization or inference
+};
+
 class ShardedIndex {
     SBertGGML & embedder;
     hnswlib::HnswConfig & cfg;
@@ -89,6 +97,30 @@ std::cerr << "Setting OPAQUE POINTER to " << (long long) ptr << std::endl;
 
     bool merge(); // Merge all the way
     bool merge_last_two();
+    // Explicit, out-of-place merge/rebuild. FastReuseFp32 requires retained
+    // FP32 originals. FastReusePacked uses identical deterministic PASS codecs,
+    // does not require originals, and copies stored bytes without requantizing.
+    // Both require the *same* embedder instance; neither copies learned
+    // RaBitQ codebooks across independently fitted shards.
+    // RebuildWithModel re-embeds reconstructed source text using a target
+    // embedder/config and can change dimensionality or quantization.
+    // The output is a NEW DIRECTORY containing index.hix, index.obn,
+    // index.txt (and additional index_sN shards if the new model re-chunks).
+    // A same-parent staging directory is atomically renamed after validation.
+    // The returned value is the new number of indexed vectors (which may
+    // differ on model change due to target-model re-chunking).
+    size_t export_merged(const std::string& output_directory,
+                         ShardMergePath path,
+                         SBertGGML& target_embedder,
+                         hnswlib::HnswConfig target_config);
+    // Source-only model migration: opens persisted standalone .obn/.txt
+    // and validates HIX headers, but does NOT load the former embedding model
+    // or decode old vector codes. Group source chunks by SID and re-embed
+    // natural-language text with the supplied new target model.
+    static size_t rebuild_stored(const std::string& source_shard_basename,
+                                 const std::string& output_directory,
+                                 SBertGGML& target_embedder,
+                                 hnswlib::HnswConfig target_config);
 
     OffsetEntry get_offset_entry(size_t shard, size_t label);
 private:

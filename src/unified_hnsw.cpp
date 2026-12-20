@@ -78,6 +78,29 @@ void UnifiedIndex::create_float_space() {
 }
 
 void UnifiedIndex::create_quantized_space() {
+    if (bin_mode_ == OptBinMode::RABITQ_CENTROID) {
+        if (quantization_ != QuantMode::BIN1 ||
+            storage_type_ != StorageType::BIN1 || metric_ != Metric::L2)
+            throw std::invalid_argument(
+                "Learned-centroid RaBitQ requires L2/BIN1 storage");
+        if (!rabitq_centroid_count_)
+            throw std::logic_error(
+                "Learned-centroid RaBitQ requires fit_centroid_rabitq(K, samples) before indexing");
+        space_ = std::make_unique<SpaceCentroidRaBitQ>(
+            dim_, rabitq_centroid_count_);
+        return;
+    }
+    if (bin_mode_ == OptBinMode::RABITQ) {
+        if (quantization_ != QuantMode::BIN1)
+            throw std::invalid_argument("RaBitQ v1 requires BIN1 storage");
+        if (metric_ != Metric::L2 && metric_ != Metric::IP &&
+            metric_ != Metric::Cosine)
+            throw std::invalid_argument("RaBitQ v1 supports L2, IP or cosine");
+        if (metric_ == Metric::Cosine) normalize_ = true;
+        space_ = std::make_unique<SpaceRaBitQ>(
+            dim_, metric_ == Metric::IP || metric_ == Metric::Cosine);
+        return;
+    }
     switch (metric_) {
         case Metric::L1:
            throw std::runtime_error ("L1 Space Quantization is NOT SUPPORTED!");
@@ -180,6 +203,9 @@ UnifiedIndex::UnifiedIndex(size_t dim, size_t max_elements, Metric metric,
 // ============================================================================
 
 void UnifiedIndex::fit(const std::vector<std::vector<float>>& sample_embeddings) {
+    if (bin_mode_ == OptBinMode::RABITQ_CENTROID)
+        throw std::logic_error(
+            "Use fit_centroid_rabitq(K, corpus_samples) to select learned-centroid K");
     if (!space_) create_space(); 
 
   //// Train later when you have data
@@ -193,6 +219,31 @@ void UnifiedIndex::fit(const std::vector<std::vector<float>>& sample_embeddings)
     }
 }
 
+
+// K and learned codebook are immutable for the lifetime of a live graph.
+// The CRP2 parameter header, not the fixed HIX v4 metadata, persists K.
+void UnifiedIndex::fit_centroid_rabitq(
+    size_t k, const std::vector<std::vector<float>>& corpus_samples) {
+    if (bin_mode_ != OptBinMode::RABITQ_CENTROID ||
+        metric_ != Metric::L2 ||
+        quantization_ != QuantMode::BIN1 ||
+        storage_type_ != StorageType::BIN1)
+        throw std::logic_error("fit_centroid_rabitq requires L2-BIN1-RaBitQCentroid");
+    if (index_ || quantizer_fitted_ || changes_since_save_ || !pathname_.empty())
+        throw std::logic_error(
+            "Cannot train or change RaBitQ centroids after graph creation or persistence");
+    rabitq_centroid_count_ = k;
+    try {
+        create_space();
+        space_->fit(corpus_samples);
+        quantizer_fitted_ = true;
+        ++changes_since_save_;
+    } catch (...) {
+        space_.reset();
+        rabitq_centroid_count_ = 0;
+        throw;
+    }
+}
 
 // NOTE: We now normalize here. When folded in we must
 // remove the normalization for encode_text.
@@ -362,8 +413,8 @@ std::vector<std::pair<float, labeltype>>
 
 
     std::vector<uint8_t> quantized;
-    quantized.resize(space_->get_data_size()); // was get_bytes_per_vector());
-    space_->quantize(query, quantized.data());
+    quantized.resize(space_->get_query_data_size()); // was get_bytes_per_vector());
+    space_->quantize_query(query, quantized.data());
 
     // With PASS (pass-through we NEVER rescore)
     const double score_scale = query_similarity_scale(quantized.data());
@@ -414,8 +465,8 @@ std::priority_queue<std::pair<float, labeltype>> UnifiedIndex::searchKnn_interna
    }
 
     std::vector<uint8_t> quantized;
-    quantized.resize(space_->get_data_size()); // was get_bytes_per_vector());
-    space_->quantize(query, quantized.data());
+    quantized.resize(space_->get_query_data_size()); // was get_bytes_per_vector());
+    space_->quantize_query(query, quantized.data());
 
     const double score_scale = query_similarity_scale(quantized.data());
     if (!use_rescoring || !enable_rescoring_ || bin_mode_ == OptBinMode::PASS) {
@@ -532,8 +583,8 @@ std::vector<std::pair<float, labeltype>> UnifiedIndex::searchWithStopCondition(
         
     } else {
         std::vector<uint8_t> quantized;
-        quantized.resize(space_->get_data_size());
-        space_->quantize(query_ptr, quantized.data());
+        quantized.resize(space_->get_query_data_size());
+        space_->quantize_query(query_ptr, quantized.data());
         const double score_scale = query_similarity_scale(quantized.data());
         
         auto candidates = index_->searchKnn(quantized.data(), max_cand, isIdAllowed);
@@ -738,6 +789,17 @@ void UnifiedIndex::require_compatible_index(const std::string& path) const {
     if (!saved.load(input))
         throw std::runtime_error("Truncated or unreadable HIX header: " + path);
     require_compatible_metadata(saved, path);
+    if (saved.bin_mode_ == OptBinMode::RABITQ_CENTROID) {
+        if (saved.metric_ != Metric::L2 ||
+            saved.quantization_ != QuantMode::BIN1 ||
+            saved.storage_type_ != StorageType::BIN1 ||
+            !saved.quantizer_fitted_)
+            throw std::runtime_error("Invalid learned-centroid HIX header");
+        const size_t saved_k =
+            SpaceCentroidRaBitQ::read_centroid_count(input, saved.dim_);
+        if (rabitq_centroid_count_ && rabitq_centroid_count_ != saved_k)
+            throw std::runtime_error("Learned-centroid HIX K mismatch");
+    }
 }
 
 bool UnifiedIndex::loadIndex(const std::string& path, bool searchOnly, size_t requested_capacity) {
@@ -766,6 +828,17 @@ bool UnifiedIndex::loadIndex(const std::string& path, bool searchOnly, size_t re
     // By specifying max_elements_ = 0 we get a allocator
     size_t  max_elements = max_elements_;
     meta_ = loaded_meta;
+    const bool learned_centroids = bin_mode_ == OptBinMode::RABITQ_CENTROID;
+    if (learned_centroids) {
+        if (metric_ != Metric::L2 || quantization_ != QuantMode::BIN1 ||
+            storage_type_ != StorageType::BIN1 || !quantizer_fitted_)
+            throw std::runtime_error("Invalid learned-centroid HIX metadata");
+        const size_t saved_k =
+            SpaceCentroidRaBitQ::read_centroid_count(ifs, dim_);
+        if (rabitq_centroid_count_ && rabitq_centroid_count_ != saved_k)
+            throw std::runtime_error("Learned-centroid HIX K mismatch");
+        rabitq_centroid_count_ = saved_k;
+    }
     vector_storage_.set_dim(dim_);
     vector_storage_.set_storage_mode(storage_mode_);
 
@@ -787,7 +860,7 @@ bool UnifiedIndex::loadIndex(const std::string& path, bool searchOnly, size_t re
 
 #if DELAY_ALLOC == 1
     // Make sure we have an index, create if needed
-     if (changed || !space_) {
+     if (changed || !space_ || learned_centroids) {
         create_space(); // Graph allocation waits until the required capacity is known.
     }
 #endif  
@@ -858,6 +931,17 @@ void UnifiedIndex::clear() {
 #else
      original_vectors_.clear();
 #endif
+   }
+   if (bin_mode_ == OptBinMode::RABITQ_CENTROID) {
+       // A cleared corpus must not inherit its old fitted centroid codebook.
+       index_.reset();
+       space_.reset();
+       rabitq_centroid_count_ = 0;
+       quantizer_fitted_ = false;
+       pathname_.clear();
+       additions_since_flush_ = 0;
+       changes_since_save_ = 0;
+       return;
    }
    create_index();
    additions_since_flush_ = 0;
@@ -1019,7 +1103,8 @@ std::optional<OptBinMode>  string_to_bin_mode(const std::string& s) {
    if (s == "centroid")   return OptBinMode::CENTROID;
    if (s == "rotational") return OptBinMode::ROTATIONAL;
    if (s == "RaBitQ")     return OptBinMode::RABITQ;
-   if (s == "RaBitQ-Ex")  return OptBinMode::RABITQ_EXTENDED; 
+   if (s == "ResidualBin") return OptBinMode::RESIDUAL_BIN;
+   if (s == "ResidualBinEx")  return OptBinMode::RESIDUAL_BIN_EXTENDED; 
    LOG_ERROR_S() << "Unknown/unsupported bin_mode: " << s << "\n";
    return std::nullopt;
 }
@@ -1033,7 +1118,8 @@ std::string bin_mode_to_string(OptBinMode mode)
       case OptBinMode::CENTROID:        return "centroid";
       case OptBinMode::ROTATIONAL:      return "rotational";
       case OptBinMode::RABITQ:          return "RaBitQ";
-      case OptBinMode::RABITQ_EXTENDED: return "RaBitQ-Ex";
+      case OptBinMode::RESIDUAL_BIN_EXTENDED: return "ResidualBinEx";
+   case OptBinMode::RESIDUAL_BIN: return "ResidualBin";
    }
   // NOT REACHED
   return "";
@@ -1256,6 +1342,46 @@ void UnifiedIndex::printStats() const {
 }
 
 
+
+// Only PASS has an encoding independent of per-shard fitted calibration.
+// This is intentionally narrower than a matching UnifiedIndexMeta: even
+// STANDARD INT4 or binary modes can have different trained parameters.
+void UnifiedIndex::add_compatible_packed_record(
+    const UnifiedIndex& source, labeltype source_label, labeltype destination_label) {
+    if (&source == this)
+        throw std::invalid_argument("Packed transfer requires distinct source and destination indexes");
+    if (!(meta_ == source.meta_))
+        throw std::invalid_argument("Packed transfer requires identical vector representation metadata");
+    if (bin_mode_ != OptBinMode::PASS || !is_quantized() ||
+        enable_rescoring_ || source.enable_rescoring_)
+        throw std::invalid_argument(
+            "Packed transfer currently supports quantized PASS without FP32 rescoring only");
+    if (!source.index_ || !source.space_)
+        throw std::logic_error("Packed transfer requires a resident source graph");
+    if (!space_) create_space();
+    if (space_->get_data_size() != source.space_->get_data_size())
+        throw std::invalid_argument("Packed transfer codec payload sizes differ");
+    const auto packed = source.copy_packed_record(source_label);
+    rawAddPoint(packed.data(), destination_label);
+}
+
+// Return only the bytes consumed by the Space distance function, never the
+// level-0 links or external label stored alongside them. The owned copy
+// survives changes to the source graph's allocation or residency.
+std::vector<uint8_t> UnifiedIndex::copy_packed_record(labeltype label) const {
+    if (!index_ || !space_)
+        throw std::logic_error("Cannot copy packed record without a resident graph");
+    std::lock_guard<std::mutex> lock(index_->label_lookup_lock);
+    const auto it = index_->label_lookup_.find(label);
+    if (it == index_->label_lookup_.end() || index_->isMarkedDeleted(it->second))
+        throw std::out_of_range("Packed record label is missing or deleted");
+    const size_t bytes = space_->get_data_size();
+    if (bytes == 0 || bytes != index_->data_size_)
+        throw std::runtime_error("Packed record length does not match HNSW storage");
+    const auto* payload = reinterpret_cast<const uint8_t*>(
+        index_->getDataByInternalId(it->second));
+    return std::vector<uint8_t>(payload, payload + bytes);
+}
 
 void* UnifiedIndex::get_raw_data(labeltype label) const {
     if (!index_) return nullptr;

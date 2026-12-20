@@ -95,7 +95,7 @@ target_link_libraries(sbert_core
 if(SCHMATE_BUILD_ENERGY_TESTS)
     enable_testing()
     find_package(Threads REQUIRED)
-    foreach(test_name vector_energy vector_persistence search_energy header_layout test_lowbit_pass rotational_quantization)
+    foreach(test_name vector_energy vector_persistence search_energy header_layout test_lowbit_pass rotational_quantization rabitq_v1 rabitq_centroid_space rabitq_centroid_hix packed_transfer)
         add_executable(${test_name}_test tests/${test_name}.cpp)
         target_link_libraries(${test_name}_test PRIVATE sbert_core Threads::Threads)
         add_test(NAME ${test_name} COMMAND ${test_name}_test)
@@ -108,6 +108,20 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     add_executable(sentence_store_test tests/sentence_store.cpp)
     target_link_libraries(sentence_store_test PRIVATE sbert_core Threads::Threads)
     add_test(NAME sentence_store COMMAND sentence_store_test)
+    add_executable(shard_merge_paths_test tests/shard_merge_paths.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(shard_merge_paths_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME shard_merge_paths COMMAND shard_merge_paths_test)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/shard_merge_paths")
+    set_tests_properties(shard_merge_paths PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/shard_merge_paths")
+    add_executable(rabitq_centroid_ingest_test tests/rabitq_centroid_ingest.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(rabitq_centroid_ingest_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME rabitq_centroid_ingest COMMAND rabitq_centroid_ingest_test)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/rabitq_centroid_ingest")
+    set_tests_properties(rabitq_centroid_ingest PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/rabitq_centroid_ingest")
     add_executable(index_open_safety_test tests/index_open_safety.cpp
                    src/StandaloneSentenceStore.cpp)
     target_link_libraries(index_open_safety_test PRIVATE sbert_core Threads::Threads)
@@ -131,6 +145,21 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # It runs many full HNSW builds plus exhaustive FP32/codec oracles.
     add_executable(rotation_comparison tests/rotation_comparison.cpp)
     target_link_libraries(rotation_comparison PRIVATE sbert_core Threads::Threads)
+    # Manual large-scale recall / exact-rerank benchmark, not a CTest.
+    add_executable(rabitq_scale tests/rabitq_scale.cpp)
+    target_link_libraries(rabitq_scale PRIVATE sbert_core Threads::Threads)
+    # Manual estimator-only comparison: zero vs learned-centroid RaBitQ.
+    # No HNSW graph; report exhaustive FP32-neighbor candidate coverage.
+    add_executable(rabitq_centroid_probe tests/rabitq_centroid_probe.cpp)
+    target_link_libraries(rabitq_centroid_probe PRIVATE sbert_core Threads::Threads)
+    # Manual two-shard PASS compaction benchmark; excludes model inference.
+    # Deliberately not registered with CTest.
+    add_executable(packed_merge_bench tests/packed_merge_bench.cpp)
+    target_link_libraries(packed_merge_bench PRIVATE sbert_core Threads::Threads)
+    # No model weights required: check the binary export contract.
+    add_executable(fvecs_export_test tests/fvecs_export.cpp)
+    target_include_directories(fvecs_export_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME fvecs_export COMMAND fvecs_export_test)
 endif()
 
 # =========================
@@ -189,6 +218,10 @@ add_executable(sbert_search src/main.cpp)
 add_executable(config_editor utils/config_editor.cpp)
 add_executable(test_reconstruct tests/test_reconstruct.cpp)
 add_executable(vector_background utils/vector_background.cpp)
+# Export real text embeddings as standard .fvecs for RaBitQ benchmarking.
+# Standalone tool: no production HNSW/HIX changes.
+add_executable(schmate_fvecs utils/schmate_fvecs.cpp)
+target_link_libraries(schmate_fvecs PRIVATE sbert_core)
 foreach(utility config_editor test_reconstruct vector_background)
     target_sources(${utility} PRIVATE src/StandaloneSentenceStore.cpp)
 endforeach()

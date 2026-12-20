@@ -11,7 +11,7 @@ extern "C" {
 }
 #endif
 
-static const uint16_t config_version = 2;
+static const uint16_t config_version = 4;
 
 
 namespace hnswlib {
@@ -94,8 +94,10 @@ std::optional<OptBinMode>  string_to_bin_mode(const std::string& s) {
    if (s == "Better")     return OptBinMode::BETTER;
    if (s == "Centroid")   return OptBinMode::CENTROID;
    if (s == "Rotational") return OptBinMode::ROTATIONAL;
-   if (s == "RaBitQ")     return OptBinMode::RABITQ;
-   if (s == "RaBitQ-Ex")  return OptBinMode::RABITQ_EXTENDED; 
+   if (s == "RaBitQ")                    return OptBinMode::RABITQ;
+    if (s == "RaBitQCentroid")            return OptBinMode::RABITQ_CENTROID;
+   if (s == "ResidualBin")               return OptBinMode::RESIDUAL_BIN;
+   if (s == "ResidualBinEx")                  return OptBinMode::RESIDUAL_BIN_EXTENDED;
    LOG_ERROR_S() << "Unknown/unsupported bin_mode: " << s << "\n";
    return std::nullopt;
 }
@@ -108,8 +110,10 @@ std::string bin_mode_to_string(OptBinMode mode)
       case OptBinMode::BETTER:          return "Better";
       case OptBinMode::CENTROID:        return "Centroid";
       case OptBinMode::ROTATIONAL:      return "Rotational";
-      case OptBinMode::RABITQ:          return "RaBitQ";
-      case OptBinMode::RABITQ_EXTENDED: return "RaBitQ-Ex";
+      case OptBinMode::RABITQ:                       return "RaBitQ";
+       case OptBinMode::RABITQ_CENTROID:             return "RaBitQCentroid";
+      case OptBinMode::RESIDUAL_BIN:          return "ResidualBin";
+      case OptBinMode::RESIDUAL_BIN_EXTENDED: return "ResidualBinEx";
    }
   // NOT REACHED
   return "";
@@ -277,6 +281,16 @@ StorageType string_to_storage_type(const std::string& s)
             LOG_ERROR_S() << "max_tokens_per_chunk must be > 0";
             return false;
         }
+        if (specification.mode_ == OptBinMode::RABITQ_CENTROID) {
+            if (rabitq_centroid_k == 0 || rabitq_centroid_k > 1024 ||
+                rabitq_training_sample == 0 ||
+                rabitq_training_sample > 1048576 ||
+                rabitq_training_sample < rabitq_centroid_k) {
+                LOG_ERROR_S() << "RaBitQCentroid needs K 1..1024 and a corpus"
+                              << " training sample between K and 1048576";
+                return false;
+            }
+        }
         if (default_k == 0) {
             LOG_ERROR_S() << "default_k must be > 0";
             return false;
@@ -383,6 +397,9 @@ StorageType string_to_storage_type(const std::string& s)
         const uint8_t policy = static_cast<uint8_t>(insertion_policy);
         write_value(policy);
         write_value(cache_size);
+        // Config v4: appended fields; older v1/v2/v3 .hyp files keep defaults.
+        write_value(rabitq_centroid_k);
+        write_value(rabitq_training_sample);
     }
 
     void HnswConfig::load(std::ifstream& is) {
@@ -393,10 +410,29 @@ StorageType string_to_storage_type(const std::string& s)
         // Read version
         uint16_t version;
         read_value(version);
-        if (version != 1 && version != config_version) {
+        if (version != 1 && version != 2 && version != 3 && version != config_version) {
             throw std::runtime_error("Unsupported config version");
         }
-        specification = read_string(is); // Get the specification
+        std::string serialized_spec = read_string(is);
+        // HIX v4 repurposes the textual "RaBitQ" name for the actual
+        // asymmetric estimator. Old .hyp files must retain their original
+        // residual-binary meaning when loaded and rewritten as config v3.
+        if (version < 3) {
+            const std::string old_extended = "-RaBitQ-Ex";
+            const std::string old_regular = "-RaBitQ";
+            if (serialized_spec.size() >= old_extended.size() &&
+                serialized_spec.compare(serialized_spec.size() - old_extended.size(),
+                                        old_extended.size(), old_extended) == 0) {
+                serialized_spec.replace(serialized_spec.size() - old_extended.size(),
+                                        old_extended.size(), "-ResidualBinEx");
+            } else if (serialized_spec.size() >= old_regular.size() &&
+                       serialized_spec.compare(serialized_spec.size() - old_regular.size(),
+                                               old_regular.size(), old_regular) == 0) {
+                serialized_spec.replace(serialized_spec.size() - old_regular.size(),
+                                        old_regular.size(), "-ResidualBin");
+            }
+        }
+        specification = serialized_spec; // Get the specification
         model_name = read_string(is); // Get the model name
         // Read each field individually
         read_value(default_search_mode);
@@ -441,6 +477,11 @@ StorageType string_to_storage_type(const std::string& s)
             insertion_policy = static_cast<InsertionPolicy>(policy);
             read_value(cache_size);
             if (!is) throw std::runtime_error("Truncated configuration");
+        }
+        if (version >= 4) {
+            read_value(rabitq_centroid_k);
+            read_value(rabitq_training_sample);
+            if (!is) throw std::runtime_error("Truncated RaBitQ centroid configuration");
         }
 
         if (!validate()) {
@@ -495,7 +536,9 @@ StorageType string_to_storage_type(const std::string& s)
             }
         OVERRIDE_IF_DIFFERENT(model_name);
         OVERRIDE_IF_DIFFERENT(insertion_policy);
-        OVERRIDE_IF_DIFFERENT(cache_size); 
+        OVERRIDE_IF_DIFFERENT(cache_size);
+        OVERRIDE_IF_DIFFERENT(rabitq_centroid_k);
+        OVERRIDE_IF_DIFFERENT(rabitq_training_sample); 
         OVERRIDE_IF_DIFFERENT(default_search_mode);
         OVERRIDE_IF_DIFFERENT(max_elements);
         OVERRIDE_IF_DIFFERENT(M);
@@ -636,6 +679,8 @@ StorageType string_to_storage_type(const std::string& s)
                 return true;
             }
             if (key == "cache_size") { cache_size = value == "auto" ? 0 : std::stoull(value); return true; }
+            if (key == "rabitq_centroid_k") { rabitq_centroid_k = std::stoull(value); return true; }
+            if (key == "rabitq_training_sample") { rabitq_training_sample = std::stoull(value); return true; }
             if (key == "max_elements") { max_elements = std::stoull(value); return true; }
             if (key == "M") { M = std::stoull(value); return true; }
             if (key == "ef_construction") { ef_construction = std::stoull(value); return true; }
@@ -732,6 +777,8 @@ StorageType string_to_storage_type(const std::string& s)
             }
         }
         if (key == "cache_size") return cache_size ? std::to_string(cache_size) : "auto";
+        if (key == "rabitq_centroid_k") return std::to_string(rabitq_centroid_k);
+        if (key == "rabitq_training_sample") return std::to_string(rabitq_training_sample);
         if (key == "max_elements") return std::to_string(max_elements);
         if (key == "M") return std::to_string(M);
         if (key == "ef_construction") return std::to_string(ef_construction);
@@ -871,8 +918,12 @@ bool SpecificationString::parse(const std::string& s) {
         }
         auto mode = string_to_bin_mode(tokens[2]);
         if (mode) mode_ = *mode;
-	if (mode_ == OptBinMode::RABITQ || mode_ == OptBinMode::RABITQ_EXTENDED)
+	if (mode_ == OptBinMode::RABITQ || mode_ == OptBinMode::RABITQ_CENTROID ||
+            mode_ == OptBinMode::RESIDUAL_BIN ||
+            mode_ == OptBinMode::RESIDUAL_BIN_EXTENDED) {
 	  quantization_ = QuantMode::BIN1;
+          storage_type_ = StorageType::BIN1;
+        }
         use_storage_ = false;
     }
 

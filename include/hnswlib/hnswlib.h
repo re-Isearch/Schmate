@@ -207,6 +207,12 @@ class SpaceInterface {
     virtual ~SpaceInterface() {}
  
     virtual void quantize(const MTYPE* emb, uint8_t* out) const {};
+    // Asymmetric quantizers may need a different, larger query representation
+    // than their compact stored data codes. Existing spaces use the defaults.
+    virtual size_t get_query_data_size() { return get_data_size(); }
+    virtual void quantize_query(const MTYPE* emb, uint8_t* out) const {
+        quantize(emb, out);
+    }
     virtual void fit(const std::vector<std::vector<MTYPE>>& sample_embeddings) {};
     virtual bool save_quantization_params(std::ofstream &out) const { return false;};
     virtual bool load_quantization_params(std::ifstream &in) { return false;};
@@ -312,6 +318,8 @@ inline bool has_neon_runtime() {
 #include "space_ip.h"
 #include "space_quantized.h"
 #include "space_quantized_ip.h"
+#include "space_rabitq.h"
+#include "space_rabitq_centroid.h"  // experimental CRP2; RBQ1 unchanged
 #include "stop_condition.h"
 #include "bruteforce.h"
 #include "hnswalg.h"

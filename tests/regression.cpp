@@ -81,7 +81,7 @@ struct TestResult {
             case hnswlib::OptBinMode::CENTROID: return "CENTROID";
             case hnswlib::OptBinMode::ROTATIONAL: return "ROTATIONAL";
             case hnswlib::OptBinMode::RABITQ: return "RABITQ";
-            case hnswlib::OptBinMode::RABITQ_EXTENDED: return "RABITQ_EXTENDED";
+            case hnswlib::OptBinMode::RESIDUAL_BIN_EXTENDED: return "RABITQ_EXTENDED";
             default: return "Unknown";
         }
     }

@@ -255,9 +255,9 @@ Quantization sizes:
 - NONE, BIN1, INT158, INT4, INT8, INT16, FP16, BF16
 
 Quantization Algorithms:
-- PASS, STANDARD, BETTER, CENTROID, ROTATIONAL, RABITQ, RABITQ_EXTENDED and MRLQ (in development)
+- PASS, STANDARD, BETTER, CENTROID, ROTATIONAL, RABITQ, RESIDUAL_BIN, RESIDUAL_BIN_EXTENDED and MRLQ (in development)
 
-A typical RaBitQ quantization consists of both Algorithm set to "RABITQ" and size of BIN1 (Binary)
+HIX v4 introduces a distinct one-bit **RaBitQ** estimator with random rotation and an asymmetric query representation (BIN1); the former RaBitQ-named residual heuristics are now `RESIDUAL_BIN` and `RESIDUAL_BIN_EXTENDED`. It is a deliberate HIX format break: v3 indexes must be rebuilt. See [RaBitQ HIX v4](docs/RaBitQ_HIX4.md). Historical RaBitQ benchmark figures below refer to the former residual heuristic and quantizer-native recall, not necessarily recall against FP32 ground truth.
 
 ### TurboQuant
 
