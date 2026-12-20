@@ -12,6 +12,9 @@
 #include <sstream>
 #include <chrono>
 #include <algorithm>
+#include <random>
+#include <cmath>
+#include <limits>
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
@@ -288,6 +291,18 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
     LOG_DEBUG_S() << "BertIndex: Quantization is " << quantization_to_string(meta.quantization_) << "\n";
     LOG_DEBUG_S() << "BertIndex: Bin_mode is " << bin_mode_to_string(meta.bin_mode_) << "\n";
 
+    if (cfg.mode() == OptBinMode::RABITQ_CENTROID) {
+        // New indexes collect corpus samples before graph construction.
+        // Existing CRP2 indexes load fitted centers from HIX instead.
+        if (cfg.metric() != Metric::L2 ||
+            cfg.quantization() != QuantMode::BIN1 ||
+            cfg.storage_type() != StorageType::BIN1 ||
+            cfg.rabitq_centroid_k == 0 || cfg.rabitq_centroid_k > 1024 ||
+            cfg.rabitq_training_sample < cfg.rabitq_centroid_k ||
+            cfg.rabitq_training_sample > 1048576)
+            throw std::invalid_argument(
+                "RaBitQCentroid requires L2/BIN1, K 1..1024 and sample limit K..1048576");
+    }
     index = std::make_unique<hnswlib::UnifiedIndex>(meta);
     // An existing HIX must never be treated as a virgin index, even if it is
     // too short to pass index_available(). Validate before opening stores or
@@ -1356,8 +1371,78 @@ void BertIndex::set_adaptive_defer(bool defer) {
     adaptive_defer = defer;
 }
 
+// Out-of-place fast shard merge: source text and offset coordinates are
+// already chunked and the FP32 corpus embedding is reusable for this *same*
+// model. No text inference is performed, but graph and per-index CRP2 are
+// regenerated from the complete merged FP32 sample.
+void BertIndex::append_preembedded(
+    std::string_view chunk, const float* embedding,
+    const OffsetEntry& source_entry) {
+    if (searchOnly || !sentences || !offsets)
+        throw std::logic_error("Cannot merge preembedded vectors into read-only index");
+    if (chunk.empty() || !embedding ||
+        source_entry.file_end <= source_entry.file_start)
+        throw std::invalid_argument("Invalid preembedded shard merge input");
+    for (size_t d = 0; d < embedder.n_embd; ++d)
+        if (!std::isfinite(embedding[d]))
+            throw std::invalid_argument("Nonfinite preembedded merge vector");
+    const auto label = allocate_label();
+    const int64_t start = sentences->append(chunk);
+    if (start < 0 ||
+        chunk.size() > static_cast<size_t>(std::numeric_limits<int64_t>::max() - start))
+        throw std::runtime_error("Cannot persist merged source chunk");
+    add_or_defer(embedding, static_cast<hnswlib::labeltype>(label));
+    OffsetEntry e = source_entry;
+    e.file_start = start;
+    e.file_end = start + static_cast<int64_t>(chunk.size());
+    offsets->set(label, e);
+    if (cfg.flush_offsets_each) offsets->flush(label);
+    ++dirty_count;
+    if (dirty_count >= cfg.flush_threshold && deferred_count == 0)
+        flush();
+}
+
+// Out-of-place packed shard compaction: no embedding inference and no
+// encode/decode/quantize pass. Source codec compatibility is checked by
+// UnifiedIndex before insertion into the destination graph.
+void BertIndex::append_packed(
+    std::string_view chunk, const hnswlib::UnifiedIndex& source,
+    hnswlib::labeltype source_label, const OffsetEntry& source_entry) {
+    if (searchOnly || !sentences || !offsets || deferred_count ||
+        insertion_policy != InsertionPolicy::Immediate)
+        throw std::logic_error("Packed merge requires a writable immediate destination");
+    if (chunk.empty() || source_entry.file_end <= source_entry.file_start)
+        throw std::invalid_argument("Invalid packed shard merge input");
+    // Perform compatibility and source-label validation before writing text.
+    if (!(index->get_meta() == source.get_meta()) ||
+        source.copy_packed_record(source_label).empty())
+        throw std::invalid_argument("Incompatible or missing packed shard record");
+    ensure_graph(true, cfg.max_elements);
+    const auto label = allocate_label();
+    const int64_t start = sentences->append(chunk);
+    if (start < 0 ||
+        chunk.size() > static_cast<size_t>(std::numeric_limits<int64_t>::max() - start))
+        throw std::runtime_error("Cannot persist merged packed source chunk");
+    index->add_compatible_packed_record(source, source_label,
+                                        static_cast<hnswlib::labeltype>(label));
+    OffsetEntry e = source_entry;
+    e.file_start = start;
+    e.file_end = start + static_cast<int64_t>(chunk.size());
+    offsets->set(label, e);
+    if (cfg.flush_offsets_each) offsets->flush(label);
+    ++dirty_count;
+    if (dirty_count >= cfg.flush_threshold) flush();
+}
+
 void BertIndex::add_or_defer(const float* vector, hnswlib::labeltype label) {
-    const bool defer = insertion_policy == InsertionPolicy::Deferred ||
+    // Even Immediate insertion must stage its FIRST learned-centroid corpus.
+    // Inserting directly before codebook fit would produce incompatible codes.
+    // After flush creates HIX, normal Immediate/Deferred/Adaptive semantics resume.
+    const bool needs_first_centroid_fit =
+        cfg.mode() == OptBinMode::RABITQ_CENTROID &&
+        !index->has_graph() && !UnifiedIndex::index_available(index_path);
+    const bool defer = needs_first_centroid_fit ||
+                       insertion_policy == InsertionPolicy::Deferred ||
                        (insertion_policy == InsertionPolicy::Adaptive && adaptive_defer);
     if (!defer) {
         ensure_graph(true, cfg.max_elements);
@@ -1381,6 +1466,52 @@ void BertIndex::replay_deferred() {
         deferred_out.flush();
         if (!deferred_out) throw std::runtime_error("Cannot flush deferred vector queue");
         deferred_out.close();
+    }
+    // A virgin learned-centroid index must train on corpus embeddings before
+    // building any graph nodes. The durable deferred file is also the training
+    // source; never use end-user queries to fit the centroid codebook.
+    if (cfg.mode() == OptBinMode::RABITQ_CENTROID &&
+        !index->has_graph() && !UnifiedIndex::index_available(index_path)) {
+        // Limit the resident training reservoir to 128 MiB regardless of a
+        // generous user sample limit. Full deferred FP32 corpus stays on disk.
+        const size_t bytes_per_vector = embedder.n_embd * sizeof(float);
+        const size_t max_by_memory =
+            bytes_per_vector ? (size_t(128) << 20) / bytes_per_vector : 0;
+        if (!max_by_memory)
+            throw std::runtime_error("RaBitQ centroid training dimension exceeds memory budget");
+        const size_t budget =
+            std::min(cfg.rabitq_training_sample, max_by_memory);
+        std::vector<std::vector<float>> reservoir;
+        reservoir.reserve(std::min(budget, deferred_count));
+        std::mt19937_64 rng(0x524142495451ULL);
+        std::ifstream samples(deferred_path, std::ios::binary);
+        if (!samples) throw std::runtime_error("Cannot sample deferred RaBitQ corpus");
+        std::vector<float> embedding(embedder.n_embd);
+        for (size_t n = 0; n < deferred_count; ++n) {
+            uint64_t stored_label = 0;
+            samples.read(reinterpret_cast<char*>(&stored_label), sizeof(stored_label));
+            samples.read(reinterpret_cast<char*>(embedding.data()),
+                         embedding.size() * sizeof(float));
+            if (!samples) throw std::runtime_error("Truncated deferred RaBitQ training corpus");
+            for (float v : embedding)
+                if (!std::isfinite(v))
+                    throw std::runtime_error("Nonfinite deferred RaBitQ corpus vector");
+            if (n < budget) reservoir.push_back(embedding);
+            else {
+                const size_t slot =
+                    std::uniform_int_distribution<size_t>(0, n)(rng);
+                if (slot < budget) reservoir[slot] = embedding;
+            }
+        }
+        if (reservoir.empty())
+            throw std::runtime_error("Cannot train centroid RaBitQ from empty corpus");
+        // Small indexes use fewer centers than the provisional K target.
+        // Actual K is stored in the CRP2 codebook and recovered on reopen.
+        const size_t actual_k = std::min(cfg.rabitq_centroid_k, reservoir.size());
+        index->fit_centroid_rabitq(actual_k, reservoir);
+        if (cfg.debug)
+            LOG_INFO_S() << "Trained RaBitQCentroid on " << reservoir.size()
+                         << " corpus embeddings, K=" << actual_k;
     }
     ensure_graph(true, std::max<size_t>(1, std::min(cfg.max_elements, next_label)));
     std::ifstream in(deferred_path, std::ios::binary);

@@ -350,7 +350,10 @@ friend class UnifiedIndex;
 
 private:
     inline static constexpr uint32_t magic_  = sizeof(size_t) == sizeof(uint64_t) ?  0x484E5357 : 0x57534E48;
-    inline static constexpr uint8_t version_ = 3;
+    // V4 introduces a distinct RaBitQ payload, an asymmetric query codec,
+    // and remaps the former residual-binary quantization modes.
+    // V3 indexes must be rebuilt; the loader rejects incompatible versions.
+    inline static constexpr uint8_t version_ = 4;
 };
 
 
@@ -427,6 +430,9 @@ private:
 
     // meta.print(); // DEBUG 
     
+    // Learned-centroid RaBitQ K belongs to the CRP2 codebook, not the fixed
+    // HIX v4 header. It is discovered before graph allocation on reopen.
+    size_t rabitq_centroid_count_ = 0;
     std::unique_ptr<HierarchicalNSW<float>> index_;
     std::unique_ptr<SpaceInterface<float>> space_;
 
@@ -474,6 +480,14 @@ public:
   }
 
    void* get_raw_data(labeltype label) const;
+   // Owned, byte-exact quantized payload (not the surrounding HNSW row).
+   // Throws for missing/deleted labels; caller must validate codec identity
+   // before reinserting the bytes into another graph.
+   std::vector<uint8_t> copy_packed_record(labeltype label) const;
+   // Zero-requantization transfer for deterministic PASS encodings only.
+   // The destination owns its labels; source labels never become HNSW IDs.
+   void add_compatible_packed_record(const UnifiedIndex& source,
+                                     labeltype source_label, labeltype destination_label);
 
    inline size_t get_data_size() {
        if (space_) return space_->get_data_size();
@@ -531,6 +545,10 @@ public:
                  size_t flush_threshold = 10000);
 
     void fit(const std::vector<std::vector<float>>& sample_embeddings);
+    // Build-time-only: must be called before the first graph insertion.
+    // Fixed K/centers are then saved inside the distinct RaBitQCentroid HIX.
+    void fit_centroid_rabitq(size_t k,
+              const std::vector<std::vector<float>>& corpus_samples);
     void addPoint(const float* data, labeltype label);
     
     // We don't want to use searchKnn but the CloserFirst variant!

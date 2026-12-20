@@ -1,4 +1,7 @@
-# Signed low-bit PASS storage (HIX v3)
+# Signed low-bit PASS storage (introduced with HIX v3)
+
+> **Current format:** HIX v4. The signed PASS codec originated in v3,
+> but v4 indexes must be rebuilt from source; the loader rejects v3 files.
 
 Schmate's INT2, INT3, INT4, INT5, INT6 and INT8 PASS codecs store signed
 fixed-point **embedding components**, not GGUF model-weight bytes. GGUF

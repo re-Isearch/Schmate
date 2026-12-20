@@ -397,7 +397,7 @@ int main() {
         {hnswlib::QuantMode::INT4, hnswlib::OptBinMode::ROTATIONAL, "INT4-ROTATIONAL"},
         {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::STANDARD, "BIN1-STANDARD"},
         {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::ROTATIONAL, "BIN1-ROTATIONAL"},
-        {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::RABITQ, "BIN1-RABITQ"},
+        {hnswlib::QuantMode::BIN1, hnswlib::OptBinMode::RESIDUAL_BIN, "BIN1-RABITQ"},
     };
     
     vector<BenchmarkResult> results;

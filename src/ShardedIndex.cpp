@@ -3,8 +3,17 @@
 #include <thread>
 #include <future>
 #include <algorithm>
+#include <filesystem>
+#include <limits>
+#include <stdexcept>
+#include <unordered_set>
+#include <cmath>
 
 #include "Logger.hpp"
+#include "StringUtils.hpp" // detect source records that are already encoded vectors
+#include "StringEmbedding.hpp" // FP32 vector pass-through detection
+#include "SentenceStore.hpp" // source-only rebuild from standalone text files
+#include <unordered_map>
 using namespace std;
 using namespace hnswlib;
 
@@ -82,6 +91,17 @@ BertIndex & ShardedIndex::current_shard() {
     if (shards.empty()) throw runtime_error("No shards");
     auto &sh = shards.back();
     if (sh->label_count() >= cfg.max_elements) {
+        // A virgin learned-centroid shard can still consist entirely of
+        // deferred FP32 corpus embeddings. Fit and checkpoint its CRP2
+        // codebook before it stops being the active shard; otherwise a
+        // restart would not discover the shard (no HIX file exists yet).
+        if (cfg.mode() == OptBinMode::RABITQ_CENTROID) {
+            if (sh->pending_vectors() > 0) sh->flush();
+            if (sh->pending_vectors() != 0 ||
+                !UnifiedIndex::index_available(sh->index_path))
+                throw std::runtime_error(
+                    "Cannot roll over RaBitQ centroid shard without persisted HIX");
+        }
         add_shard(shards.size());
     }
     return *shards.back();
@@ -293,8 +313,379 @@ bool ShardedIndex::Exists(const string &name)
 #include <future>
 #include <thread>
 
+// Rebuild from source *files*, not from a source model instance. This is the
+// intended path when a checkpoint is being retired: we only require old
+// standalone HIX headers, offset files and the original source text.
+// No old HNSW graph or old embedding weights are opened or executed.
+size_t ShardedIndex::rebuild_stored(
+    const std::string& source_shard_basename,
+    const std::string& output_directory,
+    SBertGGML& target_embedder, HnswConfig target_config) {
+    namespace fs = std::filesystem;
+    if (source_shard_basename.empty() || output_directory.empty())
+        throw std::invalid_argument("Source shard name and new output directory required");
+    if (!target_config.validate())
+        throw std::invalid_argument("Invalid target model/index configuration");
+
+    fs::path finished = fs::absolute(fs::path(output_directory)).lexically_normal();
+    // Normalize "output/" and "output" to the same sibling staging target.
+    if (finished.filename().empty()) finished = finished.parent_path();
+    fs::path staging = finished;
+    staging += ".merge-staging";
+    if (fs::exists(finished) || fs::exists(staging))
+        throw std::runtime_error("Rebuild output or staging directory already exists");
+    if (!fs::is_directory(finished.parent_path()))
+        throw std::runtime_error("Model rebuild output parent directory does not exist");
+
+    struct SourceFiles {
+        std::string prefix;
+        size_t dimension = 0;
+    };
+    std::vector<SourceFiles> sources;
+    std::string source_model_identity;
+    size_t live_entries = 0;
+    // The usual root shard is source_base, then source_base_s1, _s2, ...
+    // Validate *all* source filenames/metadata before creating any output.
+    for (size_t shard = 0;; ++shard) {
+        const std::string prefix =
+            source_shard_basename + (shard ? "_s" + std::to_string(shard) : "");
+        const std::string hix = prefix + IndexFileExtensions::hnsw;
+        const std::string offsets_path = prefix + IndexFileExtensions::offsets;
+        const std::string sentences_path = prefix + IndexFileExtensions::sentences;
+        if (!fs::is_regular_file(hix)) {
+            if (shard == 0)
+                throw std::runtime_error("No saved source HIX at given base path");
+            break;
+        }
+        if (!fs::is_regular_file(offsets_path) ||
+            !fs::is_regular_file(sentences_path))
+            throw std::runtime_error("Source shard lacks persisted text or offsets");
+
+        std::ifstream input(hix, std::ios::binary);
+        UnifiedIndexMeta meta;
+        if (!meta.load(input))
+            throw std::runtime_error("Cannot read source HIX metadata");
+        const auto model_id = meta.identifier();
+        if (shard == 0) source_model_identity = model_id;
+        else if (model_id != source_model_identity)
+            throw std::runtime_error("Source shard collection mixes model identities");
+
+        OffsetFile offset_file(offsets_path, 1, true); // read-only, real size in header
+        offset_file.for_each([&](size_t, const OffsetEntry& e) {
+            if (e.is_valid() && e.file_end > e.file_start) ++live_entries;
+        });
+        sources.push_back({prefix, meta.dim_});
+        if (shard == std::numeric_limits<size_t>::max())
+            throw std::length_error("Source shard count overflow");
+    }
+    if (!live_entries) throw std::runtime_error("No live source documents to rebuild");
+
+    target_config.insertion_policy = InsertionPolicy::Deferred;
+    target_config.model_name = std::string(target_embedder.model_name());
+    if (!fs::create_directory(staging))
+        throw std::runtime_error("Cannot claim unique shard merge staging directory");
+    const std::string staged_name = (staging / "index").string();
+    size_t written = 0;
+    try {
+        {
+            ShardedIndex result(target_embedder, target_config, staged_name,
+                                false, nullptr, InsertionPolicy::Deferred);
+            for (const auto& source : sources) {
+                FileSentenceStore store(source.prefix + IndexFileExtensions::sentences,
+                                        StoreOpenMode::ReadOnly);
+                OffsetFile offset_file(source.prefix + IndexFileExtensions::offsets,
+                                       1, true);
+
+                // Re-chunk logical source documents for the TARGET model:
+                // each SID in this standalone source shard corresponds to one
+                // source document with potentially several old vector chunks.
+                struct Document {
+                    int64_t sid = 0;
+                    uint32_t span = 0;
+                    std::vector<OffsetEntry> chunks;
+                };
+                std::vector<Document> docs;
+                std::unordered_map<int64_t, size_t> by_sid;
+                offset_file.for_each([&](size_t, const OffsetEntry& e) {
+                    if (!e.is_valid() || e.file_end <= e.file_start) return;
+                    auto [it, created] = by_sid.emplace(e.sid, docs.size());
+                    if (created) docs.push_back({e.sid, e.span, {}});
+                    docs[it->second].chunks.push_back(e);
+                });
+
+                for (auto& doc : docs) {
+                    // A SID should describe one logical source. Multiple
+                    // independent fields can also share an SID in some
+                    // backends, but this standalone reconstruction cannot
+                    // infer those boundaries. Reject ambiguous spans/token
+                    // starts instead of concatenating unrelated fields.
+                    std::unordered_set<uint32_t> seen_token_starts;
+                    for (const auto& part : doc.chunks) {
+                        if (part.span != doc.span ||
+                            !seen_token_starts.insert(part.start_tok).second)
+                            throw std::runtime_error(
+                                "Ambiguous multiple source fields share a SID; "
+                                "cannot safely re-embed as one document");
+                    }
+                    auto text = store.get_source(doc.sid, doc.chunks);
+                    if (text.empty())
+                        throw std::runtime_error(
+                            "Cannot reconstruct text for model-change rebuild");
+                    // The generic append() recognizes and passes through
+                    // serialized FP32 vectors; those are not original text.
+                    if (schmate_util::isEncodedFloat32Vector(text, source.dimension) ||
+                        schmate_util::isBase64Float32Vector(text, source.dimension) ||
+                        schmate_util::isFloatArrayVector(text, source.dimension))
+                        throw std::runtime_error(
+                            "Cannot migrate vector-only source without natural-language text");
+                    result.append(text, doc.sid, doc.span);
+                }
+            }
+            result.flush();
+            if (!target_config.save_to_file((staging / "index.hyp").string()))
+                throw std::runtime_error("Cannot save target model configuration");
+            for (size_t i = 0; i < result.shard_count(); ++i)
+                written += result.get_shard(i).size();
+            if (!written)
+                throw std::runtime_error("Model rebuild emitted no indexed vectors");
+        }
+        {
+            ShardedIndex verification(target_embedder, target_config,
+                                      staged_name, true, nullptr,
+                                      InsertionPolicy::Immediate);
+            size_t reopened_count = 0;
+            for (size_t i = 0; i < verification.shard_count(); ++i)
+                reopened_count += verification.get_shard(i).size();
+            if (reopened_count != written)
+                throw std::runtime_error(
+                    "Model rebuild failed full HIX/text/offset reopen");
+        }
+        // Prevent deliberately overwriting a directory created meanwhile.
+        // A cross-process no-replace publication primitive remains future work.
+        if (fs::exists(finished))
+            throw std::runtime_error("Merge destination appeared during staging");
+        fs::rename(staging, finished);
+        return written;
+    } catch (...) {
+        std::error_code cleanup_error;
+        fs::remove_all(staging, cleanup_error);
+        throw;
+    }
+}
+
+// An explicit two-path export is separate from the legacy destructive
+// merge_last_two() implementation. It writes one new index namespace inside
+// a sibling staging directory, validates the HIX reopening there, then
+// publishes the entire directory in a single rename. Live sources stay in
+// place, even if training, inference, or graph construction fails.
+//
+// FastReuseFp32 is "fast" in the sense of NO MODEL INFERENCE. It still
+// constructs a new HNSW graph and (for RaBitQCentroid) retrains one codebook
+// on the merged corpus. Raw code-copy across independently fitted centroids
+// would be incorrect. No FP32 original corpus? Explicitly refuse this path.
+size_t ShardedIndex::export_merged(
+    const std::string& output_directory, ShardMergePath path,
+    SBertGGML& target_embedder, HnswConfig target_config) {
+    namespace fs = std::filesystem;
+    if (path != ShardMergePath::FastReuseFp32 &&
+        path != ShardMergePath::FastReusePacked &&
+        path != ShardMergePath::RebuildWithModel)
+        throw std::invalid_argument("Unknown shard merge path");
+    if (output_directory.empty() || shards.empty())
+        throw std::invalid_argument("Shard merge requires an output directory and source");
+    if (path == ShardMergePath::RebuildWithModel) {
+        for (const auto& source : shards)
+            if (source->pending_vectors() || source->dirty_count)
+                throw std::runtime_error(
+                    "Flush and checkpoint source shards before model rebuild");
+        const std::string hix_path = shards.front()->index_path;
+        const std::string extension = IndexFileExtensions::hnsw;
+        if (hix_path.size() < extension.size() ||
+            hix_path.compare(hix_path.size() - extension.size(),
+                             extension.size(), extension) != 0)
+            throw std::runtime_error("Cannot determine old source shard base path");
+        return rebuild_stored(hix_path.substr(0, hix_path.size() - extension.size()),
+                              output_directory, target_embedder, target_config);
+    }
+    if (!target_config.validate())
+        throw std::invalid_argument("Invalid target shard merge configuration");
+    if (&target_embedder != &embedder ||
+        target_embedder.embedding_dim() != embedder.embedding_dim() ||
+        target_config.metric() != cfg.metric())
+        throw std::invalid_argument(
+            "Fast shard merge must reuse the same embedding model and metric");
+
+    fs::path finished = fs::absolute(fs::path(output_directory)).lexically_normal();
+    // Normalize "output/" and "output" to the same sibling staging target.
+    if (finished.filename().empty()) finished = finished.parent_path();
+    fs::path staging = finished;
+    staging += ".merge-staging";
+    if (fs::exists(finished) || fs::exists(staging))
+        throw std::runtime_error(
+            "Merge output or staging directory exists; refusing to overwrite");
+    const auto parent = finished.parent_path();
+    if (!fs::is_directory(parent))
+        throw std::runtime_error("Merge output parent directory does not exist");
+
+    const bool packed_merge = path == ShardMergePath::FastReusePacked;
+    if (packed_merge && target_config.mode() != OptBinMode::PASS)
+        throw std::invalid_argument("Packed export requires deterministic PASS codec");
+    if (packed_merge && target_config.enable_rescoring())
+        throw std::invalid_argument("Packed export cannot populate FP32 rescoring storage");
+    HnswConfig target_signature_config = target_config;
+    target_signature_config.model_name = std::string(target_embedder.model_name());
+    UnifiedIndexMeta target_meta(target_embedder.embedding_dim(), target_signature_config);
+    target_meta.normalize_ = target_config.metric() == Metric::Cosine;
+
+    // Preflight EVERYTHING before touching the destination. The source must
+    // have a saved graph and a local byte-addressable sentence store. A
+    // backend-specific external store needs its own snapshot/rebuild protocol.
+    // The calling owner must quiesce writes while this export runs.
+    size_t active = 0;
+    for (auto& holder : shards) {
+        BertIndex& source = *holder;
+        if (source.pending_vectors() || source.dirty_count)
+            throw std::runtime_error(
+                "Flush and checkpoint every source shard before merge export");
+        if (!source.sentences || source.sentences->backend_id() != "file")
+            throw std::runtime_error(
+                "Shard merge export requires a standalone file sentence store");
+        source.ensure_graph(false);
+        if (!source.graph_resident() || !source.index)
+            throw std::runtime_error("Source shard graph cannot be read");
+        if (packed_merge) {
+            if (!(source.index->get_meta() == target_meta) ||
+                !source.index->is_quantized() ||
+                source.index->get_meta().bin_mode_ != OptBinMode::PASS ||
+                source.index->is_rescoring_enabled())
+                throw std::runtime_error(
+                    "Packed merge requires matching PASS codec metadata without FP32 rescoring");
+        } else if (!source.index->is_rescoring_enabled()) {
+            throw std::runtime_error(
+                "Fast shard merge requires retained original FP32 vectors; "
+                "use RebuildWithModel otherwise");
+        }
+        source.offsets->for_each([&](size_t label, const OffsetEntry& e) {
+            if (!e.is_valid() || e.file_end <= e.file_start) return;
+            if (source.get_text_by_label(label).empty())
+                throw std::runtime_error("Shard merge source text is unreadable");
+            if (packed_merge) {
+                if (source.index->copy_packed_record(label).empty())
+                    throw std::runtime_error("Missing packed source vector");
+            } else {
+                const float* original = source.index->getOriginalVector(label);
+                if (!original)
+                    throw std::runtime_error("Missing FP32 original for fast shard merge");
+                for (size_t d = 0; d < embedder.embedding_dim(); ++d)
+                    if (!std::isfinite(original[d]))
+                        throw std::runtime_error("Nonfinite original in fast shard merge");
+            }
+            if (active == std::numeric_limits<size_t>::max())
+                throw std::length_error("Shard merge population overflow");
+            ++active;
+        });
+    }
+    if (active == 0)
+        throw std::runtime_error("No live source vectors to merge");
+
+    // Fast reuse preserves every chunk and produces one destination shard.
+    if (active > std::numeric_limits<size_t>::max() - 16)
+        throw std::length_error("Merged index capacity overflow");
+    target_config.max_elements =
+        std::max(target_config.max_elements, active + 16);
+    target_config.insertion_policy = packed_merge ? InsertionPolicy::Immediate
+                                                   : InsertionPolicy::Deferred;
+    target_config.model_name = std::string(target_embedder.model_name());
+
+    if (!fs::create_directory(staging))
+        throw std::runtime_error("Cannot claim unique shard merge staging directory");
+    const std::string staged_name = (staging / "index").string();
+    size_t written = 0;
+    try {
+        {
+            ShardedIndex result(target_embedder, target_config, staged_name,
+                                false, nullptr, packed_merge ? InsertionPolicy::Immediate
+                                                             : InsertionPolicy::Deferred);
+            for (auto& holder : shards) {
+                BertIndex& source = *holder;
+                source.offsets->for_each([&](size_t label, const OffsetEntry& e) {
+                    if (!e.is_valid() || e.file_end <= e.file_start) return;
+                    auto text = source.get_text_by_label(label);
+                    if (packed_merge) {
+                        result.current_shard().append_packed(
+                            text, *source.index, static_cast<hnswlib::labeltype>(label), e);
+                    } else {
+                        const float* vector = source.index->getOriginalVector(label);
+                        result.current_shard().append_preembedded(text, vector, e);
+                    }
+                });
+            }
+            result.flush();
+            if (!target_config.save_to_file((staging / "index.hyp").string()))
+                throw std::runtime_error("Cannot save rebuilt index configuration");
+            for (size_t i = 0; i < result.shard_count(); ++i)
+                written += result.get_shard(i).size();
+            if (!written || written != active)
+                throw std::runtime_error(
+                    "Staged merge lost vectors while rebuilding the graph");
+        }  // Close the text store, mmapped offsets, HIX and tuner state.
+        {
+            ShardedIndex verification(target_embedder, target_config,
+                                      staged_name, true, nullptr,
+                                      InsertionPolicy::Immediate);
+            size_t reopened_count = 0;
+            for (size_t i = 0; i < verification.shard_count(); ++i)
+                reopened_count += verification.get_shard(i).size();
+            if (reopened_count != written)
+                throw std::runtime_error(
+                    "Staged merged index did not survive full reopen");
+            if (packed_merge) {
+                if (verification.shard_count() != 1)
+                    throw std::runtime_error("Packed merge published more than one graph");
+                BertIndex& merged_shard = verification.get_shard(0);
+                size_t destination_label = 0;
+                for (auto& holder : shards) {
+                    BertIndex& source = *holder;
+                    source.offsets->for_each([&](size_t source_label, const OffsetEntry& e) {
+                        if (!e.is_valid() || e.file_end <= e.file_start) return;
+                        const auto stored = merged_shard.offsets->get(destination_label);
+                        if (stored.sid != e.sid || stored.span != e.span ||
+                            stored.start_tok != e.start_tok ||
+                            stored.end_tok != e.end_tok ||
+                            merged_shard.index->copy_packed_record(destination_label) !=
+                                source.index->copy_packed_record(source_label))
+                            throw std::runtime_error(
+                                "Packed merged record or source identity changed after reopen");
+                        ++destination_label;
+                    });
+                }
+                if (destination_label != written)
+                    throw std::runtime_error("Packed merge verification skipped records");
+            }
+        }
+        // Atomic directory publication (same-parent rename). No original
+        // source HIX/.obn/.txt is moved or removed by either strategy.
+        // Prevent deliberately overwriting a directory created meanwhile.
+        // A cross-process no-replace publication primitive remains future work.
+        if (fs::exists(finished))
+            throw std::runtime_error("Merge destination appeared during staging");
+        fs::rename(staging, finished);
+        return written;
+    } catch (...) {
+        // Only the newly allocated staging namespace is disposable.
+        std::error_code cleanup_error;
+        fs::remove_all(staging, cleanup_error);
+        throw;
+    }
+}
+
 bool ShardedIndex::merge()
 {
+    // Do not report a successful merge or enter the old file-swapping path
+    // before codebook-aware atomic rebuilding is implemented for CRP2.
+    if (cfg.mode() == OptBinMode::RABITQ_CENTROID && shards.size() >= 2)
+        throw std::logic_error(
+            "RaBitQCentroid shard merge requires a separately validated atomic rebuild");
    if (shards.size() < 2) return false;
     while (shards.size() > 2) {
       if (merge_last_two()) return false;
@@ -309,6 +700,13 @@ bool ShardedIndex::merge_last_two()
         LOG_WARN_S() << "merge_last_two(): need at least 2 shards to merge.";
         return false;
     }
+    // Merging changes the corpus distribution and must retrain/freeze a new
+    // CRP2 codebook in one atomic checkpoint alongside rebuilt offsets and
+    // graph. The existing shard merge file-swapping path is not yet validated
+    // for this representation. Fail before mutating any source shard.
+    if (cfg.mode() == OptBinMode::RABITQ_CENTROID)
+        throw std::logic_error(
+            "RaBitQCentroid shard merge requires a separately validated atomic rebuild");
     size_t available_shards = discover_shards(base_name);
     if (n < available_shards) {
       LOG_ERROR_S() << "Another process already merged (" 
