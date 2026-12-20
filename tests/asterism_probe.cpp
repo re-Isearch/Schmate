@@ -329,7 +329,10 @@ static void print_weak_evidence(
     }
 }
 
-using ViewAssignments = std::array<std::vector<uint32_t>, 3>;
+struct ViewAssignments {
+    std::array<std::vector<uint32_t>, 3> directed;
+    std::array<std::vector<uint32_t>, 3> symmetrized;
+};
 
 static ViewAssignments inspect_views(
     const char* run,
@@ -373,7 +376,7 @@ static ViewAssignments inspect_views(
         if (view == 0) all_edges = report.directed_edges;
         else require(report.directed_edges <= all_edges,
                      "restricted view increased edge count");
-        assignments[view] = by_original_id(index, report);
+        assignments.directed[view] = by_original_id(index, report);
         const std::string name = std::string(run) +
             (view == 0 ? " all L0" : view == 1 ? " L0 <=2x radius" :
                                                   " L0 <=4x radius");
@@ -382,13 +385,67 @@ static ViewAssignments inspect_views(
         if (view > 0) std::cout << "/" << all_edges
                                 << " cross_cloud_kept=" << cross_kept;
         std::cout << " pair_agreement_with_exact_partition="
-                  << pair_agreement(assignments[view], exact_partition);
+                  << pair_agreement(assignments.directed[view], exact_partition);
         if (original)
             std::cout << " pair_agreement_with_original_same_view="
-                      << pair_agreement(assignments[view], (*original)[view]);
+                      << pair_agreement(assignments.directed[view], original->directed[view]);
         std::cout << '\n';
-        print_cloud_composition(name.c_str(), report, assignments[view]);
+        print_cloud_composition(name.c_str(), report, assignments.directed[view]);
         print_weak_evidence(name, weak, report, ids);
+
+        // Change only the interpretation of this frozen adjacency. Make each
+        // one-way vote reciprocal, without doubling existing mutual links.
+        const auto symmetry =
+            asterism::symmetrize_adjacency(snapshot.adjacency, &snapshot.active);
+        require(symmetry.original_directed_edges == report.directed_edges,
+                "symmetry saw a different original edge population");
+        require(symmetry.reciprocal_original_edges +
+                    symmetry.added_reverse_edges == report.directed_edges,
+                "reciprocity accounting mismatch");
+        size_t symmetric_edge_count = 0;
+        for (size_t u = 0; u < symmetry.adjacency.size(); ++u)
+            for (uint32_t v : symmetry.adjacency[u]) {
+                const auto& reverse = symmetry.adjacency[v];
+                require(std::binary_search(reverse.begin(), reverse.end(),
+                                           static_cast<uint32_t>(u)),
+                        "a symmetrized edge is missing its reverse");
+                ++symmetric_edge_count;
+            }
+        require(symmetric_edge_count ==
+                    report.directed_edges + symmetry.added_reverse_edges,
+                "symmetrized edge population mismatch");
+
+        const auto sym_report = asterism::inspect_adjacency(
+            symmetry.adjacency, passes, 42, &ids, &snapshot.active);
+        const auto sym_weak = asterism::inspect_weak_components(
+            symmetry.adjacency, &snapshot.active);
+        require(sym_report.active_nodes == report.active_nodes &&
+                    sym_report.invalid_edges == 0,
+                "symmetrization altered the node population");
+        require(sym_weak.component_sizes == weak.component_sizes,
+                "symmetrization unexpectedly altered weak connectivity");
+        assignments.symmetrized[view] = by_original_id(index, sym_report);
+        std::cout << name << " symmetrized comparison:"
+                  << " reciprocal_original_edges="
+                  << symmetry.reciprocal_original_edges << "/"
+                  << symmetry.original_directed_edges
+                  << " added_reverse_edges=" << symmetry.added_reverse_edges
+                  << " symmetrized_edges=" << sym_report.directed_edges
+                  << " pair_agreement_directed_vs_symmetric="
+                  << pair_agreement(assignments.directed[view],
+                                    assignments.symmetrized[view])
+                  << " pair_agreement_symmetric_vs_exact="
+                  << pair_agreement(assignments.symmetrized[view],
+                                    exact_partition);
+        if (original)
+            std::cout << " pair_agreement_symmetric_vs_original="
+                      << pair_agreement(assignments.symmetrized[view],
+                                        original->symmetrized[view]);
+        std::cout << '\n';
+        const auto sym_name = name + " symmetrized";
+        print_cloud_composition(sym_name.c_str(), sym_report,
+                                assignments.symmetrized[view]);
+        print_weak_evidence(sym_name, sym_weak, sym_report, ids);
     }
     return assignments;
 }
@@ -419,6 +476,23 @@ int main() {
     std::vector<uint32_t> exact_ids(90);
     std::iota(exact_ids.begin(), exact_ids.end(), uint32_t{0});
     print_weak_evidence("  Exact-10 kNN", exact_weak, exact_view, exact_ids);
+    const auto exact_sym = asterism::symmetrize_adjacency(exact_adjacency);
+    const auto exact_sym_view =
+        asterism::inspect_adjacency(exact_sym.adjacency, 32, 42);
+    const auto exact_sym_weak =
+        asterism::inspect_weak_components(exact_sym.adjacency);
+    require(exact_sym_weak.component_sizes == exact_weak.component_sizes,
+            "exact kNN symmetry altered weak components");
+    std::cout << "Exact-10 kNN symmetric control:"
+              << " added_reverse_edges=" << exact_sym.added_reverse_edges
+              << " directed_vs_symmetric_pair_agreement="
+              << pair_agreement(exact_view.community, exact_sym_view.community)
+              << '\n';
+    print_cloud_composition("  Exact-10 kNN symmetrized", exact_sym_view,
+                            exact_sym_view.community);
+    print_weak_evidence("  Exact-10 kNN symmetrized", exact_sym_weak,
+                        exact_sym_view, exact_ids);
+
     // Three deliberately separated clouds. This checks invariants and
     // determinism, NOT whether communities align with semantic relevance.
     for (size_t i = 0; i < 90; ++i) {
