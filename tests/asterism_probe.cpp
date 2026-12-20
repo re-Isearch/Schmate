@@ -329,15 +329,73 @@ static void print_weak_evidence(
     }
 }
 
+// Same outgoing degree at every vector as a frozen HNSW view, but
+// select the geometrically nearest vectors rather than HNSW's links.
+// Ranking uses exhaustive distances; degree counts still inherit HNSW's
+// insertion-order-dependent construction. No mutation of the index.
+struct DegreeMatchedExact {
+    std::vector<std::vector<uint32_t>> adjacency;
+    size_t shared_with_hnsw = 0;
+};
+
+static DegreeMatchedExact exact_degree_matched(
+    const asterism::L0Snapshot& snapshot,
+    const std::vector<uint32_t>& ids,
+    const std::vector<std::vector<size_t>>& ranked) {
+    const size_t n = snapshot.adjacency.size();
+    require(snapshot.active.size() == n && ids.size() == n &&
+                ranked.size() == n,
+            "degree-matched control population mismatch");
+    std::vector<uint32_t> internal_by_original(
+        n, asterism::L0Report::invalid);
+    for (size_t u = 0; u < n; ++u) {
+        // This fixture is evaluated before any deletion.
+        require(snapshot.active[u] != 0, "degree-matched fixture is inactive");
+        require(ids[u] < n &&
+                    internal_by_original[ids[u]] == asterism::L0Report::invalid,
+                "degree-matched control requires unique original IDs");
+        internal_by_original[ids[u]] = static_cast<uint32_t>(u);
+    }
+
+    DegreeMatchedExact result;
+    result.adjacency.resize(n);
+    for (size_t u = 0; u < n; ++u) {
+        const size_t source = ids[u];
+        const size_t degree = snapshot.adjacency[u].size();
+        require(degree <= ranked[source].size(),
+                "degree-matched control needs more exact neighbors");
+        auto& row = result.adjacency[u];
+        row.reserve(degree);
+        for (size_t j = 0; j < degree; ++j) {
+            const size_t target = ranked[source][j];
+            require(target < n && target != source,
+                    "invalid exact neighbor in degree-matched control");
+            const uint32_t internal = internal_by_original[target];
+            require(internal != asterism::L0Report::invalid,
+                    "unmapped degree-matched neighbor");
+            row.push_back(internal);
+            if (std::find(snapshot.adjacency[u].begin(),
+                          snapshot.adjacency[u].end(), internal) !=
+                snapshot.adjacency[u].end())
+                ++result.shared_with_hnsw;
+        }
+        require(row.size() == snapshot.adjacency[u].size(),
+                "exact control did not preserve source outgoing degree");
+    }
+    return result;
+}
+
 struct ViewAssignments {
     std::array<std::vector<uint32_t>, 3> directed;
     std::array<std::vector<uint32_t>, 3> symmetrized;
+    std::array<std::vector<uint32_t>, 3> degree_matched;
 };
 
 static ViewAssignments inspect_views(
     const char* run,
     const hnswlib::HierarchicalNSW<float>& index,
     const std::vector<std::vector<size_t>>& exact,
+    const std::vector<std::vector<size_t>>& ranked,
     const std::vector<uint32_t>& exact_partition,
     const ViewAssignments* original = nullptr) {
     constexpr size_t passes = 32;
@@ -392,6 +450,44 @@ static ViewAssignments inspect_views(
         std::cout << '\n';
         print_cloud_composition(name.c_str(), report, assignments.directed[view]);
         print_weak_evidence(name, weak, report, ids);
+
+        // Last controlled ablation: preserve each node's L0 outgoing degree,
+        // substitute exact geometric neighbor choices, and keep propagation,
+        // seed, active population, and stable labels identical.
+        if (view > 0) {
+            const auto matched = exact_degree_matched(snapshot, ids, ranked);
+            const auto matched_report = asterism::inspect_adjacency(
+                matched.adjacency, passes, 42, &ids, &snapshot.active);
+            const auto matched_weak = asterism::inspect_weak_components(
+                matched.adjacency, &snapshot.active);
+            require(matched_report.active_nodes == report.active_nodes &&
+                        matched_report.directed_edges == report.directed_edges &&
+                        matched_report.invalid_edges == 0,
+                    "degree-matched control changed population or edge count");
+            assignments.degree_matched[view] =
+                by_original_id(index, matched_report);
+            const auto matched_name = name + " exact-degree-matched";
+            std::cout << matched_name << " comparison:"
+                      << " outgoing_degrees_identical=yes"
+                      << " shared_edges_with_HNSW="
+                      << matched.shared_with_hnsw << "/"
+                      << report.directed_edges
+                      << " pair_agreement_with_filtered_HNSW="
+                      << pair_agreement(assignments.degree_matched[view],
+                                        assignments.directed[view])
+                      << " pair_agreement_with_exact10="
+                      << pair_agreement(assignments.degree_matched[view],
+                                        exact_partition);
+            if (original)
+                std::cout << " pair_agreement_with_original_degree_matched="
+                          << pair_agreement(assignments.degree_matched[view],
+                                            original->degree_matched[view]);
+            std::cout << '\n';
+            print_cloud_composition(matched_name.c_str(), matched_report,
+                                    assignments.degree_matched[view]);
+            print_weak_evidence(matched_name, matched_weak,
+                                matched_report, ids);
+        }
 
         // Change only the interpretation of this frozen adjacency. Make each
         // one-way vote reciprocal, without doubling existing mutual links.
@@ -477,7 +573,11 @@ int main() {
     hnswlib::L2Space space(4);
     hnswlib::HierarchicalNSW<float> index(&space, 128, 8, 80, 42);
     constexpr size_t recall_k = 10;
-    const auto exact = exhaustive_neighbors(recall_k);
+    // One exhaustive ranking supports both the top-10 reference and the
+    // per-node degree-matched control (which may require >10 neighbors).
+    const auto ranked = exhaustive_neighbors(89);
+    auto exact = ranked;
+    for (auto& row : exact) row.resize(recall_k);
     print_exact_graph(exact);
     // The exact kNN control is independent of HNSW insertion order. Use the
     // identical propagation routine on its directed 10-NN adjacency graph.
@@ -580,7 +680,7 @@ int main() {
               << pair_agreement(by_original_id(index, first), stable_baseline) << '\n';
 
     const auto original_views =
-        inspect_views("Original", index, exact, exact_view.community);
+        inspect_views("Original", index, exact, ranked, exact_view.community);
 
     // Read recall before deleting the original fixture node.
     print_recall_sweep("Original", index, exact, recall_k);
@@ -632,7 +732,7 @@ int main() {
         print_edge_distances("Shuffled", shuffled, exact);
         const auto shuffled_views =
             inspect_views(("Shuffle " + std::to_string(permutation_seed)).c_str(),
-                          shuffled, exact, exact_view.community, &original_views);
+                          shuffled, exact, ranked, exact_view.community, &original_views);
         (void)shuffled_views;
         const auto alt = asterism::inspect_l0(shuffled, 8);
         require(alt.active_nodes == 90 && alt.invalid_edges == 0,
