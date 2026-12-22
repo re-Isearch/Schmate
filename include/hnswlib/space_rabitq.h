@@ -163,13 +163,19 @@ public:
                 throw std::invalid_argument("RaBitQ sample dimension mismatch");
     }
 
-    void quantize(const float* input, uint8_t* output) const override {
+    // Share an already rotated vector with refined codecs, avoiding a second
+    // O(D^2) transform during index-time encoding. The RBQ1 data format and
+    // original quantize() behavior are unchanged.
+    void rotate_vector(const float* input, float* output) const {
+        rotate(input, output);
+    }
+
+    void quantize_from_rotated(const float* input, const float* rotated,
+                              uint8_t* output) const {
         store_u32(output, kData);
         uint8_t* bits = output + sizeof(uint32_t);
         std::memset(bits, 0, sign_bytes_);
 
-        std::vector<float> rotated(dim_);
-        rotate(input, rotated.data());
         double norm2 = 0.0, l1 = 0.0;
         for (size_t d = 0; d < dim_; ++d) {
             const double x = input[d];
@@ -182,6 +188,12 @@ public:
         store_f32(output + offset, static_cast<float>(norm2));
         store_f32(output + offset + sizeof(float),
                   l1 > 0.0 ? static_cast<float>(norm2 / l1) : 0.0f);
+    }
+
+    void quantize(const float* input, uint8_t* output) const override {
+        std::vector<float> rotated(dim_);
+        rotate(input, rotated.data());
+        quantize_from_rotated(input, rotated.data(), output);
     }
 
     void quantize_query(const float* input, uint8_t* output) const override {
