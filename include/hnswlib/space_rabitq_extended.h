@@ -144,24 +144,18 @@ public:
 
         write_u32(output, kData);
         uint8_t* rbq = output + sizeof(uint32_t);
-        base_.quantize(input, rbq);
-
-        // Query encoding gives us R*x in precisely the same persisted basis
-        // used by the asymmetric search estimator.
-        std::vector<uint8_t> rotated_code(base_.get_query_data_size());
-        base_.quantize_query(input, rotated_code.data());
-        const uint8_t* rotated_x = rotated_code.data() + 2 * sizeof(uint32_t);
+        std::vector<float> rx(dim_);
+        base_.rotate_vector(input, rx.data());
+        base_.quantize_from_rotated(input, rx.data(), rbq);
         const uint8_t* signs = rbq + sizeof(uint32_t);
         const size_t scale_offset = sizeof(uint32_t) + sign_bytes_ + sizeof(float);
         const double alpha = read_f32(rbq + scale_offset);
         const double squared_norm = read_f32(rbq + scale_offset - sizeof(float));
 
-        std::vector<float> rx(dim_);
         std::vector<double> errors(dim_);
         std::vector<size_t> order(dim_);
         double l1 = 0.0;
         for (size_t d = 0; d < dim_; ++d) {
-            rx[d] = read_f32(rotated_x + d * sizeof(float));
             l1 += std::abs(double(rx[d]));
             const double sign = (signs[d >> 3] & (1u << (d & 7))) ? 1.0 : -1.0;
             errors[d] = double(rx[d]) - alpha * sign;
