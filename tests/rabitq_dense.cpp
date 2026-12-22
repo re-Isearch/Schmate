@@ -51,6 +51,22 @@ static float distance(hnswlib::SpaceInterface<float>& space,
                                  space.get_dist_func_param());
 }
 
+// Deliberately independent bit-by-bit reference decoder. It must agree with
+// the codec's packed stream even when signed codes span byte boundaries.
+static int unpack_reference(const uint8_t* packed, size_t dim,
+                            unsigned bits) {
+    const size_t start = dim * bits;
+    unsigned value = 0;
+    for (unsigned j = 0; j < bits; ++j) {
+        const size_t pos = start + j;
+        const unsigned bit = (packed[pos / 8] >> (pos % 8)) & 1u;
+        value |= bit << j;
+    }
+    const unsigned sign = 1u << (bits - 1);
+    return (value & sign)
+        ? int(value) - int(1u << bits) : int(value);
+}
+
 static void check_codec(size_t dim, unsigned bits, bool ip) {
     hnswlib::SpaceRaBitQDense space(dim, ip, bits);
     hnswlib::SpaceRaBitQ original(dim, ip);
@@ -73,6 +89,41 @@ static void check_codec(size_t dim, unsigned bits, bool ip) {
     }
     const double squared = dot(x, x);
     const auto stored = encode_data(space, x);
+
+    // Check bitstream semantics against independently reconstructed original
+    // residuals. Encoder/decoder agreeing with each other is not sufficient.
+    std::vector<float> rotated(dim);
+    original.rotate_vector(x.data(), rotated.data());
+    double l1 = 0.0;
+    for (float value : rotated) l1 += std::abs(double(value));
+    const float alpha0 = l1 > 0.0
+        ? static_cast<float>(dot(x, x) / l1) : 0.0f;
+    const uint8_t* signs = stored.data() + 2 * sizeof(uint32_t);
+    const size_t residual_offset = sizeof(uint32_t) + base_bytes;
+    float step = 0.0f;
+    std::memcpy(&step, stored.data() + residual_offset, sizeof(step));
+    const uint8_t* packed = stored.data() + residual_offset + sizeof(float);
+    const int limit = (1 << (bits - 1)) - 1;
+    double max_error = 0.0;
+    for (size_t d = 0; d < dim; ++d) {
+        const double sign = (signs[d / 8] >> (d % 8)) & 1u ? 1.0 : -1.0;
+        max_error = std::max(max_error,
+            std::abs(double(rotated[d]) - alpha0 * sign));
+    }
+    const float expected_step = max_error > 0.0
+        ? static_cast<float>(max_error / limit) : 0.0f;
+    require(step == expected_step,
+            "Dense RaBitQ scale does not match residual dynamic range");
+    for (size_t d = 0; d < dim; ++d) {
+        const double sign = (signs[d / 8] >> (d % 8)) & 1u ? 1.0 : -1.0;
+        const double error = double(rotated[d]) - alpha0 * sign;
+        const double scaled = step > 0.0f
+            ? std::round(error / double(step)) : 0.0;
+        const int expected = static_cast<int>(std::max(
+            -double(limit), std::min(double(limit), scaled)));
+        require(unpack_reference(packed, d, bits) == expected,
+                "Dense RaBitQ signed packed residual disagrees with FP32");
+    }
     const auto self = encode_query(space, x);
     require(self == encode_query(original, x),
             "Dense RaBitQ changed existing query encoding");
