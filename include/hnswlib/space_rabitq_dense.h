@@ -1,0 +1,262 @@
+#pragma once
+
+// Research-only dense low-bit residual refinement for zero-centroid RaBitQ.
+//
+// Stored data: [RBD1:u32][original RBQ1 data][step:f32]
+//              [D signed residuals, packed at 2..6 bits each].
+// Query: existing asymmetric RBQ1 FP32 rotated query, unchanged.
+//
+// Quantization error is modeled in the *rotated coordinate system*:
+//   Rx = alpha * sign(Rx) + residual.
+// We quantize residuals densely, with no per-coordinate dimension IDs.
+// The stored RaBitQ coefficient is recalibrated against the decoded
+// residuals, preserving the self-dot identity up to floating error.
+//
+// IMPORTANT: This class is strictly an estimator/benchmark experiment.
+// It is NOT wired into UnifiedIndex, any OptBinMode, or a production HIX
+// version. Data/data distances reuse the existing symmetric RBQ1 graph
+// proxy, not the asymmetric estimator or an FP32 build metric.
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+#include "space_rabitq.h"
+
+namespace hnswlib {
+
+class SpaceRaBitQDense final : public SpaceInterface<float> {
+    static constexpr uint32_t kData = 0x31444252u;   // "RBD1"
+    static constexpr uint32_t kQuery = 0x31514251u;  // "QBQ1"
+    static constexpr uint32_t kParams = 0x31504452u; // "RDP1"
+    static constexpr uint32_t kVersion = 1u;
+
+    const size_t dim_;
+    const bool ip_;
+    const unsigned bits_;
+    const size_t sign_bytes_;
+    const size_t packed_bytes_;
+    mutable SpaceRaBitQ base_;
+
+    static uint32_t read_u32(const uint8_t* data) {
+        uint32_t result;
+        std::memcpy(&result, data, sizeof(result));
+        return result;
+    }
+
+    static float read_f32(const uint8_t* data) {
+        float result;
+        std::memcpy(&result, data, sizeof(result));
+        return result;
+    }
+
+    static void write_u32(uint8_t* data, uint32_t value) {
+        std::memcpy(data, &value, sizeof(value));
+    }
+
+    static void write_f32(uint8_t* data, float value) {
+        std::memcpy(data, &value, sizeof(value));
+    }
+
+    // Little-endian bit stream; two's complement within exactly bits_ bits.
+    // The highest, unused bits in the last byte remain zero.
+    void pack_one(uint8_t* output, size_t dimension, int code) const {
+        const size_t bit = dimension * bits_;
+        const size_t byte = bit / 8;
+        const unsigned shift = static_cast<unsigned>(bit % 8);
+        const uint32_t mask = (uint32_t(1) << bits_) - 1u;
+        const uint32_t packed = static_cast<uint32_t>(code) & mask;
+        output[byte] |= static_cast<uint8_t>(packed << shift);
+        if (shift + bits_ > 8)
+            output[byte + 1] |= static_cast<uint8_t>(packed >> (8 - shift));
+    }
+
+    int unpack_one(const uint8_t* data, size_t dimension) const {
+        const size_t bit = dimension * bits_;
+        const size_t byte = bit / 8;
+        const unsigned shift = static_cast<unsigned>(bit % 8);
+        const uint32_t mask = (uint32_t(1) << bits_) - 1u;
+        uint32_t value = uint32_t(data[byte]) >> shift;
+        if (shift + bits_ > 8)
+            value |= uint32_t(data[byte + 1]) << (8 - shift);
+        value &= mask;
+        const uint32_t sign = uint32_t(1) << (bits_ - 1);
+        return (value & sign)
+            ? static_cast<int>(value) - static_cast<int>(uint32_t(1) << bits_)
+            : static_cast<int>(value);
+    }
+
+    static float distance(const void* a, const void* b, const void* param) {
+        const auto* self = static_cast<const SpaceRaBitQDense*>(param);
+        const auto* left = static_cast<const uint8_t*>(a);
+        const auto* right = static_cast<const uint8_t*>(b);
+        const uint32_t left_type = read_u32(left);
+        const uint32_t right_type = read_u32(right);
+
+        if (left_type == kData && right_type == kData) {
+            // Graph construction is deliberately unchanged from RBQ1.
+            return self->base_.get_dist_func()(
+                left + sizeof(uint32_t), right + sizeof(uint32_t),
+                self->base_.get_dist_func_param());
+        }
+        if (left_type == kQuery && right_type == kData)
+            return self->estimate(left, right);
+        if (left_type == kData && right_type == kQuery)
+            return self->estimate(right, left);
+        throw std::runtime_error("Dense RaBitQ received invalid code markers");
+    }
+
+    float estimate(const uint8_t* query, const uint8_t* data) const {
+        const uint8_t* rbq = data + sizeof(uint32_t);
+        const float base_distance = base_.get_dist_func()(
+            query, rbq, base_.get_dist_func_param());
+
+        const uint8_t* residuals = rbq + base_.get_data_size();
+        const float step = read_f32(residuals);
+        const uint8_t* packed = residuals + sizeof(float);
+        const uint8_t* rotated_query = query + 2 * sizeof(uint32_t);
+
+        double correction = 0.0;
+        for (size_t d = 0; d < dim_; ++d) {
+            const double r = double(step) * unpack_one(packed, d);
+            correction += r * read_f32(rotated_query + d * sizeof(float));
+        }
+        return static_cast<float>(
+            double(base_distance) - (ip_ ? correction : 2.0 * correction));
+    }
+
+public:
+    explicit SpaceRaBitQDense(size_t dim, bool inner_product, unsigned bits)
+        : dim_(dim), ip_(inner_product), bits_(bits),
+          sign_bytes_((dim + 7) / 8),
+          packed_bytes_((dim * bits + 7) / 8),
+          base_(dim, inner_product) {
+        if (bits_ < 2 || bits_ > 6)
+            throw std::invalid_argument(
+                "Dense RaBitQ research codec supports 2..6 residual bits");
+        if (dim_ > (std::numeric_limits<size_t>::max() - 7) / bits_)
+            throw std::length_error("Dense RaBitQ packed dimensions overflow");
+    }
+
+    size_t get_data_size() override {
+        return sizeof(uint32_t) + base_.get_data_size() +
+               sizeof(float) + packed_bytes_;
+    }
+
+    size_t get_query_data_size() override {
+        return base_.get_query_data_size();
+    }
+
+    DISTFUNC<float> get_dist_func() override { return &distance; }
+    void* get_dist_func_param() override { return this; }
+
+    void fit(const std::vector<std::vector<float>>& samples) override {
+        base_.fit(samples);
+    }
+
+    void quantize(const float* input, uint8_t* output) const override {
+        for (size_t d = 0; d < dim_; ++d)
+            if (!std::isfinite(input[d]))
+                throw std::invalid_argument(
+                    "Dense RaBitQ requires finite input coordinates");
+
+        write_u32(output, kData);
+        uint8_t* rbq = output + sizeof(uint32_t);
+
+        std::vector<float> rotated(dim_);
+        base_.rotate_vector(input, rotated.data());
+        base_.quantize_from_rotated(input, rotated.data(), rbq);
+
+        const uint8_t* signs = rbq + sizeof(uint32_t);
+        const size_t scale_offset =
+            sizeof(uint32_t) + sign_bytes_ + sizeof(float);
+        const float original_alpha = read_f32(rbq + scale_offset);
+        const float norm2 = read_f32(rbq + scale_offset - sizeof(float));
+        if (!std::isfinite(original_alpha) || !std::isfinite(norm2))
+            throw std::invalid_argument("Dense RaBitQ norm/scale overflow");
+
+        double max_abs = 0.0;
+        double l1 = 0.0;
+        for (size_t d = 0; d < dim_; ++d) {
+            const double x = rotated[d];
+            if (!std::isfinite(x))
+                throw std::invalid_argument("Dense RaBitQ rotation overflow");
+            l1 += std::abs(x);
+            const double sign = (signs[d / 8] >> (d % 8)) & 1u ? 1.0 : -1.0;
+            const double error = x - double(original_alpha) * sign;
+            max_abs = std::max(max_abs, std::abs(error));
+        }
+
+        uint8_t* residuals = rbq + base_.get_data_size();
+        const int max_code = (1 << (bits_ - 1)) - 1;
+        const float step = max_abs > 0.0
+            ? static_cast<float>(max_abs / max_code) : 0.0f;
+        if (!std::isfinite(step))
+            throw std::invalid_argument("Dense RaBitQ residual scale overflow");
+        write_f32(residuals, step);
+        uint8_t* packed = residuals + sizeof(float);
+        std::memset(packed, 0, packed_bytes_);
+
+        double correction_at_self = 0.0;
+        for (size_t d = 0; d < dim_; ++d) {
+            const double sign = (signs[d / 8] >> (d % 8)) & 1u ? 1.0 : -1.0;
+            const double error = double(rotated[d]) -
+                                 double(original_alpha) * sign;
+            const double unbounded = step > 0.0f
+                ? std::round(error / double(step)) : 0.0;
+            const int code = static_cast<int>(std::max(
+                -double(max_code), std::min(double(max_code), unbounded)));
+            pack_one(packed, d, code);
+            correction_at_self += double(step) * code * rotated[d];
+        }
+
+        // Recalibrate against *decoded* quantized corrections; this gives
+        // alpha_new*<sign(Rx),Rx> + <r_quant,Rx> == ||x||².
+        const float adjusted = l1 > 0.0
+            ? static_cast<float>((double(norm2) - correction_at_self) / l1)
+            : 0.0f;
+        if (!std::isfinite(adjusted))
+            throw std::invalid_argument("Dense RaBitQ adjusted scale overflow");
+        write_f32(rbq + scale_offset, adjusted);
+    }
+
+    void quantize_query(const float* input, uint8_t* output) const override {
+        base_.quantize_query(input, output);
+    }
+
+    // A distinct versioned parameter wrapper protects against accidental
+    // mode/bit-depth confusion, even though no HIX mode uses it today.
+    bool save_quantization_params(std::ofstream& out) const override {
+        const uint64_t dim = static_cast<uint64_t>(dim_);
+        const uint32_t metric = ip_ ? 1u : 0u;
+        const uint32_t bits = bits_;
+        out.write(reinterpret_cast<const char*>(&kParams), sizeof(kParams));
+        out.write(reinterpret_cast<const char*>(&kVersion), sizeof(kVersion));
+        out.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
+        out.write(reinterpret_cast<const char*>(&metric), sizeof(metric));
+        out.write(reinterpret_cast<const char*>(&bits), sizeof(bits));
+        return out.good() && base_.save_quantization_params(out);
+    }
+
+    bool load_quantization_params(std::ifstream& in) override {
+        uint32_t magic = 0, version = 0, metric = 0, bits = 0;
+        uint64_t dim = 0;
+        in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+        in.read(reinterpret_cast<char*>(&version), sizeof(version));
+        in.read(reinterpret_cast<char*>(&dim), sizeof(dim));
+        in.read(reinterpret_cast<char*>(&metric), sizeof(metric));
+        in.read(reinterpret_cast<char*>(&bits), sizeof(bits));
+        if (!in || magic != kParams || version != kVersion ||
+            dim != dim_ || metric != (ip_ ? 1u : 0u) || bits != bits_)
+            return false;
+        return base_.load_quantization_params(in);
+    }
+};
+
+} // namespace hnswlib
