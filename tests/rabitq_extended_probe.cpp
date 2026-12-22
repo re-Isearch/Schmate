@@ -456,7 +456,7 @@ int main(int argc, char** argv) {
             }
         }
         if (cfg.dense) {
-            for (unsigned bits : {2u, 4u, 6u})
+            for (unsigned bits : {2u, 3u, 4u, 5u, 6u})
                 variants.push_back(Variant{
                     "RaBitQDn" + std::to_string(bits),
                     std::make_unique<hnswlib::SpaceRaBitQDense>(
