@@ -1616,8 +1616,8 @@ std::vector<std::pair<float, hnswlib::labeltype>> BertIndex::search_candidates(
     if (emb.size() != embedder.embedding_dim() || emb.empty()) return {};
 
     // Preserve the original precedence: BertIndex adaptive ef overrides shard ef.
-    const size_t query_ef = search_ctrl.adaptive_ef
-        ? search_ctrl.get_ef() : ef_override;
+    const bool tune_ef = search_ctrl.adaptive_ef;
+    const size_t query_ef = tune_ef ? search_ctrl.get_ef() : ef_override;
 
     auto beg = std::chrono::high_resolution_clock::now();
 
@@ -1626,7 +1626,8 @@ std::vector<std::pair<float, hnswlib::labeltype>> BertIndex::search_candidates(
         : index->searchKnnCloserFirst(emb.data(), max_k, isIdAllowed);
     auto end = std::chrono::high_resolution_clock::now();
     const double latency_ms = std::chrono::duration<double, std::milli>(end - beg).count();
-    search_ctrl.update_after_knn(latency_ms, cfg.debug, size());
+    if (tune_ef)
+        search_ctrl.update_after_knn(latency_ms, cfg.debug, size());
     return candidates;
 }
 
