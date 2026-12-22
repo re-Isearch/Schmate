@@ -3,10 +3,15 @@
 //
 // Usage:
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
-//                           [base.fvecs query.fvecs] [--csv results.csv]
+//                           [base.fvecs query.fvecs]
+//                           [--base-seed 1337] [--csv results.csv]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
-// queries. With files, load exactly N and Q records (int32 dimension, D floats)
+// queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
+// seed 42; using both equal to 42 makes the first cluster centers lie exactly
+// in the span of the first rotation rows, an artificial sign-code pathology.
+// --base-seed 42 intentionally reproduces this confounded historical dataset.
+// With files, load exactly N and Q records (int32 dimension, D floats)
 // and normalize both matrices to unit L2. Q8 trains on up to 4096 *corpus*
 // vectors (no query leakage) using a fixed-seed reservoir.
 //
@@ -52,6 +57,7 @@ struct Options {
     size_t nq = 100;
     size_t k = 10;
     size_t pool = 200;
+    uint32_t synthetic_base_seed = 1337; // independent of rotation RNG seed 42
     std::string base_file, query_file, csv_file;
 };
 
@@ -70,6 +76,7 @@ struct Matrix {
 struct Dataset {
     Matrix base, queries;
     bool real_embeddings = false;
+    std::vector<std::vector<float>> synthetic_centers;
 };
 
 struct Results {
@@ -154,7 +161,7 @@ static Dataset make_dataset(const Options& cfg) {
     }
 
     constexpr size_t dim = 384;
-    std::mt19937 base_rng(42), query_rng(424242);
+    std::mt19937 base_rng(cfg.synthetic_base_seed), query_rng(424242);
     std::normal_distribution<float> base_normal(0.0f, 1.0f);
     std::normal_distribution<float> query_normal(0.0f, 1.0f);
     std::uniform_int_distribution<int> base_cluster(0, 9);
@@ -163,6 +170,8 @@ static Dataset make_dataset(const Options& cfg) {
     for (auto& center : centers)
         for (auto& coordinate : center)
             coordinate = base_normal(base_rng);
+    // Retain original cluster directions to reveal RNG/rotation correlations.
+    dataset.synthetic_centers = centers;
 
     const auto generate = [&centers](Matrix& matrix, size_t count,
                                       std::mt19937& rng,
@@ -221,12 +230,18 @@ static Options parse(int argc, char** argv) {
         if (std::string(argv[i]) == "--csv") {
             if (++i == argc) throw std::invalid_argument("--csv needs a path");
             cfg.csv_file = argv[i];
+        } else if (std::string(argv[i]) == "--base-seed") {
+            if (++i == argc) throw std::invalid_argument("--base-seed needs a value");
+            const auto v = std::stoull(argv[i]);
+            if (v > std::numeric_limits<uint32_t>::max())
+                throw std::invalid_argument("--base-seed must fit uint32_t");
+            cfg.synthetic_base_seed = static_cast<uint32_t>(v);
         } else {
             positional.emplace_back(argv[i]);
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--csv output.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--csv output.csv]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -395,7 +410,8 @@ int main(int argc, char** argv) {
                   << " N=" << data.base.count << " Q=" << data.queries.count
                   << " D=" << dim << " k=" << cfg.k
                   << " pool=" << cfg.pool << " normalized=true metric=L2"
-                  << " seeds(base=42,queries=424242,Q8-sample=20261222)\n"
+                  << " seeds(base=" << cfg.synthetic_base_seed
+                  << ",queries=424242,rotation=42,Q8-sample=20261222)\n"
                   << "Files(base=" << (cfg.base_file.empty() ? "[synthetic]" : cfg.base_file)
                   << ",queries=" << (cfg.query_file.empty() ? "[synthetic]" : cfg.query_file)
                   << ")\n"
@@ -409,6 +425,32 @@ int main(int argc, char** argv) {
         variants.push_back(Variant{"SchmateQ8", std::make_unique<hnswlib::SpaceQuantized<float>>(
             dim, hnswlib::StorageType::INT8, hnswlib::QuantMode::INT8,
             hnswlib::OptBinMode::STANDARD)});
+
+        if (!data.synthetic_centers.empty()) {
+            auto& base_codec =
+                static_cast<hnswlib::SpaceRaBitQ&>(*variants.front().space);
+            const size_t head = std::min(dim, size_t(10));
+            std::vector<float> rotated(dim);
+            double head_energy = 0.0, all_energy = 0.0;
+            for (const auto& center : data.synthetic_centers) {
+                base_codec.rotate_vector(center.data(), rotated.data());
+                for (size_t d = 0; d < dim; ++d) {
+                    const double energy = double(rotated[d]) * rotated[d];
+                    all_energy += energy;
+                    if (d < head) head_energy += energy;
+                }
+            }
+            const double fraction = all_energy > 0.0
+                ? head_energy / all_energy : 0.0;
+            std::cout << "Synthetic center energy in first " << head
+                      << " rotated dimensions=" << fraction
+                      << " (isotropic expectation=" << double(head) / dim
+                      << "; near 1.0 indicates RNG/rotation collision)\n";
+            if (cfg.synthetic_base_seed == 42)
+                std::cout << "WARNING: base seed 42 collides with RaBitQ "
+                             "rotation seed. Results intentionally confounded; "
+                             "do not generalize to independent embeddings.\n";
+        }
 
         auto training = calibration_sample(data.base, 4096);
         variants.back().space->fit(training);
@@ -467,7 +509,8 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::cerr << "rabitq_extended_probe: " << e.what() << '\n'
                   << "Usage: rabitq_extended_probe [N] [Q] [k] [pool] "
-                     "[base.fvecs query.fvecs] [--csv output.csv]\n";
+                     "[base.fvecs query.fvecs] [--base-seed value] "
+                     "[--csv output.csv]\n";
         return 1;
     }
 }
