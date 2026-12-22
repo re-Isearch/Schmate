@@ -118,9 +118,14 @@ class SpaceRaBitQExtended final : public SpaceInterface<float> {
     }
 
 public:
-    explicit SpaceRaBitQExtended(size_t dim, bool inner_product)
+    // The UnifiedIndex/HIX mode always uses the default 64 residuals.
+    // Other counts are opt-in research configurations, instantiated only
+    // through this constructor; RXP1 records the count and refuses a
+    // mismatched decoder. Do not silently reinterpret saved HIX records.
+    explicit SpaceRaBitQExtended(size_t dim, bool inner_product,
+                                 size_t residual_count = kResiduals)
         : dim_(dim), ip_(inner_product), sign_bytes_((dim + 7) / 8),
-          retained_(std::min(dim, kResiduals)), base_(dim, inner_product) {
+          retained_(std::min(dim, residual_count)), base_(dim, inner_product) {
         if (dim_ > std::numeric_limits<uint16_t>::max())
             throw std::invalid_argument("RaBitQ-Extended requires D <= 65535");
     }
