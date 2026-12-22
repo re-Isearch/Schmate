@@ -159,6 +159,28 @@ static void check_codec(size_t dim, unsigned bits, bool ip) {
     require(std::isfinite(d1) && near(d1, d2, 1e-5),
             "Dense RaBitQ independent query distance failed");
 
+    // Independent reference for the PREVIOUS two-pass estimator:
+    // use SpaceRaBitQ on the embedded RBQ1 data code, then correct it
+    // using the bit-by-bit decoder above. This catches sign errors,
+    // bit-boundary errors, incorrect scale offsets, and query orientation
+    // in the optimized single-pass hot path. The result differs only by
+    // the old base estimator's intermediate float rounding.
+    const float base_distance = original.get_dist_func()(
+        other.data(), stored.data() + sizeof(uint32_t),
+        original.get_dist_func_param());
+    double correction = 0.0;
+    for (size_t d = 0; d < dim; ++d) {
+        float rq = 0.0f;
+        std::memcpy(&rq, other.data() + 2 * sizeof(uint32_t) +
+                             d * sizeof(float), sizeof(rq));
+        correction += double(step) * unpack_reference(packed, d, bits) * rq;
+    }
+    const double two_pass_reference = double(base_distance) -
+                                     (ip ? correction : 2.0 * correction);
+    require(near(d1, two_pass_reference,
+                 0.00001 * (1.0 + std::abs(two_pass_reference))),
+            "Dense RaBitQ optimized distance differs from two-pass reference");
+
     // Validate last-byte padding for irregular bit counts/dimensions.
     if ((dim * bits) % 8) {
         const unsigned used_bits = static_cast<unsigned>((dim * bits) % 8);
