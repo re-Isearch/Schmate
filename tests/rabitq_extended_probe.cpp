@@ -4,7 +4,8 @@
 // Usage:
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
-//                           [--base-seed 1337] [--sweep] [--csv results.csv]
+//                           [--base-seed 1337] [--sweep] [--dense]
+//                           [--csv results.csv]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -46,6 +47,7 @@
 #include <vector>
 
 #include "hnswlib/hnswlib.h"
+#include "hnswlib/space_rabitq_dense.h"
 
 using Clock = std::chrono::steady_clock;
 using Space = hnswlib::SpaceInterface<float>;
@@ -59,6 +61,7 @@ struct Options {
     size_t pool = 200;
     uint32_t synthetic_base_seed = 1337; // independent of rotation RNG seed 42
     bool sweep = false;  // manual sparse-residual count/byte-budget control
+    bool dense = false;  // manual low-bit, all-dimension correction control
     std::string base_file, query_file, csv_file;
 };
 
@@ -239,12 +242,14 @@ static Options parse(int argc, char** argv) {
             cfg.synthetic_base_seed = static_cast<uint32_t>(v);
         } else if (std::string(argv[i]) == "--sweep") {
             cfg.sweep = true;
+        } else if (std::string(argv[i]) == "--dense") {
+            cfg.dense = true;
         } else {
             positional.emplace_back(argv[i]);
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--csv output.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--csv output.csv]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -425,7 +430,10 @@ int main(int argc, char** argv) {
                      "RaBitQ variants use asymmetric rotated FP32 queries.\n"
                   << "Manual sparse-residual sweep="
                   << (cfg.sweep ? "enabled" : "disabled")
-                  << " (default RXP1/HIX always retains 64).\n";
+                  << " (default RXP1/HIX always retains 64).\n"
+                  << "Manual dense low-bit residuals="
+                  << (cfg.dense ? "enabled" : "disabled")
+                  << " (benchmark-only; not a persisted HIX mode).\n";
 
         std::vector<Variant> variants;
         variants.push_back(Variant{"RaBitQ", std::make_unique<hnswlib::SpaceRaBitQ>(dim, false)});
@@ -446,6 +454,13 @@ int main(int argc, char** argv) {
                     std::make_unique<hnswlib::SpaceRaBitQExtended>(
                         dim, false, count)});
             }
+        }
+        if (cfg.dense) {
+            for (unsigned bits : {2u, 4u, 6u})
+                variants.push_back(Variant{
+                    "RaBitQDn" + std::to_string(bits),
+                    std::make_unique<hnswlib::SpaceRaBitQDense>(
+                        dim, false, bits)});
         }
         variants.push_back(Variant{"SchmateQ8", std::make_unique<hnswlib::SpaceQuantized<float>>(
             dim, hnswlib::StorageType::INT8, hnswlib::QuantMode::INT8,
@@ -535,7 +550,7 @@ int main(int argc, char** argv) {
         std::cerr << "rabitq_extended_probe: " << e.what() << '\n'
                   << "Usage: rabitq_extended_probe [N] [Q] [k] [pool] "
                      "[base.fvecs query.fvecs] [--base-seed value] "
-                     "[--sweep] [--csv output.csv]\n";
+                     "[--sweep] [--dense] [--csv output.csv]\n";
         return 1;
     }
 }
