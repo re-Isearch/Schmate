@@ -1,0 +1,449 @@
+// Manual, graph-free codec-fidelity benchmark for RaBitQ, RaBitQ-Extended
+// and Schmate's actual calibrated INT8/L2 quantizer.
+//
+// Usage:
+//   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
+//                           [base.fvecs query.fvecs] [--csv results.csv]
+//
+// With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
+// queries. With files, load exactly N and Q records (int32 dimension, D floats)
+// and normalize both matrices to unit L2. Q8 trains on up to 4096 *corpus*
+// vectors (no query leakage) using a fixed-seed reservoir.
+//
+// This is an exhaustive CODEC scan, not HNSW and not BEIR:
+// - Exact normalized FP32 squared-L2 top-k supplies the oracle.
+// - Codec recall@k: intersection with FP32 top-k when ranking ALL N codes.
+// - Coverage@pool: fraction of FP32 top-k occurring in a code top-pool.
+// - MAE/RMSE: codec distance vs exact squared L2, over ALL Q*N pairs.
+// - Query encoding and scan+top-pool timing are reported separately.
+// Q8 uses Schmate SpaceQuantized<INT8,STANDARD> on BOTH corpus and queries.
+// RaBitQ and RaBitQEx retain asymmetric FP32 query representations.
+// No pretense that these are equivalent query precision or graph timings.
+//
+// Not a CTest: accuracy is an empirical question, not a hardcoded threshold.
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <queue>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "hnswlib/hnswlib.h"
+
+using Clock = std::chrono::steady_clock;
+using Space = hnswlib::SpaceInterface<float>;
+using Entry = std::pair<float, size_t>;
+
+struct Options {
+    size_t n = 5000;
+    size_t nq = 100;
+    size_t k = 10;
+    size_t pool = 200;
+    std::string base_file, query_file, csv_file;
+};
+
+struct Matrix {
+    size_t dim = 0, count = 0;
+    std::vector<float> values;
+
+    const float* row(size_t i) const {
+        return values.data() + i * dim;
+    }
+    float* row(size_t i) {
+        return values.data() + i * dim;
+    }
+};
+
+struct Dataset {
+    Matrix base, queries;
+    bool real_embeddings = false;
+};
+
+struct Results {
+    size_t topk_correct = 0, depth10_correct = 0, pool_correct = 0;
+    double sum_error = 0.0, sum_abs_error = 0.0, sum_squared_error = 0.0;
+    double encode_data_s = 0.0, encode_query_s = 0.0, scan_s = 0.0;
+    std::vector<double> scan_ms;
+};
+
+struct Variant {
+    std::string name;
+    std::unique_ptr<Space> space;
+    size_t data_width = 0, query_width = 0;
+    std::vector<uint8_t> codes, queries;
+    Results result;
+};
+
+static double seconds(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double>(b - a).count();
+}
+
+static double percentile(std::vector<double> values, double fraction) {
+    if (values.empty()) return 0.0;
+    std::sort(values.begin(), values.end());
+    const size_t at = std::min(values.size() - 1,
+        static_cast<size_t>(std::ceil(fraction * values.size())) - 1);
+    return values[at];
+}
+
+static void normalize(float* x, size_t dim) {
+    double squared = 0.0;
+    for (size_t d = 0; d < dim; ++d) {
+        if (!std::isfinite(x[d]))
+            throw std::invalid_argument("nonfinite FP32 embedding");
+        squared += double(x[d]) * x[d];
+    }
+    if (!(squared > 0.0) || !std::isfinite(squared))
+        throw std::invalid_argument("cannot normalize zero/nonfinite embedding");
+    const double inv = 1.0 / std::sqrt(squared);
+    for (size_t d = 0; d < dim; ++d)
+        x[d] = static_cast<float>(double(x[d]) * inv);
+}
+
+static Matrix read_fvecs(const std::string& path, size_t count,
+                         size_t expected_dim = 0) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot open .fvecs: " + path);
+
+    Matrix matrix;
+    matrix.dim = expected_dim;
+    for (size_t i = 0; i < count; ++i) {
+        int32_t d = 0;
+        if (!input.read(reinterpret_cast<char*>(&d), sizeof(d)))
+            throw std::runtime_error("not enough .fvecs records: " + path);
+        if (d < 2 || d > 65535)
+            throw std::runtime_error("invalid .fvecs dimension: " + path);
+        if (matrix.dim == 0) matrix.dim = static_cast<size_t>(d);
+        if (matrix.dim != static_cast<size_t>(d))
+            throw std::runtime_error("inconsistent .fvecs dimensions: " + path);
+        if (i == 0) {
+            if (count > std::numeric_limits<size_t>::max() / matrix.dim)
+                throw std::length_error(".fvecs allocation overflows");
+            matrix.values.resize(count * matrix.dim);
+        }
+        float* output = matrix.row(i);
+        if (!input.read(reinterpret_cast<char*>(output),
+                        matrix.dim * sizeof(float)))
+            throw std::runtime_error("truncated .fvecs record: " + path);
+        normalize(output, matrix.dim);
+        ++matrix.count;
+    }
+    return matrix;
+}
+
+static Dataset make_dataset(const Options& cfg) {
+    Dataset dataset;
+    if (!cfg.base_file.empty()) {
+        dataset.base = read_fvecs(cfg.base_file, cfg.n);
+        dataset.queries = read_fvecs(cfg.query_file, cfg.nq, dataset.base.dim);
+        dataset.real_embeddings = true;
+        return dataset;
+    }
+
+    constexpr size_t dim = 384;
+    std::mt19937 base_rng(42), query_rng(424242);
+    std::normal_distribution<float> base_normal(0.0f, 1.0f);
+    std::normal_distribution<float> query_normal(0.0f, 1.0f);
+    std::uniform_int_distribution<int> base_cluster(0, 9);
+    std::uniform_int_distribution<int> query_cluster(0, 9);
+    std::vector<std::vector<float>> centers(10, std::vector<float>(dim));
+    for (auto& center : centers)
+        for (auto& coordinate : center)
+            coordinate = base_normal(base_rng);
+
+    const auto generate = [&centers](Matrix& matrix, size_t count,
+                                      std::mt19937& rng,
+                                      std::normal_distribution<float>& normal,
+                                      std::uniform_int_distribution<int>& pick) {
+        matrix.dim = dim;
+        matrix.count = count;
+        matrix.values.resize(count * dim);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& center = centers[static_cast<size_t>(pick(rng))];
+            float* output = matrix.row(i);
+            for (size_t d = 0; d < dim; ++d)
+                output[d] = center[d] + 0.45f * normal(rng);
+            normalize(output, dim);
+        }
+    };
+    generate(dataset.base, cfg.n, base_rng, base_normal, base_cluster);
+    generate(dataset.queries, cfg.nq, query_rng, query_normal, query_cluster);
+    return dataset;
+}
+
+static double exact_l2(const float* x, const float* y, size_t dim) {
+    double sum = 0.0;
+    for (size_t d = 0; d < dim; ++d) {
+        const double delta = double(x[d]) - y[d];
+        sum += delta * delta;
+    }
+    return sum;
+}
+
+static std::vector<std::vector<float>> calibration_sample(
+    const Matrix& matrix, size_t sample_limit) {
+    const size_t count = std::min(sample_limit, matrix.count);
+    std::vector<size_t> selected(count);
+    std::iota(selected.begin(), selected.end(), size_t(0));
+    // Fixed-seed, corpus-only reservoir, insensitive to the storage order.
+    std::mt19937 rng(20261222);
+    for (size_t i = count; i < matrix.count; ++i) {
+        std::uniform_int_distribution<size_t> draw(0, i);
+        const size_t j = draw(rng);
+        if (j < count) selected[j] = i;
+    }
+    std::vector<std::vector<float>> sample(
+        count, std::vector<float>(matrix.dim));
+    for (size_t i = 0; i < count; ++i) {
+        const float* x = matrix.row(selected[i]);
+        std::copy(x, x + matrix.dim, sample[i].begin());
+    }
+    return sample;
+}
+
+static Options parse(int argc, char** argv) {
+    Options cfg;
+    std::vector<std::string> positional;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--csv") {
+            if (++i == argc) throw std::invalid_argument("--csv needs a path");
+            cfg.csv_file = argv[i];
+        } else {
+            positional.emplace_back(argv[i]);
+        }
+    }
+    if (positional.size() > 6 || positional.size() == 5)
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--csv output.csv]");
+    if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
+    if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
+    if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
+    if (positional.size() > 3) cfg.pool = std::stoull(positional[3]);
+    if (positional.size() == 6) {
+        cfg.base_file = positional[4];
+        cfg.query_file = positional[5];
+    }
+    if (!cfg.n || !cfg.nq || !cfg.k || cfg.k > cfg.pool ||
+        cfg.pool > cfg.n || cfg.n > std::numeric_limits<uint32_t>::max())
+        throw std::invalid_argument("require 1<=k<=pool<=N<=2^32-1 and Q>=1");
+    return cfg;
+}
+
+static void encode(Variant& v, const Dataset& data) {
+    v.data_width = v.space->get_data_size();
+    v.query_width = v.space->get_query_data_size();
+    if (!v.data_width || !v.query_width ||
+        data.base.count > std::numeric_limits<size_t>::max() / v.data_width ||
+        data.queries.count > std::numeric_limits<size_t>::max() / v.query_width)
+        throw std::length_error("codec payload size overflows");
+    v.codes.resize(data.base.count * v.data_width);
+    v.queries.resize(data.queries.count * v.query_width);
+
+    auto start = Clock::now();
+    for (size_t i = 0; i < data.base.count; ++i)
+        v.space->quantize(data.base.row(i),
+                          v.codes.data() + i * v.data_width);
+    v.result.encode_data_s = seconds(start, Clock::now());
+
+    start = Clock::now();
+    for (size_t q = 0; q < data.queries.count; ++q)
+        v.space->quantize_query(data.queries.row(q),
+                                v.queries.data() + q * v.query_width);
+    v.result.encode_query_s = seconds(start, Clock::now());
+}
+
+static void scan(const Options& cfg, const Dataset& data,
+                 std::vector<Variant>& variants, double& exact_seconds) {
+    const size_t n = data.base.count;
+    const size_t dim = data.base.dim;
+    const size_t depth10 = std::min(cfg.pool, cfg.k > cfg.pool / 10
+                                                 ? cfg.pool : cfg.k * 10);
+    std::vector<double> fp32(n);
+    std::vector<Entry> ranked(n);
+    std::vector<size_t> fp32_topk(cfg.k);
+    std::vector<bool> is_truth(n, false);
+
+    exact_seconds = 0.0;
+    for (size_t q = 0; q < data.queries.count; ++q) {
+        const float* query = data.queries.row(q);
+        auto start = Clock::now();
+        for (size_t i = 0; i < n; ++i) {
+            fp32[i] = exact_l2(query, data.base.row(i), dim);
+            ranked[i] = Entry{static_cast<float>(fp32[i]), i};
+        }
+        std::partial_sort(ranked.begin(), ranked.begin() + cfg.k,
+                          ranked.end());
+        for (size_t i = 0; i < cfg.k; ++i) {
+            fp32_topk[i] = ranked[i].second;
+            is_truth[fp32_topk[i]] = true;
+        }
+        exact_seconds += seconds(start, Clock::now());
+
+        for (Variant& v : variants) {
+            const uint8_t* encoded_query =
+                v.queries.data() + q * v.query_width;
+            const auto fn = v.space->get_dist_func();
+            void* const parameter = v.space->get_dist_func_param();
+
+            start = Clock::now();
+            for (size_t i = 0; i < n; ++i) {
+                const float approximate = fn(encoded_query,
+                    v.codes.data() + i * v.data_width, parameter);
+                if (!std::isfinite(approximate))
+                    throw std::runtime_error(v.name + " returned nonfinite distance");
+                ranked[i] = Entry{approximate, i};
+                const double error = double(approximate) - fp32[i];
+                v.result.sum_error += error;
+                v.result.sum_abs_error += std::abs(error);
+                v.result.sum_squared_error += error * error;
+            }
+            std::partial_sort(ranked.begin(),
+                              ranked.begin() + cfg.pool, ranked.end());
+            const double elapsed = seconds(start, Clock::now());
+            v.result.scan_s += elapsed;
+            v.result.scan_ms.push_back(1000.0 * elapsed);
+
+            for (size_t j = 0; j < cfg.pool; ++j) {
+                if (!is_truth[ranked[j].second]) continue;
+                if (j < cfg.k) ++v.result.topk_correct;
+                if (j < depth10) ++v.result.depth10_correct;
+                ++v.result.pool_correct;
+            }
+        }
+        for (size_t i : fp32_topk) is_truth[i] = false;
+    }
+}
+
+static void append_csv(const Options& cfg, const Dataset& data,
+                       const std::vector<Variant>& variants) {
+    if (cfg.csv_file.empty()) return;
+    std::ifstream probe(cfg.csv_file, std::ios::binary | std::ios::ate);
+    const bool header = !probe || probe.tellg() == std::streampos(0);
+    std::ofstream out(cfg.csv_file, std::ios::app);
+    if (!out) throw std::runtime_error("cannot append CSV: " + cfg.csv_file);
+    if (header)
+        out << "dataset,N,Q,D,metric,normalized,k,pool,calibration,"
+               "mode,data_bytes,query_bytes,recall_k,coverage_10k,"
+               "coverage_pool,mean_error,mae,rmse,query_encode_us,"
+               "scan_ms_mean,scan_ms_p50,scan_ms_p95\n";
+    const double pairs = double(data.base.count) * data.queries.count;
+    const double denominator = double(cfg.k) * data.queries.count;
+    for (const Variant& v : variants) {
+        const Results& r = v.result;
+        out << (data.real_embeddings ? "fvecs" : "synthetic") << ','
+            << data.base.count << ',' << data.queries.count << ','
+            << data.base.dim << ",L2,true," << cfg.k << ',' << cfg.pool
+            << ',' << std::min(size_t(4096), data.base.count) << ','
+            << v.name << ',' << v.data_width << ',' << v.query_width << ','
+            << std::setprecision(10)
+            << r.topk_correct / denominator << ','
+            << r.depth10_correct / denominator << ','
+            << r.pool_correct / denominator << ','
+            << r.sum_error / pairs << ','
+            << r.sum_abs_error / pairs << ','
+            << std::sqrt(r.sum_squared_error / pairs) << ','
+            << 1e6 * r.encode_query_s / data.queries.count << ','
+            << 1e3 * r.scan_s / data.queries.count << ','
+            << percentile(r.scan_ms, 0.50) << ','
+            << percentile(r.scan_ms, 0.95) << '\n';
+    }
+    if (!out) throw std::runtime_error("CSV write failed: " + cfg.csv_file);
+}
+
+int main(int argc, char** argv) {
+    try {
+        const Options cfg = parse(argc, argv);
+        const Dataset data = make_dataset(cfg);
+        const size_t dim = data.base.dim;
+        const size_t depth10 = std::min(cfg.pool, cfg.k > cfg.pool / 10
+                                                     ? cfg.pool : cfg.k * 10);
+        std::cout << std::fixed << std::setprecision(5)
+                  << "Graph-free codec probe, "
+                  << (data.real_embeddings ? "fvecs" : "synthetic-10-cluster")
+                  << " N=" << data.base.count << " Q=" << data.queries.count
+                  << " D=" << dim << " k=" << cfg.k
+                  << " pool=" << cfg.pool << " normalized=true metric=L2"
+                  << " seeds(base=42,queries=424242,Q8-sample=20261222)\n"
+                  << "Q8=Schmate INT8 STANDARD (per-dimension calibration, "
+                     "both stored and query vectors quantized); "
+                     "RaBitQ variants use asymmetric rotated FP32 queries.\n";
+
+        std::vector<Variant> variants;
+        variants.push_back(Variant{"RaBitQ", std::make_unique<hnswlib::SpaceRaBitQ>(dim, false)});
+        variants.push_back(Variant{"RaBitQEx", std::make_unique<hnswlib::SpaceRaBitQExtended>(dim, false)});
+        variants.push_back(Variant{"SchmateQ8", std::make_unique<hnswlib::SpaceQuantized<float>>(
+            dim, hnswlib::StorageType::INT8, hnswlib::QuantMode::INT8,
+            hnswlib::OptBinMode::STANDARD)});
+
+        auto training = calibration_sample(data.base, 4096);
+        variants.back().space->fit(training);
+        std::cout << "Q8 training corpus sample=" << training.size()
+                  << " (no query vectors)\n";
+        training.clear();
+        training.shrink_to_fit();
+
+        for (Variant& v : variants) {
+            encode(v, data);
+            std::cout << v.name << ": data=" << v.data_width
+                      << " B/vector, query=" << v.query_width
+                      << " B/query, corpus payload MiB="
+                      << (double(data.base.count) * v.data_width / (1024.0 * 1024.0))
+                      << " encode data s=" << v.result.encode_data_s << '\n';
+        }
+        std::cout << std::flush;
+        double exact_seconds = 0.0;
+        scan(cfg, data, variants, exact_seconds);
+
+        std::cout << "\nExact-FP32 oracle scan+top-k time s="
+                  << exact_seconds << " (excluded from codec scan timings)\n"
+                  << "Code scan results against exact FP32 (no graph):\n"
+                  << std::left << std::setw(13) << "Mode"
+                  << std::right << std::setw(9) << "Recall@k"
+                  << std::setw(13) << ("Coverage@" + std::to_string(depth10))
+                  << std::setw(13) << ("Coverage@" + std::to_string(cfg.pool))
+                  << std::setw(12) << "MAE"
+                  << std::setw(12) << "RMSE"
+                  << std::setw(14) << "scan ms/q"
+                  << std::setw(13) << "p95 ms/q"
+                  << std::setw(15) << "q encode us"
+                  << '\n';
+        const double denominator = double(cfg.k) * data.queries.count;
+        const double pairs = double(data.base.count) * data.queries.count;
+        for (const Variant& v : variants) {
+            const Results& r = v.result;
+            std::cout << std::left << std::setw(13) << v.name
+                      << std::right << std::setw(9) << r.topk_correct / denominator
+                      << std::setw(13) << r.depth10_correct / denominator
+                      << std::setw(13) << r.pool_correct / denominator
+                      << std::setw(12) << r.sum_abs_error / pairs
+                      << std::setw(12) << std::sqrt(r.sum_squared_error / pairs)
+                      << std::setw(14) << 1e3 * r.scan_s / data.queries.count
+                      << std::setw(13) << percentile(r.scan_ms, 0.95)
+                      << std::setw(15) << 1e6 * r.encode_query_s / data.queries.count
+                      << '\n';
+        }
+        append_csv(cfg, data, variants);
+        std::cout << "NOTE: exhaustive CODEC ranking only. This is not HNSW "
+                     "latency, HNSW recall, BEIR relevance, or compressed "
+                     "process RSS. Both original FP32 matrices and all "
+                     "three encoded corpora coexist in memory. Q8 parameter "
+                     "table and graph bytes are omitted from payload figures.\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "rabitq_extended_probe: " << e.what() << '\n'
+                  << "Usage: rabitq_extended_probe [N] [Q] [k] [pool] "
+                     "[base.fvecs query.fvecs] [--csv output.csv]\n";
+        return 1;
+    }
+}
