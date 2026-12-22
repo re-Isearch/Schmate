@@ -95,6 +95,8 @@ std::optional<OptBinMode>  string_to_bin_mode(const std::string& s) {
    if (s == "Centroid")   return OptBinMode::CENTROID;
    if (s == "Rotational") return OptBinMode::ROTATIONAL;
    if (s == "RaBitQ")                    return OptBinMode::RABITQ;
+   if (s == "RaBitQ-Extended" || s == "RaBitQEx")
+       return OptBinMode::RABITQ_EXTENDED;
     if (s == "RaBitQCentroid")            return OptBinMode::RABITQ_CENTROID;
    if (s == "ResidualBin")               return OptBinMode::RESIDUAL_BIN;
    if (s == "ResidualBinEx")                  return OptBinMode::RESIDUAL_BIN_EXTENDED;
@@ -111,6 +113,7 @@ std::string bin_mode_to_string(OptBinMode mode)
       case OptBinMode::CENTROID:        return "Centroid";
       case OptBinMode::ROTATIONAL:      return "Rotational";
       case OptBinMode::RABITQ:                       return "RaBitQ";
+      case OptBinMode::RABITQ_EXTENDED:              return "RaBitQ-Extended";
        case OptBinMode::RABITQ_CENTROID:             return "RaBitQCentroid";
       case OptBinMode::RESIDUAL_BIN:          return "ResidualBin";
       case OptBinMode::RESIDUAL_BIN_EXTENDED: return "ResidualBinEx";
