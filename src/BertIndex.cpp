@@ -1600,12 +1600,12 @@ void BertIndex::load() {
 template<typename FilterFn>
 std::vector<SearchResult> BertIndex::filter_knn_results(const std::string &query,
                                                         size_t max_k,
-                                                        FilterFn filter) {
-    return format_knn_results(search_candidates(query, max_k), filter);
+                                                        FilterFn filter, size_t ef_override) {
+    return format_knn_results(search_candidates(query, max_k, ef_override), filter);
 }
 
 std::vector<std::pair<float, hnswlib::labeltype>> BertIndex::search_candidates(
-    const std::string& query, size_t max_k) {
+    const std::string& query, size_t max_k, size_t ef_override) {
     if (size() == 0 || !is_valid_query(query))
         return {}; // Nothing to do
     ensure_graph(false); 
@@ -1615,11 +1615,15 @@ std::vector<std::pair<float, hnswlib::labeltype>> BertIndex::search_candidates(
     std::vector<float> emb = encode_text(query, /*search=*/true);
     if (emb.size() != embedder.embedding_dim() || emb.empty()) return {};
 
-    if (search_ctrl.adaptive_ef) index->setEf(search_ctrl.get_ef());
+    // An explicit shard/query ef takes priority over the local adaptive controller.
+    const size_t query_ef = ef_override ? ef_override :
+                            (search_ctrl.adaptive_ef ? search_ctrl.get_ef() : 0);
 
     auto beg = std::chrono::high_resolution_clock::now();
 
-    auto candidates = index->searchKnnCloserFirst(emb.data(), max_k, isIdAllowed);
+    auto candidates = query_ef
+        ? index->searchKnnCloserFirstWithEf(emb.data(), max_k, query_ef, isIdAllowed)
+        : index->searchKnnCloserFirst(emb.data(), max_k, isIdAllowed);
     auto end = std::chrono::high_resolution_clock::now();
     const double latency_ms = std::chrono::duration<double, std::milli>(end - beg).count();
     search_ctrl.update_after_knn(latency_ms, cfg.debug, size());
@@ -1668,12 +1672,12 @@ std::vector<SearchResult> BertIndex::format_knn_results(
 }
 
 
-std::vector<SearchResult> BertIndex::search(const std::string &query) {
+std::vector<SearchResult> BertIndex::search(const std::string &query, size_t ef_override) {
   switch(cfg.default_search_mode) {
-	case SearchModes::Knn:      return knn(query);
-        case SearchModes::Radius:   return radius(query);
-        case SearchModes::Relative: return relative(query);
-        case SearchModes::Adaptive: return adaptive(query);
+	case SearchModes::Knn:      return knn(query, 0, ef_override);
+        case SearchModes::Radius:   return radius(query, -1.0f, ef_override);
+        case SearchModes::Relative: return relative(query, -1.0f, 0, ef_override);
+        case SearchModes::Adaptive: return adaptive(query, -1.0f, 0, 0, -1.0f, ef_override);
         case SearchModes::Epsilon:  return epsilon_search(query);
   }
   LOG_ERROR_S() << "Unknown default search mode for BertIndex::search()";
@@ -1681,28 +1685,28 @@ std::vector<SearchResult> BertIndex::search(const std::string &query) {
 }
 
 
-std::vector<SearchResult> BertIndex::knn(const std::string &query, size_t k) {
+std::vector<SearchResult> BertIndex::knn(const std::string &query, size_t k, size_t ef_override) {
     if (k <= 0) k = cfg.default_k;
-    return filter_knn_results(query, k, [](float) { return true; });
+    return filter_knn_results(query, k, [](float) { return true; }, ef_override);
 }
 
 
 
 // radius, relative, adaptive are similar; stubbed for brevity
 
-std::vector<SearchResult> BertIndex::radius(const std::string &query, float r) {
+std::vector<SearchResult> BertIndex::radius(const std::string &query, float r, size_t ef_override) {
     if (r<0) r = cfg.default_radius;
     return filter_knn_results(query, cfg.max_elements, [r](float score) {
         return score >= r;
-    });
+    }, ef_override);
 }
 
 
-std::vector<SearchResult> BertIndex::relative(const std::string &query, float alpha, size_t max_k) {
+std::vector<SearchResult> BertIndex::relative(const std::string &query, float alpha, size_t max_k, size_t ef_override) {
     if (alpha<0) alpha = cfg.default_alpha;
     if (max_k <=0) max_k = cfg.default_k*cfg.knn_lookahead_scale;
 
-    auto topk = search_candidates(query, max_k);
+    auto topk = search_candidates(query, max_k, ef_override);
     if (topk.empty()) return {};
 
     float best = score_from_dist(topk.front().first);
@@ -1719,12 +1723,12 @@ std::vector<SearchResult> BertIndex::adaptive(const std::string &query,
                                                      float alpha,
                                                      size_t minN,
                                                      size_t lookahead,
-                                                     float gapDelta) {
+                                                     float gapDelta, size_t ef_override) {
     if (alpha<0) alpha=cfg.default_alpha;
     if (minN==0) minN=cfg.default_minN;
     if (lookahead==0) lookahead=cfg.default_lookahead;
     if (gapDelta<0) gapDelta=cfg.default_gapDelta;
-    auto topk = search_candidates(query, lookahead);
+    auto topk = search_candidates(query, lookahead, ef_override);
     if (topk.empty()) return {};
 
     float last_score = score_from_dist(topk.front().first);
