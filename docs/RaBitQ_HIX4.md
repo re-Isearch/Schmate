@@ -2571,3 +2571,56 @@ no graph here. Nor does the payload comparison include HNSW links,
 quantizer parameters, retained FP32 matrices, or process memory. Measure
 graph recall at matched accuracy targets only after deciding whether
 the extended estimator is worth its added storage.
+
+
+### Independent-seed first result (Mac, 2026-12-22)
+
+With `--base-seed 1337`, normalized synthetic 384D embeddings,
+N=5000, Q=100, k=10, pool=200, the rotated cluster-center energy in
+coordinates 0..9 was **0.03302**, close to the independent isotropic
+expectation **0.02604**. This eliminates the earlier obvious RNG seed
+collision (but cannot make synthetic data representative of semantic
+embeddings).
+
+| Estimator | Recall@10 | Coverage@100 | Coverage@200 | L2 MAE | L2 RMSE | Scan ms/q | Query encode us | B/vector |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| RaBitQ | 0.136 | 0.631 | 0.843 | 0.05875 | 0.07448 | 1.577 | 105.72 | 60 |
+| RaBitQEx (64) | 0.228 | 0.797 | 0.951 | 0.04161 | 0.05279 | 1.991 | 104.32 | 324 |
+| Schmate Q8 | 0.976 | 1.000 | 1.000 | 0.00112 | 0.00156 | 1.532 | 0.086 | 384 |
+
+The codec-only gap is very large: RXP1 with 64 **16-bit** sparse
+residuals spends 324/384 bytes per vector (84.4% of Q8) for much lower
+top-10 fidelity, despite improving top-200 candidate coverage. No HNSW
+parameter choice can fix this codec-only difference. The 95.1%
+Coverage@200 is an *upper bound* on FP32-reranked Recall@10 if only the
+200 RXP1 candidates are retained and exact original FP32 values are
+available. Exact rescoring carries a separate storage/latency cost.
+
+The sparse residual format costs **4 bytes per retained dimension**
+(2-byte coordinate ID and 2-byte signed residual) and 68 bytes of
+common overhead at 384D. To learn whether the bottleneck is the number
+of corrected coordinates, an optional **manual-only residual-count
+sweep** adds 16, 32, 78, 128, 256 and 384-coordinate variants while
+keeping the usual 64-coordinate codec:
+
+```bash
+cmake --build build --target rabitq_extended_probe rabitq_extended_test -j 4
+ctest --test-dir build -R '^rabitq_extended$' --output-on-failure
+./build/rabitq_extended_probe 5000 100 10 200 --sweep
+```
+
+At 384D, the sweep's theoretical stored payloads are **132, 196, 324,
+380, 580, 1092 and 1604 B** for 16, 32, 64, 78, 128, 256 and
+384 residuals, respectively. Anything beyond 78 residuals already
+costs more than the native 384 B Q8 payload. Explicit nondefault
+counts are supported for isolated space experiments only; the
+production HIX v4 mode `RABITQ_EXTENDED = 9` **still creates exactly
+64 residuals** by default. RXP1 serializes count and rejects a
+mismatched decoder. The sweep has **not yet been run on the Mac**, and
+this document makes no claim about its outcome.
+
+**Research direction:** If sparse K=78 is still substantially weaker
+than Q8, increasing signed-residual precision beyond 16 bits will not
+help much. A *dense* low-bit correction, without 2-byte dimension IDs
+per entry, might allocate the byte budget better; it requires its own
+codec design and rigorous comparison, not an assumption of superiority.
