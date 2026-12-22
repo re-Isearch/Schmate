@@ -349,12 +349,14 @@ static void append_csv(const Options& cfg, const Dataset& data,
     std::ofstream out(cfg.csv_file, std::ios::app);
     if (!out) throw std::runtime_error("cannot append CSV: " + cfg.csv_file);
     if (header)
-        out << "dataset,base_file,query_file,N,Q,D,metric,normalized,k,pool,calibration,"
-               "mode,data_bytes,query_bytes,recall_k,coverage_10k,"
+        out << "dataset,base_file,query_file,N,Q,D,metric,normalized,k,pool,depth10,calibration,"
+               "mode,data_bytes,query_bytes,recall_k,coverage_depth10,"
                "coverage_pool,mean_error,mae,rmse,query_encode_us,"
                "scan_ms_mean,scan_ms_p50,scan_ms_p95\n";
     const double pairs = double(data.base.count) * data.queries.count;
     const double denominator = double(cfg.k) * data.queries.count;
+    const size_t depth10 = std::min(cfg.pool, cfg.k > cfg.pool / 10
+                                                 ? cfg.pool : cfg.k * 10);
     for (const Variant& v : variants) {
         const Results& r = v.result;
         out << (data.real_embeddings ? "fvecs" : "synthetic") << ','
@@ -362,6 +364,7 @@ static void append_csv(const Options& cfg, const Dataset& data,
             << csv_quote(cfg.query_file) << ','
             << data.base.count << ',' << data.queries.count << ','
             << data.base.dim << ",L2,true," << cfg.k << ',' << cfg.pool
+            << ',' << depth10
             << ',' << std::min(size_t(4096), data.base.count) << ','
             << v.name << ',' << v.data_width << ',' << v.query_width << ','
             << std::setprecision(10)
