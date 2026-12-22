@@ -44,6 +44,15 @@ class SpaceRaBitQDense final : public SpaceInterface<float> {
     const size_t packed_bytes_;
     mutable SpaceRaBitQ base_;
 
+    static size_t calculate_packed_bytes(size_t dim, unsigned bits) {
+        if (bits < 2 || bits > 6)
+            throw std::invalid_argument(
+                "Dense RaBitQ research codec supports 2..6 residual bits");
+        if (dim > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::length_error("Dense RaBitQ packed dimensions overflow");
+        return (dim * bits + 7) / 8;
+    }
+
     static uint32_t read_u32(const uint8_t* data) {
         uint32_t result;
         std::memcpy(&result, data, sizeof(result));
@@ -135,14 +144,8 @@ public:
     explicit SpaceRaBitQDense(size_t dim, bool inner_product, unsigned bits)
         : dim_(dim), ip_(inner_product), bits_(bits),
           sign_bytes_((dim + 7) / 8),
-          packed_bytes_((dim * bits + 7) / 8),
-          base_(dim, inner_product) {
-        if (bits_ < 2 || bits_ > 6)
-            throw std::invalid_argument(
-                "Dense RaBitQ research codec supports 2..6 residual bits");
-        if (dim_ > (std::numeric_limits<size_t>::max() - 7) / bits_)
-            throw std::length_error("Dense RaBitQ packed dimensions overflow");
-    }
+          packed_bytes_(calculate_packed_bytes(dim, bits)),
+          base_(dim, inner_product) {}
 
     size_t get_data_size() override {
         return sizeof(uint32_t) + base_.get_data_size() +
