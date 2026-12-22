@@ -303,10 +303,6 @@ static void scan(const Options& cfg, const Dataset& data,
                 if (!std::isfinite(approximate))
                     throw std::runtime_error(v.name + " returned nonfinite distance");
                 ranked[i] = Entry{approximate, i};
-                const double error = double(approximate) - fp32[i];
-                v.result.sum_error += error;
-                v.result.sum_abs_error += std::abs(error);
-                v.result.sum_squared_error += error * error;
             }
             std::partial_sort(ranked.begin(),
                               ranked.begin() + cfg.pool, ranked.end());
@@ -314,6 +310,14 @@ static void scan(const Options& cfg, const Dataset& data,
             v.result.scan_s += elapsed;
             v.result.scan_ms.push_back(1000.0 * elapsed);
 
+            // Diagnostic error accumulation is excluded from timed scans.
+            // Every pair survives partial_sort with its original corpus ID.
+            for (const Entry& pair : ranked) {
+                const double error = double(pair.first) - fp32[pair.second];
+                v.result.sum_error += error;
+                v.result.sum_abs_error += std::abs(error);
+                v.result.sum_squared_error += error * error;
+            }
             for (size_t j = 0; j < cfg.pool; ++j) {
                 if (!is_truth[ranked[j].second]) continue;
                 if (j < cfg.k) ++v.result.topk_correct;
