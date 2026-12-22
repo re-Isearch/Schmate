@@ -211,9 +211,9 @@ std::vector<SearchResult> ShardedIndex::parallel_search(std::vector<std::unique_
        futs.push_back(std::async(std::launch::async, [=, &fn]()
 #endif
        {
-          shard_ptr->index->setEf(tuner_ptr->current_ef);
+          const size_t query_ef = tuner_ptr->current_ef;
           auto start = std::chrono::high_resolution_clock::now();
-          auto results = fn(*shard_ptr);
+          auto results = fn(*shard_ptr, query_ef);
           auto end = std::chrono::high_resolution_clock::now();
 
           // Tag each result with its shard number
@@ -240,24 +240,24 @@ std::vector<SearchResult> ShardedIndex::parallel_search(std::vector<std::unique_
 // search variants
 
 vector<SearchResult> ShardedIndex::search(const string & query) {
-    return parallel_search(shards, [&](BertIndex &sh){return sh.search(query);});
+    return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.search(query,ef);});
 }
 vector<SearchResult> ShardedIndex::knn(const string & query, size_t k) {
-    return parallel_search(shards, [&](BertIndex &sh){return sh.knn(query,k);});
+    return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.knn(query,k,ef);});
 }
 vector<SearchResult> ShardedIndex::radius(const string & query, float minScore) {
-    return parallel_search(shards, [&](BertIndex &sh){return sh.radius(query,minScore);});
+    return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.radius(query,minScore,ef);});
 }
 vector<SearchResult> ShardedIndex::relative(const string & query, float alpha) {
-    return parallel_search(shards, [&](BertIndex &sh){return sh.relative(query,alpha);});
+    return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.relative(query,alpha,0,ef);});
 }
 vector<SearchResult> ShardedIndex::adaptive(const string & query,
                                             float alpha, size_t minN,
                                             size_t lookahead, float gapDelta) {
-    return parallel_search(shards, [&](BertIndex &sh){return sh.adaptive(query,alpha,minN,lookahead,gapDelta);});
+    return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.adaptive(query,alpha,minN,lookahead,gapDelta,ef);});
 }
 vector<SearchResult> ShardedIndex::epsilon_search(const string & query, float epsilon) {
-    return parallel_search(shards, [&](BertIndex &sh){return sh.epsilon_search(query, epsilon);});
+    return parallel_search(shards, [&](BertIndex &sh, size_t){return sh.epsilon_search(query, epsilon);});
 } 
 
 
