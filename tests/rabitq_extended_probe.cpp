@@ -331,6 +331,16 @@ static void scan(const Options& cfg, const Dataset& data,
     }
 }
 
+static std::string csv_quote(const std::string& field) {
+    std::string out = "\"";
+    for (char ch : field) {
+        if (ch == '"') out += "\"\"";
+        else out.push_back(ch);
+    }
+    out.push_back('"');
+    return out;
+}
+
 static void append_csv(const Options& cfg, const Dataset& data,
                        const std::vector<Variant>& variants) {
     if (cfg.csv_file.empty()) return;
@@ -339,7 +349,7 @@ static void append_csv(const Options& cfg, const Dataset& data,
     std::ofstream out(cfg.csv_file, std::ios::app);
     if (!out) throw std::runtime_error("cannot append CSV: " + cfg.csv_file);
     if (header)
-        out << "dataset,N,Q,D,metric,normalized,k,pool,calibration,"
+        out << "dataset,base_file,query_file,N,Q,D,metric,normalized,k,pool,calibration,"
                "mode,data_bytes,query_bytes,recall_k,coverage_10k,"
                "coverage_pool,mean_error,mae,rmse,query_encode_us,"
                "scan_ms_mean,scan_ms_p50,scan_ms_p95\n";
@@ -348,6 +358,8 @@ static void append_csv(const Options& cfg, const Dataset& data,
     for (const Variant& v : variants) {
         const Results& r = v.result;
         out << (data.real_embeddings ? "fvecs" : "synthetic") << ','
+            << csv_quote(cfg.base_file) << ','
+            << csv_quote(cfg.query_file) << ','
             << data.base.count << ',' << data.queries.count << ','
             << data.base.dim << ",L2,true," << cfg.k << ',' << cfg.pool
             << ',' << std::min(size_t(4096), data.base.count) << ','
@@ -381,6 +393,9 @@ int main(int argc, char** argv) {
                   << " D=" << dim << " k=" << cfg.k
                   << " pool=" << cfg.pool << " normalized=true metric=L2"
                   << " seeds(base=42,queries=424242,Q8-sample=20261222)\n"
+                  << "Files(base=" << (cfg.base_file.empty() ? "[synthetic]" : cfg.base_file)
+                  << ",queries=" << (cfg.query_file.empty() ? "[synthetic]" : cfg.query_file)
+                  << ")\n"
                   << "Q8=Schmate INT8 STANDARD (per-dimension calibration, "
                      "both stored and query vectors quantized); "
                      "RaBitQ variants use asymmetric rotated FP32 queries.\n";
