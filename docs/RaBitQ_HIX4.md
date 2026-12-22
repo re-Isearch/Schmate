@@ -13,6 +13,7 @@ modes**. It is not a claim to reproduce the full reference indexing system.
 | `RABITQ` | One-bit sign code, per-vector alignment factor, asymmetric FP32 query | 60 B |
 | `RESIDUAL_BIN` | Original experimental binary + top-16 residual heuristic | 112 B |
 | `RESIDUAL_BIN_EXTENDED` | Original binary + top-64 heuristic | 304 B |
+| `RABITQ_EXTENDED` | Experimental dimension-tagged, 16-bit sparse residual refinement of true RaBitQ | **324 B** |
 
 Stored `RABITQ` payload: four-byte data marker; `ceil(dim/8)` sign bytes;
 stored squared norm (FP32); alignment scale (FP32).
@@ -2444,3 +2445,49 @@ embedding model. These additions, like the
 rest of the shard export code, are
 **unverified on the user's actual build** until
 the full CTest gate above runs.
+
+
+## RaBitQ-Extended prototype (mode 9; RXP1)
+
+The experimental `OptBinMode::RABITQ_EXTENDED` is **not** the old codec
+named `RABITQ_EXTENDED` before HIX v4. The old code remains
+`RESIDUAL_BIN_EXTENDED = 7`. The new mode has ID **9**, its own RDX1
+stored-record marker and RXP1 parameter wrapper. Its configuration/specification
+token is `RaBitQEx`, e.g. `L2-Binary-RaBitQEx`; no existing codebook or
+index is silently reinterpreted.
+
+It starts with the correct zero-centroid, asymmetric RBQ1 estimator. For
+each stored vector, it selects the largest 64 (or D if D < 64) absolute
+errors `r_i = (Rx)_i - alpha sign((Rx)_i)`. The stored correction contains
+**both the original rotated dimension ID (u16)** and a signed 16-bit
+quantized residual, with a per-vector step. The estimator adds
+`sum r_i (Rq)_i` to the RaBitQ dot-product estimate. Unlike the
+legacy heuristic, it never confuses the rank of a residual with its
+coordinate. The stored sign coefficient is recalibrated against the
+quantized corrections so a vector's self-dot remains its original norm
+up to floating-point rounding.
+
+384D payload: base RBQ1 60 B + extended marker 4 B + step 4 B +
+64 x (dimension:u16 + residual:i16) = **324 B**, below a raw 384-byte
+8-bit vector payload, excluding graph and per-index overhead. A query
+still uses the existing 1544-byte asymmetric RBQ1 query format. Dimensions
+above 65535 are rejected. The residual count is fixed for this first
+experiment and recorded in RXP1 parameters.
+
+**Important limitations:** The data/data graph-building distance still
+uses the original sign-correlation proxy, not an FP32 graph. Sparse
+corrections are not proven to improve retrieval recall, and proximity
+to Q8 accuracy is a hypothesis requiring real-embedding benchmarks
+against exact FP32 truth. This is intentionally opt-in and not a
+production default.
+
+The dedicated regression test covers the stored widths, exact-small-D
+distance approximation, self/antipodal/query-amplitude invariants,
+coordinate IDs, incompatible parameter headers, saved/reloaded codes,
+and a HIX reopen:
+
+```bash
+cmake -S . -B build -DSCHMATE_BUILD_ENERGY_TESTS=ON
+cmake --build build --target rabitq_extended_test
+ctest --test-dir build -R '^rabitq_extended$' --output-on-failure
+```
