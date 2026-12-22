@@ -152,6 +152,10 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # No HNSW graph; report exhaustive FP32-neighbor candidate coverage.
     add_executable(rabitq_centroid_probe tests/rabitq_centroid_probe.cpp)
     target_link_libraries(rabitq_centroid_probe PRIVATE sbert_core Threads::Threads)
+    # Manual graph-free FP32 oracle: base RaBitQ, extended RaBitQ, native Q8.
+    # Empirical quality only; do not gate CTest on expected recall.
+    add_executable(rabitq_extended_probe tests/rabitq_extended_probe.cpp)
+    target_link_libraries(rabitq_extended_probe PRIVATE sbert_core Threads::Threads)
     # Manual two-shard PASS compaction benchmark; excludes model inference.
     # Deliberately not registered with CTest.
     add_executable(packed_merge_bench tests/packed_merge_bench.cpp)
