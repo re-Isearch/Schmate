@@ -174,13 +174,13 @@ public:
 
     size_t allocate_label();
 
-    std::vector<SearchResult> search(const std::string & query); // Use config
+    std::vector<SearchResult> search(const std::string & query, size_t ef_override=0); // Use config
 
-    std::vector<SearchResult> knn(const std::string & query, size_t k=0);
-    std::vector<SearchResult> radius(const std::string & query, float minScore=-1.0f);
-    std::vector<SearchResult> relative(const std::string & query, float alpha=-1.0f, size_t maxK= 0);
+    std::vector<SearchResult> knn(const std::string & query, size_t k=0, size_t ef_override=0);
+    std::vector<SearchResult> radius(const std::string & query, float minScore=-1.0f, size_t ef_override=0);
+    std::vector<SearchResult> relative(const std::string & query, float alpha=-1.0f, size_t maxK= 0, size_t ef_override=0);
     std::vector<SearchResult> adaptive(const std::string & query, float alpha=-1.0f,
-                                       size_t minN=0, size_t lookahead=0, float gapDelta=-1.0f);
+                                       size_t minN=0, size_t lookahead=0, float gapDelta=-1.0f, size_t ef_override=0);
     std::vector<SearchResult> epsilon_search(const std::string &query, float epsilon=-1.0f);
 
 
@@ -220,13 +220,13 @@ public:
 
 private:
    std::vector<std::pair<float, hnswlib::labeltype>> search_candidates(
-       const std::string& query, size_t max_k);
+       const std::string& query, size_t max_k, size_t ef_override=0);
    template<typename FilterFn>
    std::vector<SearchResult> format_knn_results(
        const std::vector<std::pair<float, hnswlib::labeltype>>& candidates, FilterFn filter);
    template<typename FilterFn>
    std::vector<SearchResult> filter_knn_results(const std::string &query,
-        size_t max_k, FilterFn filter);
+        size_t max_k, FilterFn filter, size_t ef_override=0);
     inline bool is_valid_entry(const OffsetEntry &e) const {
       return !(e.sid == 0 || e.file_end <= e.file_start);
     }
