@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "hnswlib/hnswlib.h"
+#include "unified_hnsw.hpp"
 
 static void require(bool test, const char* message) {
     if (!test) throw std::runtime_error(message);
@@ -193,12 +193,68 @@ static void check_hnsw() {
     require(found_self, "RaBitQ-Extended HNSW failed to retrieve itself");
 }
 
+static void check_unified_index() {
+    using namespace hnswlib;
+    constexpr size_t D = 24, N = 32;
+    const std::string path = "rabitq_extended.hix";
+    UnifiedIndexMeta meta(D, 64, Metric::L2, QuantMode::BIN1,
+                          OptBinMode::RABITQ_EXTENDED, StorageType::BIN1,
+                          false, 8, 80);
+    meta.setIdentifer("rabitq-experiment");
+
+    require(string_to_bin_mode("RaBitQEx") == OptBinMode::RABITQ_EXTENDED,
+            "RaBitQEx mode name not recognized");
+    require(bin_mode_to_string(OptBinMode::RABITQ_EXTENDED) == "RaBitQEx",
+            "RaBitQEx string round-trip not stable");
+    SpecificationString spec("L2-Binary-RaBitQEx");
+    require(spec.mode_ == OptBinMode::RABITQ_EXTENDED &&
+            spec.quantization_ == QuantMode::BIN1 &&
+            spec.storage_type_ == StorageType::BIN1,
+            "RaBitQEx specification parsing failed");
+
+    std::vector<std::vector<float>> values(N, std::vector<float>(D));
+    for (size_t i = 0; i < N; ++i)
+        for (size_t d = 0; d < D; ++d)
+            values[i][d] = float(0.5 * std::sin(i * 0.3 + d * 0.2) +
+                                 0.1 * std::cos(i + d));
+
+    std::vector<uint8_t> saved;
+    {
+        UnifiedIndex index(meta);
+        for (size_t i = 0; i < N; ++i)
+            index.addPoint(values[i].data(), i);
+        index.setEf(N);
+        auto found = index.searchKnnCloserFirst(values[11].data(), 3);
+        require(!found.empty() && found.front().second == 11,
+                "live RaBitQEx index did not retrieve itself");
+        saved = index.copy_packed_record(11);
+        require(saved.size() == index.get_data_size(),
+                "RaBitQEx packed-record width changed");
+        require(index.saveIndex(path), "cannot save RaBitQEx HIX");
+    }
+    {
+        UnifiedIndex reopened(meta);
+        reopened.require_compatible_index(path);
+        require(reopened.loadIndex(path, true), "cannot reload RaBitQEx HIX");
+        require(reopened.getCurrentElementCount() == N,
+                "RaBitQEx HIX lost elements");
+        require(reopened.copy_packed_record(11) == saved,
+                "RaBitQEx HIX changed stored payload");
+        reopened.setEf(N);
+        auto found = reopened.searchKnnCloserFirst(values[11].data(), 3);
+        require(!found.empty() && found.front().second == 11,
+                "reloaded RaBitQEx index did not retrieve itself");
+    }
+    std::remove(path.c_str());
+}
+
 int main() {
     try {
         for (size_t dim : {size_t(13), size_t(32), size_t(384)})
             for (bool ip : {false,true})
                 check_contract(dim, ip);
         check_hnsw();
+        check_unified_index();
         std::cout << "RaBitQ-Extended codec, persistence and HNSW tests passed\n";
         return 0;
     } catch (const std::exception& e) {
