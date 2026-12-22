@@ -543,7 +543,7 @@ int main(int argc, char** argv) {
         std::cout << "NOTE: exhaustive CODEC ranking only. This is not HNSW "
                      "latency, HNSW recall, BEIR relevance, or compressed "
                      "process RSS. Both original FP32 matrices and all "
-                     "three encoded corpora coexist in memory. Q8 parameter "
+                     "selected encoded corpora coexist in memory. Q8 parameter "
                      "table and graph bytes are omitted from payload figures.\n";
         return 0;
     } catch (const std::exception& e) {
