@@ -45,6 +45,7 @@
 using Clock = std::chrono::steady_clock;
 using Space = hnswlib::SpaceInterface<float>;
 using Entry = std::pair<float, size_t>;
+using OracleEntry = std::pair<double, size_t>; // preserve double-accumulated FP32 scores
 
 struct Options {
     size_t n = 5000;
@@ -270,6 +271,7 @@ static void scan(const Options& cfg, const Dataset& data,
     const size_t depth10 = std::min(cfg.pool, cfg.k > cfg.pool / 10
                                                  ? cfg.pool : cfg.k * 10);
     std::vector<double> fp32(n);
+    std::vector<OracleEntry> exact_rank(n);
     std::vector<Entry> ranked(n);
     std::vector<size_t> fp32_topk(cfg.k);
     std::vector<bool> is_truth(n, false);
@@ -280,12 +282,12 @@ static void scan(const Options& cfg, const Dataset& data,
         auto start = Clock::now();
         for (size_t i = 0; i < n; ++i) {
             fp32[i] = exact_l2(query, data.base.row(i), dim);
-            ranked[i] = Entry{static_cast<float>(fp32[i]), i};
+            exact_rank[i] = OracleEntry{fp32[i], i};
         }
-        std::partial_sort(ranked.begin(), ranked.begin() + cfg.k,
-                          ranked.end());
+        std::partial_sort(exact_rank.begin(), exact_rank.begin() + cfg.k,
+                          exact_rank.end());
         for (size_t i = 0; i < cfg.k; ++i) {
-            fp32_topk[i] = ranked[i].second;
+            fp32_topk[i] = exact_rank[i].second;
             is_truth[fp32_topk[i]] = true;
         }
         exact_seconds += seconds(start, Clock::now());
