@@ -2842,3 +2842,67 @@ compare same-budget bit allocations before low-level NEON tuning.
 No further production HIX change is warranted from synthetic data
 alone. The new `rabitq_dense` CTest result was not included in
 the maintainer's reported probe output.
+
+### First real-embedding probe: Shakespeare, 1024D (Mac M1 Pro, 2026-12-22)
+
+The maintainer ran `rabitq_extended_probe 5000 50 10 200` with
+`build/bench/shakespeare-100k/base.fvecs` and
+`build/bench/shakespeare-100k/queries.fvecs`, `--dense`.
+The probe L2-normalizes records, uses the **first 5,000 records**
+of the base file and the available 50 query vectors, and computes
+exact FP32 top-10 neighbors from those same base vectors. Native Q4
+and Q8 share a 4096-element corpus-only calibration sample. These are
+real embedding vectors, but still **graph-free approximate-neighbor
+fidelity**, not BEIR semantic relevance, representative sampling of
+all 100k vectors, or measured end-to-end search.
+
+| Codec | Data B/vec | Recall@10 | Coverage@100 | Coverage@200 | L2 MAE | RMSE | Scan ms/q | Query encoding us |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| RBQ1 | 140 | 0.580 | 0.988 | 0.996 | 0.03432 | 0.04294 | 4.860 | 892.98 |
+| Sparse-64 | 404 | 0.630 | 0.994 | 1.000 | 0.02912 | 0.03647 | 5.324 | 894.01 |
+| Dense-2 | 404 | 0.636 | 1.000 | 1.000 | 0.02983 | 0.03750 | 6.783 | 892.02 |
+| Dense-3 | 532 | 0.886 | 1.000 | 1.000 | 0.00970 | 0.01227 | 6.838 | 887.77 |
+| Dense-4 | 660 | 0.938 | 1.000 | 1.000 | 0.00414 | 0.00524 | 6.901 | 891.40 |
+| **Dense-5** | **788** | **0.970** | **1.000** | **1.000** | **0.00193** | **0.00244** | **6.886** | **913.82** |
+| Dense-6 | 916 | 0.984 | 1.000 | 1.000 | 0.00094 | 0.00119 | 6.830 | 949.41 |
+| Schmate Q4 | 512 | 0.874 | 1.000 | 1.000 | 0.03162 | 0.03469 | 6.658 | 0.263 |
+| Schmate Q8 | 1024 | 0.992 | 1.000 | 1.000 | 0.00331 | 0.00461 | 4.817 | 0.258 |
+
+Dense-5 gives **97.0% direct recall vs Q8's 99.2%** with
+**23.0% fewer vector payload bytes** (788 versus 1024). Dense-6
+gets 98.4% with 10.5% fewer vector bytes; Dense-4 gets 93.8%
+with 35.5% fewer bytes. Dense-3 (532 B) edges out native
+Q4 (512 B) in recall by only 1.2 percentage points, but costs
+more to scan and incurs expensive query rotation. At k=10,
+all dense 2..6 and Q4/Q8 variants had 100% observed coverage@200
+on this 50-query, 5k-base test. Coverage is *not* direct recall
+or guaranteed HNSW candidate recovery.
+
+**Latency and encode:** Dense-5 takes 6.886 ms/query to scan,
+plus 0.914 ms/query to rotate/prepare query code, compared with
+4.817 ms scanning and <0.001 ms query encoding for Q8.
+Encoding 5k stored 1024D RaBitQ vectors took ~4.5 s per codec,
+compared with ~0.0012 s for native Q8. Current rotation applies
+an explicit dense matrix multiply, O(D²) per vector.
+
+**Total memory caveat:** `SpaceRaBitQ` persists a distinct D×D
+FP32 orthogonal rotation, occupying **1024²×4 = 4,194,304 bytes
+(4 MiB)** per codec instance at 1024D. For the 5k corpus,
+Dense-5 stores 3.76 MiB vector payload **plus 4 MiB rotation
+(about 7.76 MiB total, before graph/metadata)**, whereas Q8
+vector payload is 4.88 MiB plus small per-dimension calibration
+metadata. The Dense-5 vector-only savings (236 B/vector) amortize
+the 4 MiB matrix overhead only above roughly **18k vectors**,
+not on this small sample. The threshold is approximate and
+excludes other memory, serialization and index overhead.
+
+**Engineering priority:** test a much cheaper orthogonal
+transform (e.g. randomized Walsh–Hadamard, convenient for
+D=1024, which is a power of two), retaining a separate
+experiment and measuring recall, numeric errors, parameter
+size, query encoding and corpus encoding. A structured transform
+is not distributionally identical to the existing random
+orthogonal matrix. Real-dataset benchmarks need representative
+base sampling across the full corpus and more varied query sets,
+then matched-recall/matched-memory HNSW evaluation. This does
+**not** justify new production HIX routing yet; PR stays draft.
