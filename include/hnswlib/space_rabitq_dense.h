@@ -86,19 +86,38 @@ class SpaceRaBitQDense final : public SpaceInterface<float> {
             output[byte + 1] |= static_cast<uint8_t>(packed >> (8 - shift));
     }
 
-    int unpack_one(const uint8_t* data, size_t dimension) const {
-        const size_t bit = dimension * bits_;
-        const size_t byte = bit / 8;
-        const unsigned shift = static_cast<unsigned>(bit % 8);
-        const uint32_t mask = (uint32_t(1) << bits_) - 1u;
-        uint32_t value = uint32_t(data[byte]) >> shift;
-        if (shift + bits_ > 8)
-            value |= uint32_t(data[byte + 1]) << (8 - shift);
-        value &= mask;
-        const uint32_t sign = uint32_t(1) << (bits_ - 1);
-        return (value & sign)
-            ? static_cast<int>(value) - static_cast<int>(uint32_t(1) << bits_)
-            : static_cast<int>(value);
+    // The bit depth is fixed for an entire code, never per dimension.
+    // Templating the hot decoder avoids runtime div/mod/bitmask calculations
+    // and removes the crossing-byte branch entirely at 2 and 4 bits.
+    template <unsigned Bits>
+    void score_rotated_query(const uint8_t* signs, const uint8_t* packed,
+                             const uint8_t* rotated_query,
+                             double& signed_dot,
+                             double& residual_codes_dot) const {
+        static_assert(Bits >= 2 && Bits <= 6, "unsupported dense bit depth");
+        constexpr uint32_t mask = (1u << Bits) - 1u;
+        constexpr uint32_t sign_bit = 1u << (Bits - 1);
+        constexpr int mod = 1 << Bits;
+        signed_dot = 0.0;
+        residual_codes_dot = 0.0;
+
+        for (size_t d = 0; d < dim_; ++d) {
+            const size_t bit_offset = d * Bits;
+            const size_t byte = bit_offset >> 3;
+            const unsigned shift = static_cast<unsigned>(bit_offset & 7);
+            uint32_t code = uint32_t(packed[byte]) >> shift;
+            if constexpr (Bits != 2 && Bits != 4) {
+                if (shift + Bits > 8)
+                    code |= uint32_t(packed[byte + 1]) << (8 - shift);
+            }
+            code &= mask;
+            const int signed_code = (code & sign_bit)
+                ? static_cast<int>(code) - mod : static_cast<int>(code);
+
+            const double q = read_f32(rotated_query + d * sizeof(float));
+            signed_dot += ((signs[d >> 3] >> (d & 7)) & 1u) ? q : -q;
+            residual_codes_dot += signed_code * q;
+        }
     }
 
     static float distance(const void* a, const void* b, const void* param) {
@@ -123,21 +142,38 @@ class SpaceRaBitQDense final : public SpaceInterface<float> {
 
     float estimate(const uint8_t* query, const uint8_t* data) const {
         const uint8_t* rbq = data + sizeof(uint32_t);
-        const float base_distance = base_.get_dist_func()(
-            query, rbq, base_.get_dist_func_param());
+        const uint8_t* signs = rbq + sizeof(uint32_t);
+        const uint8_t* factors = signs + sign_bytes_;
+        const double norm2 = read_f32(factors);
+        const double alpha = read_f32(factors + sizeof(float));
+        const double query_norm2 = read_f32(query + sizeof(uint32_t));
 
         const uint8_t* residuals = rbq + base_.get_data_size();
-        const float step = read_f32(residuals);
+        const double step = read_f32(residuals);
         const uint8_t* packed = residuals + sizeof(float);
         const uint8_t* rotated_query = query + 2 * sizeof(uint32_t);
 
-        double correction = 0.0;
-        for (size_t d = 0; d < dim_; ++d) {
-            const double r = double(step) * unpack_one(packed, d);
-            correction += r * read_f32(rotated_query + d * sizeof(float));
+        // A single query pass computes BOTH the sign estimator and dense
+        // residual correction. Previous code called RBQ1 (D FP32 reads)
+        // and then read the same query coordinates again for residuals.
+        // Bit-depth dispatch is hoisted out of the hot coordinate loop.
+        double signed_dot = 0.0, residual_codes_dot = 0.0;
+        switch (bits_) {
+            case 2: score_rotated_query<2>(signs, packed, rotated_query,
+                                           signed_dot, residual_codes_dot); break;
+            case 3: score_rotated_query<3>(signs, packed, rotated_query,
+                                           signed_dot, residual_codes_dot); break;
+            case 4: score_rotated_query<4>(signs, packed, rotated_query,
+                                           signed_dot, residual_codes_dot); break;
+            case 5: score_rotated_query<5>(signs, packed, rotated_query,
+                                           signed_dot, residual_codes_dot); break;
+            case 6: score_rotated_query<6>(signs, packed, rotated_query,
+                                           signed_dot, residual_codes_dot); break;
+            default: throw std::logic_error("Dense RaBitQ invalid bit depth");
         }
+        const double dot = alpha * signed_dot + step * residual_codes_dot;
         return static_cast<float>(
-            double(base_distance) - (ip_ ? correction : 2.0 * correction));
+            ip_ ? 1.0 - dot : norm2 + query_norm2 - 2.0 * dot);
     }
 
 public:
