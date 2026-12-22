@@ -464,10 +464,10 @@ private:
     bool rescore_distance(const float* query, labeltype label, float* distance) const;
 
     std::priority_queue<std::pair<float, labeltype>> searchKnn_internal(
-        const float* query, size_t k, BaseFilterFunctor* isIdAllowed, bool use_rescoring);
+        const float* query, size_t k, size_t ef, BaseFilterFunctor* isIdAllowed, bool use_rescoring);
 
     std::vector<std::pair<float, labeltype>> searchKnnCloserFirst_internal(
-	const float* query, size_t k, BaseFilterFunctor* isIdAllowed, bool use_rescoring) const;
+	const float* query, size_t k, size_t ef, BaseFilterFunctor* isIdAllowed, bool use_rescoring) const;
 
     
     // static float cosine_similarity(const float* a, const float* b, size_t dim);
@@ -554,6 +554,8 @@ public:
     // We don't want to use searchKnn but the CloserFirst variant!
     std::priority_queue<std::pair<float, labeltype>> searchKnn(
         const float* query, size_t k, bool use_rescoring = false);
+    std::priority_queue<std::pair<float, labeltype>> searchKnnWithEf(
+        const float* query, size_t k, size_t ef, bool use_rescoring = false);
 
     std::vector<std::pair<float, labeltype>> searchWithStopCondition(
         const float* query, float epsilon, size_t min_cand, size_t max_cand,
@@ -566,6 +568,9 @@ public:
         searchKnnCloserFirst(const float* query, size_t k,
         BaseFilterFunctor* isIdAllowed = nullptr, bool use_rescoring = false) const;
 
+    std::vector<std::pair<float, labeltype>> searchKnnCloserFirstWithEf(
+        const float* query, size_t k, size_t ef,
+        BaseFilterFunctor* isIdAllowed = nullptr, bool use_rescoring = false) const;
 
     std::vector<std::pair<float, labeltype>> apply_rescoring( const float* query,
 	const std::vector<std::pair<float, labeltype>>& candidates) const;
