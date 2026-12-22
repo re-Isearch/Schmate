@@ -2795,3 +2795,50 @@ as native Q8, with both data and query codes quantized. Before
 claiming a dense RaBitQ advantage, compare it against this simpler
 same-budget-family quantizer. This Q4 control is **committed but not
 yet built/measured on the maintainer's Mac**.
+
+### Native calibrated Q4 control: measured on M1 Pro (2026-12-22)
+
+The maintainer ran the new SchmateQ4 control on the same independent-seed
+synthetic 384D dataset (N=5000, Q=100, k=10, pool=200). Both Q4 and Q8
+fit on the **same 4096 corpus vectors**, with no query leakage. The
+calibrated `SpaceQuantized` implementations quantize **both** stored
+and query vectors, unlike asymmetric RaBitQ's rotated FP32 query.
+These are exhaustive *codec-only* results, not HNSW or BEIR.
+
+| Codec | Data B/vec | Query B | Recall@10 | Coverage@100 | Coverage@200 | L2 MAE | Scan ms/q | Query encode us | Corpus encode s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RaBitQ | 60 | 1544 | 0.136 | 0.631 | 0.843 | 0.05875 | 1.559 | 104.82 | 0.52993 |
+| Sparse-64 | 324 | 1544 | 0.228 | 0.797 | 0.951 | 0.04161 | 1.963 | 104.47 | 0.57159 |
+| Dense-2 | 164 | 1544 | 0.149 | 0.667 | 0.886 | 0.04687 | 2.364 | 104.52 | 0.53780 |
+| Dense-3 | 212 | 1544 | 0.560 | 0.991 | 1.000 | 0.01450 | 2.379 | 104.23 | 0.53847 |
+| Dense-4 | 260 | 1544 | 0.782 | 1.000 | 1.000 | 0.00617 | 2.369 | 104.79 | 0.53766 |
+| Dense-5 | 308 | 1544 | 0.898 | 1.000 | 1.000 | 0.00287 | 2.394 | 104.10 | 0.53882 |
+| Dense-6 | 356 | 1544 | 0.941 | 1.000 | 1.000 | 0.00139 | 2.392 | 104.31 | 0.53742 |
+| **Schmate Q4** | **192** | **192** | **0.582** | **0.996** | **1.000** | **0.03990** | **2.236** | **0.109** | **0.00049** |
+| Schmate Q8 | 384 | 384 | 0.976 | 1.000 | 1.000 | 0.00112 | 1.503 | 0.088 | 0.00044 |
+
+**Interpretation:** Native Q4 dominates dense-3 on the tested
+direct-recall / payload / exhaustive-scan / query-encoding axes:
+58.2% versus 56.0% recall, 192 B versus 212 B, and 2.236 ms versus
+2.379 ms scanning. Dense-4 obtains higher direct recall (78.2%),
+but uses **68 B (35.4%) more stored bytes than Q4**, and its scan
+plus query encode takes roughly 2.474 ms versus Q4's 2.236 ms
+(not counting original FP32 inputs, model inference or reranking).
+For **top-200 FP32-reranked candidates**, Q4 and dense-4 both
+achieved 100% observed coverage on these 100 held-out synthetic
+queries. A production reranker must retain/load exact vectors,
+which changes total storage and latency; top-200 coverage is
+not an unconditional HNSW or generalization guarantee.
+
+Dense-5 is 308 B (19.8% below Q8) for 89.8% direct recall,
+versus Q8's 97.6%; Q8 is faster and almost eliminates query
+encoding cost. At this point no tested dense RaBitQ mode unambiguously
+dominates the available native scalar controls.
+
+**Next evidence gate:** repeat on real held-out `.fvecs` embeddings
+(e.g. via `schmate_fvecs`), then construct comparable graphs and
+measure recall/latency at matched recall and memory budgets. Also
+compare same-budget bit allocations before low-level NEON tuning.
+No further production HIX change is warranted from synthetic data
+alone. The new `rabitq_dense` CTest result was not included in
+the maintainer's reported probe output.
