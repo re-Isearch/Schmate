@@ -2667,7 +2667,7 @@ against the decoded corrections to retain self-dot consistency.
 This prototype uses the maximum absolute residual for scaling and
 **does not claim optimal scale selection**. It supports bit widths
 2 through 6 for stand-alone research; the manual probe adds 2, 4,
-and 6-bit controls. It has separate data (RBD1) and parameter (RDP1)
+and 6-bit controls initially, now expanded to 2/3/4/5/6 bits. It has separate data (RBD1) and parameter (RDP1)
 markers so that saved parameters for different bit counts are rejected.
 Its data/data graph-construction distance is still the inherited
 symmetric sign proxy. Unlike the new sparse HIX mode, this **does not**
@@ -2678,7 +2678,9 @@ For D=384, the stored sizes including all markers/headers are:
 | Dense residual bits/dimension | Packed correction | Data payload |
 |---:|---:|---:|
 | 2 | 96 B | 164 B |
+| 3 | 144 B | 212 B |
 | 4 | 192 B | 260 B |
+| 5 | 240 B | 308 B |
 | 6 | 288 B | 356 B |
 
 The only goal is to test **how much accuracy we can buy with the
@@ -2692,7 +2694,7 @@ cmake -S . -B build -DSCHMATE_BUILD_ENERGY_TESTS=ON
 cmake --build build --target rabitq_dense_test rabitq_extended_probe -j 4
 ctest --test-dir build -R '^rabitq_dense$' --output-on-failure
 
-# Same independent synthetic vectors, dense 2/4/6-bit vs base, sparse-64 and Q8
+# Same independent synthetic vectors, dense 2/3/4/5/6-bit vs base, sparse-64 and Q8
 ./build/rabitq_extended_probe 5000 100 10 200 --dense
 
 # Optional wider comparison, includes sparse-residual counts
