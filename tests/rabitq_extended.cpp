@@ -168,6 +168,63 @@ static void check_contract(size_t dim, bool ip) {
     std::remove(old_file.c_str());
 }
 
+static void check_research_residual_counts() {
+    // Nondefault counts are explicit research-only codecs. Production HIX
+    // mode 9 always constructs the default count 64 (or D if smaller).
+    constexpr size_t D = 13;
+    std::vector<float> x(D), y(D);
+    for (size_t d = 0; d < D; ++d) {
+        x[d] = float(0.7 * std::sin(0.23 * (d+1)) +
+                     0.2 * std::cos(0.41 * (d+5)));
+        y[d] = float(0.5 * std::cos(0.17 * (d+2)) +
+                     0.3 * std::sin(0.31 * (d+9)));
+    }
+    const double squared = dot(x, x);
+    const double exact = squared + dot(y, y) - 2.0 * dot(x, y);
+    const size_t rbq_size = sizeof(uint32_t) + (D + 7) / 8 +
+                            2 * sizeof(float);
+    for (size_t count : {size_t(0), size_t(3), size_t(7),
+                         size_t(13), size_t(64)}) {
+        hnswlib::SpaceRaBitQExtended space(D, false, count);
+        const size_t used = std::min(count, D);
+        require(space.get_data_size() ==
+                    sizeof(uint32_t) + rbq_size + sizeof(float) + used * 4,
+                "Nondefault RaBitQEx residual width incorrect");
+        const auto stored = code_data(space, x);
+        const auto self = code_query(space, x);
+        require(near(distance(space, self, stored), 0.0,
+                     0.0005 * (1.0 + squared)),
+                "Nondefault RaBitQEx self similarity failed");
+        const auto query = code_query(space, y);
+        const float got = distance(space, query, stored);
+        require(std::isfinite(got), "Nondefault RaBitQEx distance nonfinite");
+        if (used == D)
+            require(near(got, exact, 0.002 * (1.0 + squared + dot(y, y))),
+                    "Full residual-count estimator differs from exact FP32");
+    }
+
+    const std::string file = "rabitq-extended-count.params";
+    hnswlib::SpaceRaBitQExtended original(D, false, 3);
+    {
+        std::ofstream out(file, std::ios::binary);
+        require(original.save_quantization_params(out),
+                "Nondefault RaBitQEx params could not be saved");
+    }
+    {
+        hnswlib::SpaceRaBitQExtended compatible(D, false, 3);
+        std::ifstream in(file, std::ios::binary);
+        require(compatible.load_quantization_params(in),
+                "Matching RaBitQEx residual count rejected");
+    }
+    {
+        hnswlib::SpaceRaBitQExtended incompatible(D, false, 4);
+        std::ifstream in(file, std::ios::binary);
+        require(!incompatible.load_quantization_params(in),
+                "RaBitQEx accepted incompatible stored residual count");
+    }
+    std::remove(file.c_str());
+}
+
 static void check_hnsw() {
     constexpr size_t dim = 32, n = 48;
     hnswlib::SpaceRaBitQExtended space(dim, false);
@@ -270,6 +327,7 @@ int main() {
                 check_contract(dim, ip);
         check_hnsw();
         check_unified_index();
+        check_research_residual_counts();
         std::cout << "RaBitQ-Extended codec, persistence and HNSW tests passed\n";
         return 0;
     } catch (const std::exception& e) {
