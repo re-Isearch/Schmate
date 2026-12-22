@@ -113,7 +113,7 @@ std::string bin_mode_to_string(OptBinMode mode)
       case OptBinMode::CENTROID:        return "Centroid";
       case OptBinMode::ROTATIONAL:      return "Rotational";
       case OptBinMode::RABITQ:                       return "RaBitQ";
-      case OptBinMode::RABITQ_EXTENDED:              return "RaBitQ-Extended";
+      case OptBinMode::RABITQ_EXTENDED:              return "RaBitQEx";
        case OptBinMode::RABITQ_CENTROID:             return "RaBitQCentroid";
       case OptBinMode::RESIDUAL_BIN:          return "ResidualBin";
       case OptBinMode::RESIDUAL_BIN_EXTENDED: return "ResidualBinEx";
