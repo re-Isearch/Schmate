@@ -2624,3 +2624,82 @@ than Q8, increasing signed-residual precision beyond 16 bits will not
 help much. A *dense* low-bit correction, without 2-byte dimension IDs
 per entry, might allocate the byte budget better; it requires its own
 codec design and rigorous comparison, not an assumption of superiority.
+
+
+### Residual-count sweep: measured sparse format ceiling
+
+Maintainer's independent-seed Mac run (normalized synthetic 384D,
+N=5000, Q=100, k=10, pool=200, 2026-12-22):
+
+| Code | B/vec | Recall@10 | Coverage@200 | L2 MAE | Scan ms/q |
+|---|---:|---:|---:|---:|---:|
+| RaBitQ base | 60 | 0.136 | 0.843 | 0.05875 | 1.559 |
+| Sparse-16 | 132 | 0.156 | 0.879 | 0.05103 | 1.714 |
+| Sparse-32 | 196 | 0.184 | 0.909 | 0.04771 | 1.827 |
+| Sparse-64 (HIX default) | 324 | 0.228 | 0.951 | 0.04161 | 1.958 |
+| Sparse-78 | 380 | 0.251 | 0.957 | 0.03913 | 1.998 |
+| Sparse-128 | 580 | 0.304 | 0.986 | 0.03060 | 2.167 |
+| Sparse-256 | 1092 | 0.657 | 1.000 | 0.01152 | 2.959 |
+| Sparse-384 | 1604 | 1.000 | 1.000 | ~0.00000 | 3.755 |
+| Native Schmate Q8 | 384 | 0.976 | 1.000 | 0.00112 | 1.504 |
+
+The 384-coordinate almost-exact reconstruction is a strong positive
+control for dimension IDs, residual decoding and the L2 estimator.
+But sparse-78 (380 B) still gets only 25.1% top-10 recall against
+Q8's 97.6% (384 B). **At Q8-like byte budgets, this particular sparse
+i16+u16-ID representation is not competitive on this corpus.**
+This is an exhaustive codec comparison, not HNSW recall or semantic
+relevance; the results do not prove all sparse residual strategies
+are poor.
+
+### Dense low-bit research codec: RBD1 (not a HIX mode)
+
+The next independent experiment, `SpaceRaBitQDense` in
+`include/hnswlib/space_rabitq_dense.h`, is deliberately *not* wired
+into `UnifiedIndex`, `OptBinMode`, or any persisted HIX version.
+It retains the existing rotated-sign RBQ1 data code and asymmetric
+FP32 query, then adds a **dense** per-coordinate signed correction
+`r_i \approx (Rx)_i - alpha sign((Rx)_i)`. The residuals are uniformly
+quantized with a single per-vector float scale and packed in a
+little-endian signed bit stream. The sign coefficient is recalibrated
+against the decoded corrections to retain self-dot consistency.
+
+This prototype uses the maximum absolute residual for scaling and
+**does not claim optimal scale selection**. It supports bit widths
+2 through 6 for stand-alone research; the manual probe adds 2, 4,
+and 6-bit controls. It has separate data (RBD1) and parameter (RDP1)
+markers so that saved parameters for different bit counts are rejected.
+Its data/data graph-construction distance is still the inherited
+symmetric sign proxy. Unlike the new sparse HIX mode, this **does not**
+currently have any production integration.
+
+For D=384, the stored sizes including all markers/headers are:
+
+| Dense residual bits/dimension | Packed correction | Data payload |
+|---:|---:|---:|
+| 2 | 96 B | 164 B |
+| 4 | 192 B | 260 B |
+| 6 | 288 B | 356 B |
+
+The only goal is to test **how much accuracy we can buy with the
+same byte budget**. As with the sparse probe, retain the native Q8
+baseline, held-out queries and exact FP32 oracle; don't compare
+graph latencies to these exhaustive scan timings.
+
+```bash
+git pull --ff-only origin experiment/rabitq-extended-20261222
+cmake -S . -B build -DSCHMATE_BUILD_ENERGY_TESTS=ON
+cmake --build build --target rabitq_dense_test rabitq_extended_probe -j 4
+ctest --test-dir build -R '^rabitq_dense$' --output-on-failure
+
+# Same independent synthetic vectors, dense 2/4/6-bit vs base, sparse-64 and Q8
+./build/rabitq_extended_probe 5000 100 10 200 --dense
+
+# Optional wider comparison, includes sparse-residual counts
+./build/rabitq_extended_probe 5000 100 10 200 --sweep --dense
+```
+
+**Status:** Dense codec/test/probe changes have been committed to the
+draft PR but have **not yet been built or run by the maintainer**. No
+accuracy, recall or latency improvement is claimed for the dense
+candidate. Do not select a production codec based on the design alone.
