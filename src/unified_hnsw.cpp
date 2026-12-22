@@ -391,24 +391,30 @@ std::vector<std::pair<float, labeltype>>
 std::vector<std::pair<float, labeltype>>
 	UnifiedIndex::searchKnnCloserFirst(const float* query, size_t k,
 	BaseFilterFunctor* isIdAllowed, bool use_rescoring) const {
+    return searchKnnCloserFirstWithEf(query, k, ef_, isIdAllowed, use_rescoring);
+}
 
-    if (!index_) return {};
+std::vector<std::pair<float, labeltype>>
+    UnifiedIndex::searchKnnCloserFirstWithEf(const float* query, size_t k,
+    size_t ef, BaseFilterFunctor* isIdAllowed, bool use_rescoring) const {
+
+    if (!index_ || k == 0) return {};
 
     if (normalize_) {
         std::vector<float> normalized(query, query + dim_);
         normalize_l2(normalized.data(), dim_);
-	return searchKnnCloserFirst_internal(normalized.data(), k, isIdAllowed, use_rescoring);
+	return searchKnnCloserFirst_internal(normalized.data(), k, ef, isIdAllowed, use_rescoring);
     }
 
-    return searchKnnCloserFirst_internal(query, k, isIdAllowed, use_rescoring);
+    return searchKnnCloserFirst_internal(query, k, ef, isIdAllowed, use_rescoring);
 }
 
 std::vector<std::pair<float, labeltype>>
         UnifiedIndex::searchKnnCloserFirst_internal(const float* query, size_t k,
-        BaseFilterFunctor* isIdAllowed, bool use_rescoring) const {
+        size_t ef, BaseFilterFunctor* isIdAllowed, bool use_rescoring) const {
 
     if (!is_quantized()) {
-        return index_->searchKnnCloserFirst(query, k, isIdAllowed);
+        return index_->searchKnnCloserFirstWithEf(query, k, ef, isIdAllowed);
     }
 
 
@@ -419,7 +425,7 @@ std::vector<std::pair<float, labeltype>>
     // With PASS (pass-through we NEVER rescore)
     const double score_scale = query_similarity_scale(quantized.data());
     if (!use_rescoring || !enable_rescoring_ || bin_mode_ == OptBinMode::PASS) {
-        auto results = index_->searchKnnCloserFirst(quantized.data(), k, isIdAllowed);
+        auto results = index_->searchKnnCloserFirstWithEf(quantized.data(), k, ef, isIdAllowed);
         for (auto& result : results)
             result.first = normalize_query_distance(result.first, score_scale);
         return results;
@@ -429,7 +435,7 @@ std::vector<std::pair<float, labeltype>>
      size_t rescore_factor = std::max(size_t(3), k * 3);
      size_t num_candidates = std::min(rescore_factor, index_->getCurrentElementCount());
 
-     auto candidates = index_->searchKnnCloserFirst(quantized.data(), num_candidates, isIdAllowed);
+     auto candidates = index_->searchKnnCloserFirstWithEf(quantized.data(), num_candidates, ef, isIdAllowed);
      for (auto& candidate : candidates)
          candidate.first = normalize_query_distance(candidate.first, score_scale);
 
@@ -445,23 +451,28 @@ std::vector<std::pair<float, labeltype>>
 
 std::priority_queue<std::pair<float, labeltype>> UnifiedIndex::searchKnn(
     const float* query, size_t k, bool use_rescoring) {
+    return searchKnnWithEf(query, k, ef_, use_rescoring);
+}
+
+std::priority_queue<std::pair<float, labeltype>> UnifiedIndex::searchKnnWithEf(
+    const float* query, size_t k, size_t ef, bool use_rescoring) {
     if (!index_ || k == 0) return {};
     
     if (normalize_) {
         std::vector<float> normalized(query, query + dim_);
         normalize_l2(normalized.data(), dim_);
-        return searchKnn_internal(normalized.data(), k, nullptr, use_rescoring);
+        return searchKnn_internal(normalized.data(), k, ef, nullptr, use_rescoring);
     } else {
-        return searchKnn_internal(query, k, nullptr, use_rescoring);
+        return searchKnn_internal(query, k, ef, nullptr, use_rescoring);
     }
 }
 
 std::priority_queue<std::pair<float, labeltype>> UnifiedIndex::searchKnn_internal(
-    const float* query, size_t k, BaseFilterFunctor* isIdAllowed, bool use_rescoring ) {
+    const float* query, size_t k, size_t ef, BaseFilterFunctor* isIdAllowed, bool use_rescoring ) {
 
    // If 32-bit Floating point can pass ..
    if (!is_quantized()) {
-      return index_->searchKnn(query, k, isIdAllowed);
+      return index_->searchKnnWithEf(query, k, ef, isIdAllowed);
    }
 
     std::vector<uint8_t> quantized;
@@ -470,7 +481,7 @@ std::priority_queue<std::pair<float, labeltype>> UnifiedIndex::searchKnn_interna
 
     const double score_scale = query_similarity_scale(quantized.data());
     if (!use_rescoring || !enable_rescoring_ || bin_mode_ == OptBinMode::PASS) {
-        auto results = index_->searchKnn(quantized.data(), k, isIdAllowed);
+        auto results = index_->searchKnnWithEf(quantized.data(), k, ef, isIdAllowed);
         std::priority_queue<std::pair<float, labeltype>> converted;
         while (!results.empty()) {
             auto [dist, label] = results.top();
@@ -483,7 +494,7 @@ std::priority_queue<std::pair<float, labeltype>> UnifiedIndex::searchKnn_interna
     size_t rescore_factor = std::max(size_t(3), k * 3);
     size_t num_candidates = std::min(rescore_factor, index_->getCurrentElementCount());
     
-    auto binary_results = index_->searchKnn(quantized.data(), num_candidates, isIdAllowed);
+    auto binary_results = index_->searchKnnWithEf(quantized.data(), num_candidates, ef, isIdAllowed);
     
     std::vector<std::pair<float, labeltype>> rescored;
     while (!binary_results.empty()) {

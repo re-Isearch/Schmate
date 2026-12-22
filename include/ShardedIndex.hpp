@@ -126,7 +126,8 @@ std::cerr << "Setting OPAQUE POINTER to " << (long long) ptr << std::endl;
 private:
 
 template <typename Fn>
-    std::vector<SearchResult> parallel_search(std::vector<std::unique_ptr<BertIndex>> &shards, Fn fn);
+    std::vector<SearchResult> parallel_search(std::vector<std::unique_ptr<BertIndex>> &shards,
+                                               Fn fn, bool tune_ef = true);
 
     // merge shard n and shard n-1 into a new shard n-1 and remove n
     // When this works the number of shards gets decremented.
