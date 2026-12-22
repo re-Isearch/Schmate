@@ -433,7 +433,10 @@ int main(int argc, char** argv) {
                   << " (default RXP1/HIX always retains 64).\n"
                   << "Manual dense low-bit residuals="
                   << (cfg.dense ? "enabled" : "disabled")
-                  << " (benchmark-only; not a persisted HIX mode).\n";
+                  << " (benchmark-only; not a persisted HIX mode).\n"
+                  << "Native Schmate Q4 control="
+                  << (cfg.dense ? "enabled" : "disabled")
+                  << " (same calibrated data/query quantization as Q8).\n";
 
         std::vector<Variant> variants;
         variants.push_back(Variant{"RaBitQ", std::make_unique<hnswlib::SpaceRaBitQ>(dim, false)});
@@ -461,6 +464,15 @@ int main(int argc, char** argv) {
                     "RaBitQDn" + std::to_string(bits),
                     std::make_unique<hnswlib::SpaceRaBitQDense>(
                         dim, false, bits)});
+        }
+        if (cfg.dense) {
+            // Same corpus-only Q8 calibration sample, same quantized-query
+            // convention, but at a much smaller 4-bit (D/2 bytes) budget.
+            // This simpler native Schmate codec is a mandatory control for
+            // claims about a more complicated dense residual design.
+            variants.push_back(Variant{"SchmateQ4", std::make_unique<hnswlib::SpaceQuantized<float>>(
+                dim, hnswlib::StorageType::INT4, hnswlib::QuantMode::INT4,
+                hnswlib::OptBinMode::STANDARD)});
         }
         variants.push_back(Variant{"SchmateQ8", std::make_unique<hnswlib::SpaceQuantized<float>>(
             dim, hnswlib::StorageType::INT8, hnswlib::QuantMode::INT8,
@@ -493,9 +505,11 @@ int main(int argc, char** argv) {
         }
 
         auto training = calibration_sample(data.base, 4096);
-        variants.back().space->fit(training);
-        std::cout << "Q8 training corpus sample=" << training.size()
-                  << " (no query vectors)\n";
+        for (Variant& v : variants)
+            if (v.name == "SchmateQ4" || v.name == "SchmateQ8")
+                v.space->fit(training);
+        std::cout << "Native Q4/Q8 calibration corpus sample=" << training.size()
+                  << " (no query vectors; identical calibration vectors)\n";
         training.clear();
         training.shrink_to_fit();
 
