@@ -2753,3 +2753,45 @@ ctest --test-dir build -R '^rabitq_dense$' --output-on-failure
 **Status:** this fused scorer has **not** been built or timed by the
 maintainer yet. Do not attribute any speed improvement to it until
 the tests and repeat measurements confirm it.
+
+
+### Fused dense scorer: Mac measurements (2026-12-22)
+
+Maintainer measured the fused, single-pass dense scorer on the same
+independent-seed synthetic 384D corpus (N=5000, Q=100, k=10,
+pool=200). All direct recalls, pool coverages and errors matched the
+previous two-pass implementation. Scan times improved substantially:
+
+| Codec | Bytes/vector | Recall@10 | Coverage@200 | L2 MAE | Scan ms/query |
+|---|---:|---:|---:|---:|---:|
+| Base RBQ1 | 60 | 0.136 | 0.843 | 0.05875 | 1.584 |
+| Sparse-64 | 324 | 0.228 | 0.951 | 0.04161 | 1.995 |
+| Dense-2 | 164 | 0.149 | 0.886 | 0.04687 | 2.395 |
+| Dense-3 | 212 | 0.560 | 1.000 | 0.01450 | 2.424 |
+| Dense-4 | 260 | 0.782 | 1.000 | 0.00617 | 2.421 |
+| Dense-5 | 308 | 0.898 | 1.000 | 0.00287 | 2.448 |
+| Dense-6 | 356 | 0.941 | 1.000 | 0.00139 | 2.431 |
+| Schmate Q8 | 384 | 0.976 | 1.000 | 0.00112 | 1.544 |
+
+Compared with the first two-pass dense scorer, dense-4 scan time fell
+from **4.041 to 2.421 ms/query** (~1.67x faster), and dense-6
+from **4.109 to 2.431 ms/query** (~1.69x). Nonetheless, native Q8
+remains about **1.57x faster** than dense-4 at exhaustive scanning,
+and its query encoding was ~0.092 us versus ~105-108 us for
+the rotated RaBitQ query. No NEON-specific scorer has been introduced
+yet. Timing is single-run and not a confidence interval.
+
+The 5-bit dense mode offers 308 B/vector (**19.8% less than Q8**)
+and 89.8% direct recall@10. Its 100% observed coverage@200 on only
+100 synthetic queries is not a robust real-embedding or BEIR guarantee.
+All claims refer to **code-only** exhaustive search, not an HNSW
+graph, index resident memory, or application latency.
+
+**Missing baseline identified:** the experiment originally omitted
+native calibrated `SchmateQ4` (192 B at D=384). The `--dense`
+probe now also includes that actual `SpaceQuantized` INT4/STANDARD
+code path, using exactly the same corpus-only calibration vectors
+as native Q8, with both data and query codes quantized. Before
+claiming a dense RaBitQ advantage, compare it against this simpler
+same-budget-family quantizer. This Q4 control is **committed but not
+yet built/measured on the maintainer's Mac**.
