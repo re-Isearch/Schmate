@@ -4,7 +4,7 @@
 // Usage:
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
-//                           [--base-seed 1337] [--csv results.csv]
+//                           [--base-seed 1337] [--sweep] [--csv results.csv]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -58,6 +58,7 @@ struct Options {
     size_t k = 10;
     size_t pool = 200;
     uint32_t synthetic_base_seed = 1337; // independent of rotation RNG seed 42
+    bool sweep = false;  // manual sparse-residual count/byte-budget control
     std::string base_file, query_file, csv_file;
 };
 
@@ -236,12 +237,14 @@ static Options parse(int argc, char** argv) {
             if (v > std::numeric_limits<uint32_t>::max())
                 throw std::invalid_argument("--base-seed must fit uint32_t");
             cfg.synthetic_base_seed = static_cast<uint32_t>(v);
+        } else if (std::string(argv[i]) == "--sweep") {
+            cfg.sweep = true;
         } else {
             positional.emplace_back(argv[i]);
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--csv output.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--csv output.csv]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -419,11 +422,31 @@ int main(int argc, char** argv) {
                   << ")\n"
                   << "Q8=Schmate INT8 STANDARD (per-dimension calibration, "
                      "both stored and query vectors quantized); "
-                     "RaBitQ variants use asymmetric rotated FP32 queries.\n";
+                     "RaBitQ variants use asymmetric rotated FP32 queries.\n"
+                  << "Manual sparse-residual sweep="
+                  << (cfg.sweep ? "enabled" : "disabled")
+                  << " (default RXP1/HIX always retains 64).\n";
 
         std::vector<Variant> variants;
         variants.push_back(Variant{"RaBitQ", std::make_unique<hnswlib::SpaceRaBitQ>(dim, false)});
         variants.push_back(Variant{"RaBitQEx", std::make_unique<hnswlib::SpaceRaBitQExtended>(dim, false)});
+        if (cfg.sweep) {
+            // Fixed HIX mode stays at 64; these manual-only controls expose
+            // the accuracy/byte tradeoff without changing persisted defaults.
+            // At D=384, 78 residuals yield 380 B, still smaller than Q8.
+            std::vector<size_t> used{std::min(dim, size_t(64))};
+            for (size_t requested : {size_t(16), size_t(32), size_t(78),
+                                      size_t(128), size_t(256), dim}) {
+                const size_t count = std::min(requested, dim);
+                if (std::find(used.begin(), used.end(), count) != used.end())
+                    continue;
+                used.push_back(count);
+                variants.push_back(Variant{
+                    "RaBitQEx" + std::to_string(count),
+                    std::make_unique<hnswlib::SpaceRaBitQExtended>(
+                        dim, false, count)});
+            }
+        }
         variants.push_back(Variant{"SchmateQ8", std::make_unique<hnswlib::SpaceQuantized<float>>(
             dim, hnswlib::StorageType::INT8, hnswlib::QuantMode::INT8,
             hnswlib::OptBinMode::STANDARD)});
@@ -512,7 +535,7 @@ int main(int argc, char** argv) {
         std::cerr << "rabitq_extended_probe: " << e.what() << '\n'
                   << "Usage: rabitq_extended_probe [N] [Q] [k] [pool] "
                      "[base.fvecs query.fvecs] [--base-seed value] "
-                     "[--csv output.csv]\n";
+                     "[--sweep] [--csv output.csv]\n";
         return 1;
     }
 }
