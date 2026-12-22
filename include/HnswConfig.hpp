@@ -158,6 +158,7 @@ struct HnswConfig {
     void set_mode(OptBinMode val)         {
 	specification.mode_ = val;
         if (val == OptBinMode::RABITQ ||
+            val == OptBinMode::RABITQ_EXTENDED ||
             val == OptBinMode::RABITQ_CENTROID ||
             val == OptBinMode::RESIDUAL_BIN ||
             val == OptBinMode::RESIDUAL_BIN_EXTENDED) {
