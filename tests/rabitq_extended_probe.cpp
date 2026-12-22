@@ -374,7 +374,9 @@ static void append_csv(const Options& cfg, const Dataset& data,
                                                  ? cfg.pool : cfg.k * 10);
     for (const Variant& v : variants) {
         const Results& r = v.result;
-        out << (data.real_embeddings ? "fvecs" : "synthetic") << ','
+        out << (data.real_embeddings ? "fvecs"
+                                     : "synthetic-base-" +
+                                       std::to_string(cfg.synthetic_base_seed)) << ','
             << csv_quote(cfg.base_file) << ','
             << csv_quote(cfg.query_file) << ','
             << data.base.count << ',' << data.queries.count << ','
