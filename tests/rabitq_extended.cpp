@@ -207,6 +207,8 @@ static void check_unified_index() {
     require(bin_mode_to_string(OptBinMode::RABITQ_EXTENDED) == "RaBitQEx",
             "RaBitQEx string round-trip not stable");
     SpecificationString spec("L2-Binary-RaBitQEx");
+    require(std::string(spec) == "L2-Binary-RaBitQEx",
+            "RaBitQEx specification did not round-trip");
     require(spec.mode_ == OptBinMode::RABITQ_EXTENDED &&
             spec.quantization_ == QuantMode::BIN1 &&
             spec.storage_type_ == StorageType::BIN1,
@@ -244,6 +246,19 @@ static void check_unified_index() {
         auto found = reopened.searchKnnCloserFirst(values[11].data(), 3);
         require(!found.empty() && found.front().second == 11,
                 "reloaded RaBitQEx index did not retrieve itself");
+    }
+    // HIX metadata must never let a base RBQ1 index load extended records.
+    {
+        auto wrong = meta;
+        wrong.bin_mode_ = OptBinMode::RABITQ;
+        UnifiedIndex incompatible(wrong);
+        bool rejected = false;
+        try {
+            incompatible.require_compatible_index(path);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        require(rejected, "RaBitQEx HIX accepted an incompatible RBQ1 mode");
     }
     std::remove(path.c_str());
 }
