@@ -1615,9 +1615,9 @@ std::vector<std::pair<float, hnswlib::labeltype>> BertIndex::search_candidates(
     std::vector<float> emb = encode_text(query, /*search=*/true);
     if (emb.size() != embedder.embedding_dim() || emb.empty()) return {};
 
-    // An explicit shard/query ef takes priority over the local adaptive controller.
-    const size_t query_ef = ef_override ? ef_override :
-                            (search_ctrl.adaptive_ef ? search_ctrl.get_ef() : 0);
+    // Preserve the original precedence: BertIndex adaptive ef overrides shard ef.
+    const size_t query_ef = search_ctrl.adaptive_ef
+        ? search_ctrl.get_ef() : ef_override;
 
     auto beg = std::chrono::high_resolution_clock::now();
 
