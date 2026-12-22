@@ -2703,3 +2703,51 @@ ctest --test-dir build -R '^rabitq_dense$' --output-on-failure
 draft PR but have **not yet been built or run by the maintainer**. No
 accuracy, recall or latency improvement is claimed for the dense
 candidate. Do not select a production codec based on the design alone.
+
+
+### Dense low-bit probe: first Mac results (2026-12-22)
+
+Independent-seed synthetic 384D, N=5000, Q=100, k=10, pool=200,
+rotation seed=42, corpus seed=1337, Q8 training sample=4096. These
+are empirical **graph-free** exact-FP32-neighbor comparisons from the
+maintainer's Mac, *before* the dense hot-loop optimization below.
+
+| Codec | Data B/vec | Recall@10 | Coverage@100 | Coverage@200 | L2 MAE | L2 RMSE | Scan ms/q | Query encoding us |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Base RBQ1 | 60 | 0.136 | 0.631 | 0.843 | 0.05875 | 0.07448 | 1.568 | 104.52 |
+| Sparse-64 | 324 | 0.228 | 0.797 | 0.951 | 0.04161 | 0.05279 | 1.975 | 104.21 |
+| Dense-2 | 164 | 0.149 | 0.667 | 0.886 | 0.04687 | 0.05979 | 4.038 | 104.26 |
+| Dense-4 | 260 | 0.782 | 1.000 | 1.000 | 0.00617 | 0.00789 | 4.041 | 104.08 |
+| Dense-6 | 356 | 0.941 | 1.000 | 1.000 | 0.00139 | 0.00178 | 4.109 | 105.50 |
+| Native Q8 | 384 | 0.976 | 1.000 | 1.000 | 0.00112 | 0.00156 | 1.508 | 0.093 |
+
+Dense 4-bit uses **32.3% less per-vector payload than Q8** with
+78.2% direct recall@10 and 100% *observed* coverage@100/200 for this
+particular synthetic dataset. That latter figure is not a general
+guarantee; it would only enable exact FP32 rerank to recover all
+top-k neighbors if the source FP32 vectors are retained elsewhere,
+with a separate storage and latency cost. Dense 6-bit uses **7.3%
+less payload** and trails Q8 by 3.5 percentage points in direct
+recall@10. Its L2 MAE is close to Q8's, but scan time is **about
+2.7x slower**. The baseline ~104 us query rotation, versus Q8's
+~0.093 us query encoding, is another serious expense. No conclusions
+about HNSW recall/latency or real semantic relevance follow.
+
+**Performance experiment after these results:** the RBD1 query/data
+distance path now computes the RBQ1 sign and dense correction in a
+**single loop**, specializing packed-bit decoding for each supported
+bit width; previously it performed two full query passes. The
+separate `rabitq_dense_test` also compares that fused result against
+an independently decoded two-pass RBQ1 reference, for irregular
+dimensions, 2/3/4/5/6 bits, and both L2/IP.
+
+```bash
+git pull --ff-only origin experiment/rabitq-extended-20261222
+cmake --build build --target rabitq_dense_test rabitq_extended_probe -j 4
+ctest --test-dir build -R '^rabitq_dense$' --output-on-failure
+./build/rabitq_extended_probe 5000 100 10 200 --dense
+```
+
+**Status:** this fused scorer has **not** been built or timed by the
+maintainer yet. Do not attribute any speed improvement to it until
+the tests and repeat measurements confirm it.
