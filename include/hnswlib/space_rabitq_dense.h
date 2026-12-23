@@ -2,15 +2,19 @@
 
 // Research-only dense low-bit residual refinement for zero-centroid RaBitQ.
 //
-// Stored data: [RBD1:u32][original RBQ1 data][step:f32]
-//              [D signed residuals, packed at 2..6 bits each].
+// Stored data v2: [RBD2/RDH2:u32][original RBQ1 data]
+//                 [step:f32][adjusted-alpha:f32]
+//                 [D signed residuals, packed at 2..6 bits each].
 // Query: existing asymmetric RBQ1 FP32 rotated query, unchanged.
 //
 // Quantization error is modeled in the *rotated coordinate system*:
 //   Rx = alpha * sign(Rx) + residual.
 // We quantize residuals densely, with no per-coordinate dimension IDs.
-// The stored RaBitQ coefficient is recalibrated against the decoded
-// residuals, preserving the self-dot identity up to floating error.
+// RBQ1 retains its ORIGINAL sign-only coefficient for unbiased cheap
+// candidate selection; the ADJUSTED alpha for residual refinement is stored
+// separately, preserving the self-dot identity up to floating error.
+// This 4-byte extra scalar is deliberate: otherwise coarse shortlist
+// scoring uses a misleading coefficient and cannot reproduce base RaBitQ.
 //
 // IMPORTANT: This class is strictly an estimator/benchmark experiment.
 // It is NOT wired into UnifiedIndex, any OptBinMode, or a production HIX
@@ -32,12 +36,12 @@
 namespace hnswlib {
 
 class SpaceRaBitQDense final : public SpaceInterface<float> {
-    static constexpr uint32_t kData = 0x31444252u;   // "RBD1", dense matrix
-    static constexpr uint32_t kHadData = 0x31484452u; // "RDH1", Hadamard dense
+    static constexpr uint32_t kData = 0x32444252u;   // "RBD2", matrix research
+    static constexpr uint32_t kHadData = 0x32484452u; // "RDH2", Hadamard
     static constexpr uint32_t kQuery = 0x31514251u;  // "QBQ1"
-    static constexpr uint32_t kParams = 0x31504452u; // "RDP1"
-    static constexpr uint32_t kHadParams = 0x31504852u; // "RHP1"
-    static constexpr uint32_t kVersion = 1u;
+    static constexpr uint32_t kParams = 0x32504452u; // "RDP2"
+    static constexpr uint32_t kHadParams = 0x32504852u; // "RHP2"
+    static constexpr uint32_t kVersion = 2u;
 
     const size_t dim_;
     const bool ip_;
@@ -152,12 +156,12 @@ class SpaceRaBitQDense final : public SpaceInterface<float> {
         const uint8_t* signs = rbq + sizeof(uint32_t);
         const uint8_t* factors = signs + sign_bytes_;
         const double norm2 = read_f32(factors);
-        const double alpha = read_f32(factors + sizeof(float));
         const double query_norm2 = read_f32(query + sizeof(uint32_t));
 
         const uint8_t* residuals = rbq + base_.get_data_size();
         const double step = read_f32(residuals);
-        const uint8_t* packed = residuals + sizeof(float);
+        const double alpha = read_f32(residuals + sizeof(float));
+        const uint8_t* packed = residuals + 2 * sizeof(float);
         const uint8_t* rotated_query = query + 2 * sizeof(uint32_t);
 
         // A single query pass computes BOTH the sign estimator and dense
@@ -219,7 +223,7 @@ public:
 
     size_t get_data_size() override {
         return sizeof(uint32_t) + base_.get_data_size() +
-               sizeof(float) + packed_bytes_;
+               2 * sizeof(float) + packed_bytes_;
     }
 
     size_t get_query_data_size() override {
@@ -273,7 +277,7 @@ public:
         if (!std::isfinite(step))
             throw std::invalid_argument("Dense RaBitQ residual scale overflow");
         write_f32(residuals, step);
-        uint8_t* packed = residuals + sizeof(float);
+        uint8_t* packed = residuals + 2 * sizeof(float);
         std::memset(packed, 0, packed_bytes_);
 
         double correction_at_self = 0.0;
@@ -296,7 +300,9 @@ public:
             : 0.0f;
         if (!std::isfinite(adjusted))
             throw std::invalid_argument("Dense RaBitQ adjusted scale overflow");
-        write_f32(rbq + scale_offset, adjusted);
+        // Keep RBQ1 alpha unchanged for true sign-only stage 1.
+        // Store adjusted alpha separately for stage 2's dense dot estimator.
+        write_f32(residuals + sizeof(float), adjusted);
     }
 
     void quantize_query(const float* input, uint8_t* output) const override {
