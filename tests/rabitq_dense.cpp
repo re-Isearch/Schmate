@@ -79,7 +79,7 @@ static void check_codec(size_t dim, unsigned bits, bool ip,
     const size_t correction_bytes = (dim * bits + 7) / 8;
 
     require(space.get_data_size() ==
-            sizeof(uint32_t) + base_bytes + sizeof(float) + correction_bytes,
+            sizeof(uint32_t) + base_bytes + 2 * sizeof(float) + correction_bytes,
             "Dense RaBitQ payload width wrong");
     require(space.get_query_data_size() == original.get_query_data_size(),
             "Dense RaBitQ query width differs from RBQ1");
@@ -118,7 +118,12 @@ static void check_codec(size_t dim, unsigned bits, bool ip,
     const size_t residual_offset = sizeof(uint32_t) + base_bytes;
     float step = 0.0f;
     std::memcpy(&step, stored.data() + residual_offset, sizeof(step));
-    const uint8_t* packed = stored.data() + residual_offset + sizeof(float);
+    float adjusted_alpha = 0.0f;
+    std::memcpy(&adjusted_alpha,
+                stored.data() + residual_offset + sizeof(float),
+                sizeof(adjusted_alpha));
+    const uint8_t* packed =
+        stored.data() + residual_offset + 2 * sizeof(float);
     const int limit = (1 << (bits - 1)) - 1;
     double max_error = 0.0;
     for (size_t d = 0; d < dim; ++d) {
@@ -181,13 +186,27 @@ static void check_codec(size_t dim, unsigned bits, bool ip,
     // bit-boundary errors, incorrect scale offsets, and query orientation
     // in the optimized single-pass hot path. The result differs only by
     // the old base estimator's intermediate float rounding.
+    const auto unmodified_rbq = encode_data(original, x);
+    require(std::equal(unmodified_rbq.begin(), unmodified_rbq.end(),
+                       stored.begin() + sizeof(uint32_t)),
+            "Dense refinement must preserve original RBQ1 stage-1 payload");
     const float base_distance = original.get_dist_func()(
         other.data(), stored.data() + sizeof(uint32_t),
         original.get_dist_func_param());
     const float coarse_distance =
         space.coarse_query_distance(other.data(), stored.data());
     require(base_distance == coarse_distance,
-            "Stage-1 score must equal embedded RBQ1 asymmetric estimate");
+            "Stage-1 score must equal original RBQ1 asymmetric estimate");
+
+    // Stage 2 deliberately uses the separately stored adjusted alpha,
+    // instead of the original RBQ1 coefficient retained for stage 1.
+    std::vector<uint8_t> adjusted_rbq = unmodified_rbq;
+    const size_t rbq_alpha_offset =
+        sizeof(uint32_t) + (dim + 7) / 8 + sizeof(float);
+    std::memcpy(adjusted_rbq.data() + rbq_alpha_offset,
+                &adjusted_alpha, sizeof(adjusted_alpha));
+    const float refined_base_distance = original.get_dist_func()(
+        other.data(), adjusted_rbq.data(), original.get_dist_func_param());
     double correction = 0.0;
     for (size_t d = 0; d < dim; ++d) {
         float rq = 0.0f;
@@ -195,7 +214,7 @@ static void check_codec(size_t dim, unsigned bits, bool ip,
                              d * sizeof(float), sizeof(rq));
         correction += double(step) * unpack_reference(packed, d, bits) * rq;
     }
-    const double two_pass_reference = double(base_distance) -
+    const double two_pass_reference = double(refined_base_distance) -
                                      (ip ? correction : 2.0 * correction);
     require(near(d1, two_pass_reference,
                  0.00001 * (1.0 + std::abs(two_pass_reference))),
