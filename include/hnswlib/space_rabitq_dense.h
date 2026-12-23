@@ -32,9 +32,11 @@
 namespace hnswlib {
 
 class SpaceRaBitQDense final : public SpaceInterface<float> {
-    static constexpr uint32_t kData = 0x31444252u;   // "RBD1"
+    static constexpr uint32_t kData = 0x31444252u;   // "RBD1", dense matrix
+    static constexpr uint32_t kHadData = 0x31484452u; // "RDH1", Hadamard dense
     static constexpr uint32_t kQuery = 0x31514251u;  // "QBQ1"
     static constexpr uint32_t kParams = 0x31504452u; // "RDP1"
+    static constexpr uint32_t kHadParams = 0x31504852u; // "RHP1"
     static constexpr uint32_t kVersion = 1u;
 
     const size_t dim_;
@@ -42,7 +44,11 @@ class SpaceRaBitQDense final : public SpaceInterface<float> {
     const unsigned bits_;
     const size_t sign_bytes_;
     const size_t packed_bytes_;
+    const bool hadamard_;
     mutable SpaceRaBitQ base_;
+
+    uint32_t data_marker() const { return hadamard_ ? kHadData : kData; }
+    uint32_t params_marker() const { return hadamard_ ? kHadParams : kParams; }
 
     static size_t calculate_packed_bytes(size_t dim, unsigned bits) {
         if (bits < 2 || bits > 6)
@@ -127,15 +133,16 @@ class SpaceRaBitQDense final : public SpaceInterface<float> {
         const uint32_t left_type = read_u32(left);
         const uint32_t right_type = read_u32(right);
 
-        if (left_type == kData && right_type == kData) {
+        if (left_type == self->data_marker() &&
+            right_type == self->data_marker()) {
             // Graph construction is deliberately unchanged from RBQ1.
             return self->base_.get_dist_func()(
                 left + sizeof(uint32_t), right + sizeof(uint32_t),
                 self->base_.get_dist_func_param());
         }
-        if (left_type == kQuery && right_type == kData)
+        if (left_type == kQuery && right_type == self->data_marker())
             return self->estimate(left, right);
-        if (left_type == kData && right_type == kQuery)
+        if (left_type == self->data_marker() && right_type == kQuery)
             return self->estimate(right, left);
         throw std::runtime_error("Dense RaBitQ received invalid code markers");
     }
@@ -177,11 +184,38 @@ class SpaceRaBitQDense final : public SpaceInterface<float> {
     }
 
 public:
-    explicit SpaceRaBitQDense(size_t dim, bool inner_product, unsigned bits)
+    // Hadamard is opt-in, research-only, and never registered as an HIX mode.
+    // The usual 3-argument constructor retains the original full FP32 matrix.
+    explicit SpaceRaBitQDense(size_t dim, bool inner_product, unsigned bits,
+                              bool hadamard = false,
+                              uint32_t transform_seed = 20261223u)
         : dim_(dim), ip_(inner_product), bits_(bits),
           sign_bytes_((dim + 7) / 8),
           packed_bytes_(calculate_packed_bytes(dim, bits)),
-          base_(dim, inner_product) {}
+          hadamard_(hadamard),
+          base_(dim, inner_product,
+                hadamard ? RaBitQRotation::SeededHadamard
+                         : RaBitQRotation::DenseOrthogonal,
+                transform_seed) {}
+
+    bool is_hadamard() const { return hadamard_; }
+    size_t rotation_matrix_bytes() const { return base_.get_rotation_matrix_bytes(); }
+    size_t cached_rotation_sign_bytes() const {
+        return base_.get_rotation_cached_sign_bytes();
+    }
+
+    // True stage-1 distance: sign-only RBQ1 score from the embedded code,
+    // with no unpacking/evaluation of any dense residual. Both inputs must
+    // have been encoded with THIS codec instance's rotation/bit settings.
+    float coarse_query_distance(const uint8_t* encoded_query,
+                                const uint8_t* encoded_data) const {
+        if (read_u32(encoded_query) != kQuery ||
+            read_u32(encoded_data) != data_marker())
+            throw std::runtime_error("Dense RaBitQ coarse score marker mismatch");
+        return base_.get_dist_func()(
+            encoded_query, encoded_data + sizeof(uint32_t),
+            base_.get_dist_func_param());
+    }
 
     size_t get_data_size() override {
         return sizeof(uint32_t) + base_.get_data_size() +
@@ -205,7 +239,7 @@ public:
                 throw std::invalid_argument(
                     "Dense RaBitQ requires finite input coordinates");
 
-        write_u32(output, kData);
+        write_u32(output, data_marker());
         uint8_t* rbq = output + sizeof(uint32_t);
 
         std::vector<float> rotated(dim_);
@@ -275,7 +309,8 @@ public:
         const uint64_t dim = static_cast<uint64_t>(dim_);
         const uint32_t metric = ip_ ? 1u : 0u;
         const uint32_t bits = bits_;
-        out.write(reinterpret_cast<const char*>(&kParams), sizeof(kParams));
+        const uint32_t magic = params_marker();
+        out.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
         out.write(reinterpret_cast<const char*>(&kVersion), sizeof(kVersion));
         out.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
         out.write(reinterpret_cast<const char*>(&metric), sizeof(metric));
@@ -291,7 +326,7 @@ public:
         in.read(reinterpret_cast<char*>(&dim), sizeof(dim));
         in.read(reinterpret_cast<char*>(&metric), sizeof(metric));
         in.read(reinterpret_cast<char*>(&bits), sizeof(bits));
-        if (!in || magic != kParams || version != kVersion ||
+        if (!in || magic != params_marker() || version != kVersion ||
             dim != dim_ || metric != (ip_ ? 1u : 0u) || bits != bits_)
             return false;
         return base_.load_quantization_params(in);
