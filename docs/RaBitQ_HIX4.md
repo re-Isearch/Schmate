@@ -2652,7 +2652,7 @@ This is an exhaustive codec comparison, not HNSW recall or semantic
 relevance; the results do not prove all sparse residual strategies
 are poor.
 
-### Dense low-bit research codec: RBD1 (not a HIX mode)
+### Dense low-bit research codec: RBD1 original, now RBD2/RDH2 (not HIX)
 
 The next independent experiment, `SpaceRaBitQDense` in
 `include/hnswlib/space_rabitq_dense.h`, is deliberately *not* wired
@@ -2673,7 +2673,10 @@ Its data/data graph-construction distance is still the inherited
 symmetric sign proxy. Unlike the new sparse HIX mode, this **does not**
 currently have any production integration.
 
-For D=384, the stored sizes including all markers/headers are:
+For D=384, the **original v1 RBD1 format**, used in the historical
+Mac measurements before the 2026-12-23 two-stage experiment, had
+the following stored sizes including its markers/headers (research
+v2 adds 4 B/vector for the separate adjusted coefficient):
 
 | Dense residual bits/dimension | Packed correction | Data payload |
 |---:|---:|---:|
@@ -2968,6 +2971,7 @@ At **1024D**, research-v2 stored sizes are:
 
 | Residual depth | Matrix Dense (RBD2) | Hadamard Dense (RDH2) | Native Q8 |
 |---|---:|---:|---:|
+| 2-bit | 408 B | 408 B | 1024 B |
 | 3-bit | 536 B | 536 B | 1024 B |
 | 4-bit | 664 B | 664 B | 1024 B |
 | 5-bit | 792 B | 792 B | 1024 B |
