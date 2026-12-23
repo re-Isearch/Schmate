@@ -67,9 +67,12 @@ static int unpack_reference(const uint8_t* packed, size_t dim,
         ? int(value) - int(1u << bits) : int(value);
 }
 
-static void check_codec(size_t dim, unsigned bits, bool ip) {
-    hnswlib::SpaceRaBitQDense space(dim, ip, bits);
-    hnswlib::SpaceRaBitQ original(dim, ip);
+static void check_codec(size_t dim, unsigned bits, bool ip,
+                        bool hadamard = false) {
+    hnswlib::SpaceRaBitQDense space(dim, ip, bits, hadamard);
+    hnswlib::SpaceRaBitQ original(dim, ip,
+        hadamard ? hnswlib::RaBitQRotation::SeededHadamard
+                 : hnswlib::RaBitQRotation::DenseOrthogonal);
     const size_t base_bytes = sizeof(uint32_t) + (dim + 7) / 8 +
                               2 * sizeof(float);
     const size_t correction_bytes = (dim * bits + 7) / 8;
@@ -79,6 +82,12 @@ static void check_codec(size_t dim, unsigned bits, bool ip) {
             "Dense RaBitQ payload width wrong");
     require(space.get_query_data_size() == original.get_query_data_size(),
             "Dense RaBitQ query width differs from RBQ1");
+    require(space.rotation_matrix_bytes() ==
+            (hadamard ? size_t(0) : dim * dim * sizeof(float)),
+            "Dense RaBitQ transform matrix storage unexpected");
+    require(space.cached_rotation_sign_bytes() ==
+            (hadamard ? dim : size_t(0)),
+            "Dense RaBitQ transform sign cache storage unexpected");
 
     std::vector<float> x(dim), y(dim);
     for (size_t d = 0; d < dim; ++d) {
@@ -88,6 +97,12 @@ static void check_codec(size_t dim, unsigned bits, bool ip) {
                      0.3 * std::sin(0.31 * (d+9)));
     }
     const double squared = dot(x, x);
+    if (hadamard) {
+        std::vector<float> rx(dim);
+        original.rotate_vector(x.data(), rx.data());
+        require(near(dot(rx, rx), squared, 0.00002 * (1.0 + squared)),
+                "Seeded Hadamard is not approximately orthogonal");
+    }
     const auto stored = encode_data(space, x);
 
     // Check bitstream semantics against independently reconstructed original
@@ -168,6 +183,10 @@ static void check_codec(size_t dim, unsigned bits, bool ip) {
     const float base_distance = original.get_dist_func()(
         other.data(), stored.data() + sizeof(uint32_t),
         original.get_dist_func_param());
+    const float coarse_distance =
+        space.coarse_query_distance(other.data(), stored.data());
+    require(base_distance == coarse_distance,
+            "Stage-1 score must equal embedded RBQ1 asymmetric estimate");
     double correction = 0.0;
     for (size_t d = 0; d < dim; ++d) {
         float rq = 0.0f;
@@ -194,14 +213,14 @@ static void check_codec(size_t dim, unsigned bits, bool ip) {
     // codes from another, even in this benchmark-only format.
     const std::string file = "rabitq-dense-" + std::to_string(dim) + "-" +
                              std::to_string(bits) + (ip ? "-ip" : "-l2") +
-                             ".params";
+                             (hadamard ? "-had" : "-matrix") + ".params";
     {
         std::ofstream out(file, std::ios::binary);
         require(space.save_quantization_params(out),
                 "Dense RaBitQ parameter save failed");
     }
     {
-        hnswlib::SpaceRaBitQDense reopened(dim, ip, bits);
+        hnswlib::SpaceRaBitQDense reopened(dim, ip, bits, hadamard);
         std::ifstream in(file, std::ios::binary);
         require(reopened.load_quantization_params(in),
                 "Dense RaBitQ parameter load failed");
@@ -210,10 +229,22 @@ static void check_codec(size_t dim, unsigned bits, bool ip) {
     }
     {
         const unsigned wrong_bits = bits == 6 ? 4 : 6;
-        hnswlib::SpaceRaBitQDense incompatible(dim, ip, wrong_bits);
+        hnswlib::SpaceRaBitQDense incompatible(dim, ip, wrong_bits, hadamard);
         std::ifstream in(file, std::ios::binary);
         require(!incompatible.load_quantization_params(in),
                 "Dense RaBitQ accepted incompatible residual bit count");
+    }
+    {
+        hnswlib::SpaceRaBitQDense incompatible(dim, ip, bits, !hadamard);
+        std::ifstream in(file, std::ios::binary);
+        require(!incompatible.load_quantization_params(in),
+                "Dense RaBitQ accepted incompatible transform family");
+    }
+    if (hadamard) {
+        hnswlib::SpaceRaBitQDense incompatible(dim, ip, bits, true, 123456u);
+        std::ifstream in(file, std::ios::binary);
+        require(!incompatible.load_quantization_params(in),
+                "Dense RaBitQ accepted different Hadamard seed");
     }
     std::remove(file.c_str());
 }
@@ -246,6 +277,13 @@ static void check_invalid() {
         rejected = true;
     }
     require(rejected, "Dense RaBitQ accepted unsupported 7-bit residuals");
+    rejected = false;
+    try {
+        hnswlib::SpaceRaBitQDense invalid(384, false, 5, true);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "Seeded Hadamard accepted non-power-of-two dimension");
 }
 
 int main() {
@@ -254,6 +292,10 @@ int main() {
             for (unsigned bits : {2u, 3u, 4u, 5u, 6u})
                 for (bool ip : {false, true})
                     check_codec(dim, bits, ip);
+        for (size_t dim : {size_t(16), size_t(1024)})
+            for (unsigned bits : {2u, 3u, 4u, 5u, 6u})
+                for (bool ip : {false, true})
+                    check_codec(dim, bits, ip, true);
         check_zero();
         check_invalid();
         return 0;
