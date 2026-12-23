@@ -5,7 +5,7 @@
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
 //                           [--base-seed 1337] [--sweep] [--dense]
-//                           [--csv results.csv]
+//                           [--hadamard] [--two-stage] [--csv results.csv]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -62,6 +62,8 @@ struct Options {
     uint32_t synthetic_base_seed = 1337; // independent of rotation RNG seed 42
     bool sweep = false;  // manual sparse-residual count/byte-budget control
     bool dense = false;  // manual low-bit, all-dimension correction control
+    bool hadamard = false; // compare opt-in fast seeded Walsh-Hadamard
+    bool two_stage = false; // sign-only shortlist + full residual rerank
     std::string base_file, query_file, csv_file;
 };
 
@@ -96,6 +98,16 @@ struct Variant {
     size_t data_width = 0, query_width = 0;
     std::vector<uint8_t> codes, queries;
     Results result;
+};
+
+// One row for a real two-stage codec pipeline:
+// scan all N with sign-only RBQ1 -> select coarse top C
+// -> score ONLY C candidates with dense residuals -> final top k.
+struct TwoStageResult {
+    size_t variant_index = 0, candidates = 0;
+    size_t coarse_ceiling_correct = 0, final_correct = 0;
+    double coarse_scan_s = 0, coarse_select_s = 0, fine_rerank_s = 0;
+    std::vector<double> total_ms;
 };
 
 static double seconds(Clock::time_point a, Clock::time_point b) {
@@ -244,12 +256,16 @@ static Options parse(int argc, char** argv) {
             cfg.sweep = true;
         } else if (std::string(argv[i]) == "--dense") {
             cfg.dense = true;
+        } else if (std::string(argv[i]) == "--hadamard") {
+            cfg.hadamard = true;
+        } else if (std::string(argv[i]) == "--two-stage") {
+            cfg.two_stage = true;
         } else {
             positional.emplace_back(argv[i]);
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--csv output.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--two-stage] [--csv output.csv]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -261,6 +277,8 @@ static Options parse(int argc, char** argv) {
     if (!cfg.n || !cfg.nq || !cfg.k || cfg.k > cfg.pool ||
         cfg.pool > cfg.n || cfg.n > std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("require 1<=k<=pool<=N<=2^32-1 and Q>=1");
+    if (cfg.two_stage && !cfg.dense && !cfg.hadamard)
+        throw std::invalid_argument("--two-stage requires --dense or --hadamard");
     return cfg;
 }
 
@@ -288,7 +306,9 @@ static void encode(Variant& v, const Dataset& data) {
 }
 
 static void scan(const Options& cfg, const Dataset& data,
-                 std::vector<Variant>& variants, double& exact_seconds) {
+                 std::vector<Variant>& variants,
+                 std::vector<TwoStageResult>& two_stage,
+                 double& exact_seconds) {
     const size_t n = data.base.count;
     const size_t dim = data.base.dim;
     const size_t depth10 = std::min(cfg.pool, cfg.k > cfg.pool / 10
@@ -434,7 +454,12 @@ int main(int argc, char** argv) {
                   << "Manual dense low-bit residuals="
                   << (cfg.dense ? "enabled" : "disabled")
                   << " (benchmark-only; not a persisted HIX mode).\n"
-                  << "Native Schmate Q4 control="
+                  << "Seeded Hadamard dense codec="
+                  << (cfg.hadamard ? "enabled" : "disabled")
+                  << " (research-only; D must be power of 2).\n"
+                  << "Sign-only shortlist plus dense rerank="
+                  << (cfg.two_stage ? "enabled" : "disabled") << ".\n"
+                  << "Native Schmate Q4 control=
                   << (cfg.dense ? "enabled" : "disabled")
                   << " (same calibrated data/query quantization as Q8).\n";
 
@@ -465,7 +490,17 @@ int main(int argc, char** argv) {
                     std::make_unique<hnswlib::SpaceRaBitQDense>(
                         dim, false, bits)});
         }
-        if (cfg.dense) {
+        if (cfg.hadamard) {
+            if (dim < 2 || (dim & (dim - 1)) != 0)
+                throw std::invalid_argument(
+                    "--hadamard needs D power of 2; 1024D fvecs works");
+            for (unsigned bits : {2u, 3u, 4u, 5u, 6u})
+                variants.push_back(Variant{
+                    "RaBitQHd" + std::to_string(bits),
+                    std::make_unique<hnswlib::SpaceRaBitQDense>(
+                        dim, false, bits, true)});
+        }
+        if (cfg.dense || cfg.hadamard) {
             // Same corpus-only Q8 calibration sample, same quantized-query
             // convention, but at a much smaller 4-bit (D/2 bytes) budget.
             // This simpler native Schmate codec is a mandatory control for
