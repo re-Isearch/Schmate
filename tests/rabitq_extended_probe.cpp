@@ -369,6 +369,73 @@ static void scan(const Options& cfg, const Dataset& data,
                 if (j < depth10) ++v.result.depth10_correct;
                 ++v.result.pool_correct;
             }
+
+            // TRUE two-stage retrieval, separate from the exhaustive
+            // all-vector dense baseline above. Stage 1 computes only
+            // embedded RBQ1 sign estimates (no residual decoding) for
+            // all N, then chooses C candidates. Stage 2 evaluates dense
+            // residuals ONLY for those C candidates and returns top-k.
+            // No FP32 oracle values enter either ranking.
+            if (cfg.two_stage) {
+                auto* dense = dynamic_cast<hnswlib::SpaceRaBitQDense*>(
+                    v.space.get());
+                if (dense) {
+                    const size_t vid = static_cast<size_t>(&v - variants.data());
+                    std::vector<Entry> coarse(n);
+                    const auto coarse_start = Clock::now();
+                    for (size_t i = 0; i < n; ++i) {
+                        const float value = dense->coarse_query_distance(
+                            encoded_query, v.codes.data() + i * v.data_width);
+                        if (!std::isfinite(value))
+                            throw std::runtime_error(v.name +
+                                " returned nonfinite coarse distance");
+                        coarse[i] = Entry{value, i};
+                    }
+                    const double coarse_elapsed =
+                        seconds(coarse_start, Clock::now());
+
+                    for (TwoStageResult& t : two_stage) {
+                        if (t.variant_index != vid) continue;
+                        const auto select_start = Clock::now();
+                        std::vector<Entry> shortlist = coarse;
+                        std::partial_sort(shortlist.begin(),
+                            shortlist.begin() + t.candidates, shortlist.end());
+                        const double select_elapsed =
+                            seconds(select_start, Clock::now());
+
+                        for (size_t j = 0; j < t.candidates; ++j)
+                            if (is_truth[shortlist[j].second])
+                                ++t.coarse_ceiling_correct;
+
+                        const auto rerank_start = Clock::now();
+                        for (size_t j = 0; j < t.candidates; ++j) {
+                            const size_t corpus_id = shortlist[j].second;
+                            const float refined = fn(encoded_query,
+                                v.codes.data() + corpus_id * v.data_width,
+                                parameter);
+                            if (!std::isfinite(refined))
+                                throw std::runtime_error(v.name +
+                                    " returned nonfinite refined distance");
+                            shortlist[j].first = refined;
+                        }
+                        std::partial_sort(shortlist.begin(),
+                            shortlist.begin() + cfg.k,
+                            shortlist.begin() + t.candidates);
+                        const double fine_elapsed =
+                            seconds(rerank_start, Clock::now());
+
+                        for (size_t j = 0; j < cfg.k; ++j)
+                            if (is_truth[shortlist[j].second])
+                                ++t.final_correct;
+
+                        t.coarse_scan_s += coarse_elapsed;
+                        t.coarse_select_s += select_elapsed;
+                        t.fine_rerank_s += fine_elapsed;
+                        t.total_ms.push_back(1000.0 *
+                            (coarse_elapsed + select_elapsed + fine_elapsed));
+                    }
+                }
+            }
         }
         for (size_t i : fp32_topk) is_truth[i] = false;
     }
@@ -557,8 +624,29 @@ int main(int argc, char** argv) {
                       << " encode data s=" << v.result.encode_data_s << '\n';
         }
         std::cout << std::flush;
+
+        std::vector<TwoStageResult> two_stage;
+        if (cfg.two_stage) {
+            for (size_t vid = 0; vid < variants.size(); ++vid) {
+                if (!dynamic_cast<hnswlib::SpaceRaBitQDense*>(
+                        variants[vid].space.get())) continue;
+                std::vector<size_t> counts;
+                for (size_t requested : {size_t(50), size_t(100),
+                                        size_t(200), size_t(500),
+                                        size_t(1000), cfg.pool, cfg.k}) {
+                    if (requested < cfg.k || requested > cfg.n ||
+                        std::find(counts.begin(), counts.end(), requested)
+                            != counts.end())
+                        continue;
+                    counts.push_back(requested);
+                }
+                std::sort(counts.begin(), counts.end());
+                for (size_t count : counts)
+                    two_stage.push_back(TwoStageResult{vid, count});
+            }
+        }
         double exact_seconds = 0.0;
-        scan(cfg, data, variants, exact_seconds);
+        scan(cfg, data, variants, two_stage, exact_seconds);
 
         std::cout << "\nExact-FP32 oracle scan+top-k time s="
                   << exact_seconds << " (excluded from codec scan timings)\n"
@@ -587,6 +675,42 @@ int main(int argc, char** argv) {
                       << std::setw(13) << percentile(r.scan_ms, 0.95)
                       << std::setw(15) << 1e6 * r.encode_query_s / data.queries.count
                       << '\n';
+        }
+        if (!two_stage.empty()) {
+            const double denom = double(cfg.k) * data.queries.count;
+            std::cout << "\nTRUE TWO-STAGE: scan all N with sign only; select"
+                         " coarse top C; fully score only C; return top-k.\n"
+                      << "Timing includes coarse scan, shortlist selection,"
+                         " and C-code reranking, but excludes query encoding.\n"
+                      << std::left << std::setw(13) << "Mode"
+                      << std::right << std::setw(8) << "C"
+                      << std::setw(13) << "CoarseCap"
+                      << std::setw(13) << "Recall@k"
+                      << std::setw(14) << "total ms/q"
+                      << std::setw(14) << "coarse ms/q"
+                      << std::setw(14) << "select ms/q"
+                      << std::setw(14) << "fine ms/q"
+                      << std::setw(13) << "p95 ms/q"
+                      << std::setw(15) << "q encode us" << '\n';
+            for (const TwoStageResult& t : two_stage) {
+                const Variant& v = variants[t.variant_index];
+                std::cout << std::left << std::setw(13) << v.name
+                          << std::right << std::setw(8) << t.candidates
+                          << std::setw(13) << t.coarse_ceiling_correct / denom
+                          << std::setw(13) << t.final_correct / denom
+                          << std::setw(14) << (t.coarse_scan_s +
+                              t.coarse_select_s + t.fine_rerank_s) * 1000.0 /
+                              data.queries.count
+                          << std::setw(14) << t.coarse_scan_s * 1000.0 /
+                              data.queries.count
+                          << std::setw(14) << t.coarse_select_s * 1000.0 /
+                              data.queries.count
+                          << std::setw(14) << t.fine_rerank_s * 1000.0 /
+                              data.queries.count
+                          << std::setw(13) << percentile(t.total_ms, 0.95)
+                          << std::setw(15) << 1e6 * v.result.encode_query_s /
+                              data.queries.count << '\n';
+            }
         }
         append_csv(cfg, data, variants);
         std::cout << "NOTE: exhaustive CODEC ranking only. This is not HNSW "
