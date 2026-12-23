@@ -5,7 +5,7 @@
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
 //                           [--base-seed 1337] [--sweep] [--dense]
-//                           [--hadamard] [--two-stage] [--csv results.csv]
+//                           [--hadamard] [--two-stage] [--coarse-lut 4|8] [--verify-coarse] [--csv results.csv]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -326,7 +327,7 @@ static Options parse(int argc, char** argv) {
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--two-stage] [--csv output.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--two-stage] [--coarse-lut 4|8] [--verify-coarse] [--csv output.csv]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -815,13 +816,10 @@ int main(int argc, char** argv) {
         }
         if (!two_stage.empty()) {
             const double denom = double(cfg.k) * data.queries.count;
-            std::cout << "
-Coarse kernel: " << (cfg.coarse_lut ? "LUT" + std::to_string(cfg.coarse_lut) : "scalar")
+            std::cout << "\nCoarse kernel: " << (cfg.coarse_lut ? "LUT" + std::to_string(cfg.coarse_lut) : "scalar")
                       << (cfg.verify_coarse ? " (scalar score verification enabled)" : "")
-                      << "; table preparation included in coarse time.\
-"
-                      << "\
-TRUE TWO-STAGE: scan all N with sign only; select"
+                      << "; table preparation included in coarse time.\n"
+                      << "\nTRUE TWO-STAGE: scan all N with sign only; select"
                          " coarse top C; fully score only C; return top-k.\n"
                       << "Timing includes coarse scan, shortlist selection,"
                          " and C-code reranking, but excludes query encoding.\n"
