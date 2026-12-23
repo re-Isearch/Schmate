@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -34,16 +35,24 @@
 
 namespace hnswlib {
 
+// Research-only alternative; existing RBQ1 and all production UnifiedIndex
+// instances continue to use DenseOrthogonal by default.
+enum class RaBitQRotation : uint32_t { DenseOrthogonal = 0, SeededHadamard = 1 };
+
 class SpaceRaBitQ final : public SpaceInterface<float> {
     static constexpr uint32_t kData = 0x31514244u;   // "DBQ1"
     static constexpr uint32_t kQuery = 0x31514251u;  // "QBQ1"
     static constexpr uint32_t kParams = 0x31514252u; // "RBQ1"
+    static constexpr uint32_t kHadParams = 0x31484252u; // "RBH1", research only
     static constexpr uint32_t kVersion = 1u;
 
     const size_t dim_;
     const bool ip_;
     const size_t sign_bytes_;
-    std::vector<float> rotation_;
+    const RaBitQRotation kind_;
+    const uint32_t seed_;
+    std::vector<float> rotation_;   // empty for fast Hadamard
+    std::vector<int8_t> hadamard_signs_; // 1 byte/dim cache, no D*D matrix
 
     static uint32_t load_u32(const uint8_t* src) {
         uint32_t value = 0;
@@ -66,6 +75,26 @@ class SpaceRaBitQ final : public SpaceInterface<float> {
     }
 
     void rotate(const float* input, float* output) const {
+        if (kind_ == RaBitQRotation::SeededHadamard) {
+            // Orthogonal normalized H * diag(random signs); D must be 2^k.
+            // In-place Fast Walsh-Hadamard Transform: O(D log D), 0 matrix B.
+            for (size_t d = 0; d < dim_; ++d)
+                output[d] = hadamard_signs_[d] > 0 ? input[d] : -input[d];
+            for (size_t len = 1; len < dim_; len *= 2) {
+                for (size_t i = 0; i < dim_; i += 2 * len) {
+                    for (size_t j = 0; j < len; ++j) {
+                        const float a = output[i + j];
+                        const float b = output[i + j + len];
+                        output[i + j] = a + b;
+                        output[i + j + len] = a - b;
+                    }
+                }
+            }
+            const float scale = static_cast<float>(1.0 / std::sqrt(double(dim_)));
+            for (size_t d = 0; d < dim_; ++d)
+                output[d] *= scale;
+            return;
+        }
         for (size_t i = 0; i < dim_; ++i) {
             double dot = 0.0;
             const float* row = rotation_.data() + i * dim_;
@@ -135,14 +164,33 @@ class SpaceRaBitQ final : public SpaceInterface<float> {
     }
 
 public:
-    explicit SpaceRaBitQ(size_t dim, bool inner_product)
-        : dim_(dim), ip_(inner_product), sign_bytes_((dim + 7) / 8) {
+    explicit SpaceRaBitQ(size_t dim, bool inner_product,
+                          RaBitQRotation kind = RaBitQRotation::DenseOrthogonal,
+                          uint32_t seed = 20261223u)
+        : dim_(dim), ip_(inner_product), sign_bytes_((dim + 7) / 8),
+          kind_(kind), seed_(seed) {
         if (dim_ < 2)
             throw std::invalid_argument("RaBitQ requires dimension >= 2");
-        if (dim_ > SIZE_MAX / dim_ / sizeof(float))
-            throw std::length_error("RaBitQ rotation dimensions overflow");
-        generate_random_rotation(dim_, rotation_);
+        if (kind_ == RaBitQRotation::SeededHadamard) {
+            if ((dim_ & (dim_ - 1)) != 0)
+                throw std::invalid_argument(
+                    "Seeded Hadamard requires a power-of-two dimension");
+            std::mt19937 rng(seed_);
+            hadamard_signs_.resize(dim_);
+            for (size_t d = 0; d < dim_; ++d)
+                hadamard_signs_[d] = (rng() & 1u) ? int8_t(1) : int8_t(-1);
+        } else if (kind_ == RaBitQRotation::DenseOrthogonal) {
+            if (dim_ > SIZE_MAX / dim_ / sizeof(float))
+                throw std::length_error("RaBitQ rotation dimensions overflow");
+            generate_random_rotation(dim_, rotation_);
+        } else {
+            throw std::invalid_argument("Unsupported RaBitQ rotation kind");
+        }
     }
+
+    size_t get_rotation_matrix_bytes() const { return rotation_.size() * sizeof(float); }
+    size_t get_rotation_cached_sign_bytes() const { return hadamard_signs_.size(); }
+    RaBitQRotation rotation_kind() const { return kind_; }
 
     size_t get_data_size() override {
         return sizeof(uint32_t) + sign_bytes_ + 2 * sizeof(float);
@@ -212,12 +260,18 @@ public:
     bool save_quantization_params(std::ofstream& out) const override {
         const uint32_t metric = ip_ ? 1u : 0u;
         const uint64_t dim = static_cast<uint64_t>(dim_);
-        out.write(reinterpret_cast<const char*>(&kParams), sizeof(kParams));
+        const uint32_t magic = kind_ == RaBitQRotation::SeededHadamard
+            ? kHadParams : kParams;
+        out.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
         out.write(reinterpret_cast<const char*>(&kVersion), sizeof(kVersion));
         out.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
         out.write(reinterpret_cast<const char*>(&metric), sizeof(metric));
-        out.write(reinterpret_cast<const char*>(rotation_.data()),
-                  rotation_.size() * sizeof(float));
+        if (kind_ == RaBitQRotation::SeededHadamard) {
+            out.write(reinterpret_cast<const char*>(&seed_), sizeof(seed_));
+        } else {
+            out.write(reinterpret_cast<const char*>(rotation_.data()),
+                      rotation_.size() * sizeof(float));
+        }
         return out.good();
     }
 
@@ -228,9 +282,18 @@ public:
         in.read(reinterpret_cast<char*>(&version), sizeof(version));
         in.read(reinterpret_cast<char*>(&dim), sizeof(dim));
         in.read(reinterpret_cast<char*>(&metric), sizeof(metric));
-        if (!in || magic != kParams || version != kVersion ||
+        const uint32_t expected = kind_ == RaBitQRotation::SeededHadamard
+            ? kHadParams : kParams;
+        if (!in || magic != expected || version != kVersion ||
             dim != dim_ || metric != (ip_ ? 1u : 0u))
             return false;
+        if (kind_ == RaBitQRotation::SeededHadamard) {
+            uint32_t seed = 0;
+            in.read(reinterpret_cast<char*>(&seed), sizeof(seed));
+            // Reject a different transform rather than silently decoding
+            // an index with the wrong seeded diagonal.
+            return in.good() && seed == seed_;
+        }
         in.read(reinterpret_cast<char*>(rotation_.data()),
                 rotation_.size() * sizeof(float));
         if (!in) return false;
