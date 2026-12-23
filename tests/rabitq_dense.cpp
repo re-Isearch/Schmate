@@ -255,7 +255,8 @@ static void check_codec(size_t dim, unsigned bits, bool ip,
         require(!incompatible.load_quantization_params(in),
                 "Dense RaBitQ accepted incompatible residual bit count");
     }
-    {
+    // Both transform families must support the dimension for this check.
+    if (dim != 0 && (dim & (dim - 1)) == 0) {
         hnswlib::SpaceRaBitQDense incompatible(dim, ip, bits, !hadamard);
         std::ifstream in(file, std::ios::binary);
         require(!incompatible.load_quantization_params(in),
