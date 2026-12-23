@@ -2906,3 +2906,114 @@ orthogonal matrix. Real-dataset benchmarks need representative
 base sampling across the full corpus and more varied query sets,
 then matched-recall/matched-memory HNSW evaluation. This does
 **not** justify new production HIX routing yet; PR stays draft.
+
+
+### Two-stage coarse-to-dense and fast seeded Hadamard: research-only (2026-12-23)
+
+**Motivation:** The 1024D Shakespeare probe (first 5k / 50 held-out
+queries) reported **99.6% coverage@200 for baseline RaBitQ sign scores**,
+but it measured each dense residual score for **all** stored vectors.
+It did **not** implement coarse shortlisting followed by selective
+residual refinement. Moreover, every original RaBitQ instance stores
+a full 1024x1024 FP32 transform (4.00 MiB) and performs O(D²)
+transform work on each input/query.
+
+The draft branch now includes **two separate, opt-in experiments**:
+
+1. **Real two-stage codec pipeline** (`--two-stage`): scan all N
+   compressed stored vectors with *only* their sign-based RBQ1
+   estimator; select top C coarse candidates; compute the actual dense
+   correction for **only those C records**, then select top k.
+   It sweeps C = 50, 100, 200, 500, 1000 (plus any distinct
+   command-line k/pool values) subject to k<=C<=N. It reports:
+   - **CoarseCap**, the observed recall ceiling from the coarse
+     shortlist (fraction of FP32 oracle top-k represented among top C).
+   - **Recall@k**, the *achieved* top-k recall after full dense score
+     reranking of the C coarse candidates.
+   - Stage-1 scan, shortlist selection, stage-2 rerank, combined
+     mean/p95 time and query preparation time independently.
+   No FP32 oracle values enter either live scoring stage. A C=N
+   control should reproduce the codec's full-scan top-k rankings.
+
+2. **Seeded normalized Walsh-Hadamard transform**
+   (`--hadamard`): instead of holding a dense random orthogonal
+   matrix, use R(x) = H*(S*x)/sqrt(D), where H is the orthogonal
+   Walsh-Hadamard sign matrix (normalized by sqrt(D)), and S is a
+   diagonal of deterministic Rademacher signs generated from seed
+   **20261223**. It uses an in-place butterfly transform with
+   O(D log D) complexity, strictly for **power-of-two dimensions**.
+   At D=1024, it requires **zero D×D matrix bytes** versus 4,194,304
+   bytes for the matrix rotation, but holds a **1024-byte cached sign
+   vector**, a small seed/parameter header and a D-float working
+   buffer per encoding call. This is not zero total transform memory.
+   It is a different distribution from Haar-like random rotations;
+   fidelity must be measured, not assumed.
+
+**Critical correctness change — v2 dense experimental records:**
+In the original RBD1 codec, the coefficient inside the embedded
+RBQ1 code was overwritten with an adjusted value to preserve
+self-distance when residual corrections were included. Using that
+value alone for stage 1 does **not** reproduce original sign-only
+RaBitQ rankings; it can spoil shortlist fidelity. New **RBD2**
+(matrix) and **RDH2** (Hadamard) research records retain RBQ1's
+original sign-only coefficient for stage 1 **and store the separately
+adjusted coefficient in the dense correction header** for stage 2.
+The new 4-byte adjusted-alpha field changes code widths and makes
+this data format intentionally incompatible with old RBD1 records.
+Persisted research parameters use distinct RDP2/RHP2 markers;
+Hadamard params additionally store and verify the transform seed,
+and its base params use separate RBH1 instead of RBQ1.
+
+At **1024D**, research-v2 stored sizes are:
+
+| Residual depth | Matrix Dense (RBD2) | Hadamard Dense (RDH2) | Native Q8 |
+|---|---:|---:|---:|
+| 3-bit | 536 B | 536 B | 1024 B |
+| 4-bit | 664 B | 664 B | 1024 B |
+| 5-bit | 792 B | 792 B | 1024 B |
+| 6-bit | 920 B | 920 B | 1024 B |
+
+Previously reported dense-mode metrics (e.g. Dense5 97% direct recall,
+788 B/vector and ~6.9 ms scanning on Shakespeare) refer to **RBD1**,
+before this extra alpha field. The refined L2 formula is intended
+to remain mathematically identical; the new record and Hadamard
+versions have **not** yet been compiled, tested, or benchmarked on
+the maintainer's Mac, so no equivalence or speedup is asserted.
+
+**Suggested isolated runs from the existing `build/` directory:**
+
+```bash
+git pull --ff-only origin experiment/rabitq-extended-20261222
+cmake -S .. -B . -DSCHMATE_BUILD_ENERGY_TESTS=ON
+cmake --build . --target rabitq_v1_test rabitq_extended_test rabitq_dense_test rabitq_extended_probe -j 4
+ctest --test-dir . -R '^(rabitq_v1|rabitq_extended|rabitq_dense)$' --output-on-failure
+
+# Same matrix codec, real two-stage performance; isolates shortcut effect
+./rabitq_extended_probe 5000 50 10 200 \
+    bench/shakespeare-100k/base.fvecs \
+    bench/shakespeare-100k/queries.fvecs \
+    --dense --two-stage --csv bench/shakespeare-two-stage.csv
+
+# Same base/query vectors, compare matrix vs Hadamard; measure both shortcuts
+./rabitq_extended_probe 5000 50 10 200 \
+    bench/shakespeare-100k/base.fvecs \
+    bench/shakespeare-100k/queries.fvecs \
+    --dense --hadamard --two-stage --csv bench/shakespeare-hadamard.csv
+```
+
+A `--csv file.csv` run appends full-codec results to `file.csv` and
+the true coarse/refine rows to `file.csv.two_stage.csv`.
+`--hadamard` requires a power-of-two embedding dimension; it will
+reject the 384D synthetic dataset, and is suitable for the 1024D
+Shakespeare files. Query rotation time, corpus encoding and transform
+parameter bytes should be compared **at fixed codec bit width**.
+The reported combined two-stage latency excludes query encoding,
+which must be added separately for real end-to-end comparisons.
+
+**Scope:** The new Hadamard path is opt-in. The default `SpaceRaBitQ`
+constructor, its persisted RBQ1 parameters, the production
+`RABITQ_EXTENDED=9` HIX codec, and all UnifiedIndex routing remain
+unchanged. No two-stage HNSW integration is claimed: this is still
+an exhaustive graph-free codec experiment. The Hadamard symmetric
+data/data sign proxy has not been validated as a graph construction
+metric. Real HNSW/BEIR evaluation remains a separate gate.
