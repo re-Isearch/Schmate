@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -269,6 +270,36 @@ static void check_codec(size_t dim, unsigned bits, bool ip,
     std::remove(file.c_str());
 }
 
+static void check_hadamard_reference(size_t dim) {
+    // Independent analytic Walsh-Hadamard reference. This verifies the
+    // transform itself, not just that encoder and query use the same bug.
+    hnswlib::SpaceRaBitQ space(dim, false,
+        hnswlib::RaBitQRotation::SeededHadamard, 20261223u);
+    std::vector<float> x(dim), rotated(dim);
+    std::vector<double> signed_x(dim);
+    std::mt19937 rng(20261223u);
+    for (size_t d = 0; d < dim; ++d) {
+        x[d] = float(0.65 * std::sin(d * 0.017 + 0.1) +
+                     0.35 * std::cos(d * 0.091 - 0.5));
+        signed_x[d] = double(x[d]) * ((rng() & 1u) ? 1.0 : -1.0);
+    }
+    space.rotate_vector(x.data(), rotated.data());
+    for (size_t row = 0; row < dim; ++row) {
+        double reference = 0.0;
+        for (size_t col = 0; col < dim; ++col) {
+            const unsigned intersection =
+                static_cast<unsigned>(row & col);
+            const double sign = (__builtin_popcount(intersection) & 1u)
+                ? -1.0 : 1.0;
+            reference += sign * signed_x[col];
+        }
+        reference /= std::sqrt(double(dim));
+        require(near(rotated[row], reference,
+                     0.00002 * (1.0 + std::abs(reference))),
+                "Hadamard butterfly differs from independent analytic matrix");
+    }
+}
+
 static void check_true_two_stage(bool hadamard) {
     constexpr size_t D = 32, N = 64, K = 5;
     hnswlib::SpaceRaBitQDense space(D, false, 5, hadamard);
@@ -379,6 +410,8 @@ int main() {
             for (unsigned bits : {2u, 3u, 4u, 5u, 6u})
                 for (bool ip : {false, true})
                     check_codec(dim, bits, ip, true);
+        check_hadamard_reference(16);
+        check_hadamard_reference(1024);
         check_true_two_stage(false);
         check_true_two_stage(true);
         check_zero();
