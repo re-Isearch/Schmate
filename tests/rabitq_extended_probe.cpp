@@ -494,6 +494,52 @@ static void append_csv(const Options& cfg, const Dataset& data,
     if (!out) throw std::runtime_error("CSV write failed: " + cfg.csv_file);
 }
 
+static void append_two_stage_csv(const Options& cfg, const Dataset& data,
+                                 const std::vector<Variant>& variants,
+                                 const std::vector<TwoStageResult>& stages) {
+    if (cfg.csv_file.empty() || stages.empty()) return;
+    const std::string file = cfg.csv_file + ".two_stage.csv";
+    std::ifstream probe(file, std::ios::binary | std::ios::ate);
+    const bool header = !probe || probe.tellg() == std::streampos(0);
+    std::ofstream out(file, std::ios::app);
+    if (!out) throw std::runtime_error("cannot append two-stage CSV: " + file);
+    if (header)
+        out << "dataset,base_file,query_file,N,Q,D,metric,normalized,k,"
+               "mode,data_bytes,query_bytes,rotation_matrix_bytes,"
+               "rotation_cache_bytes,candidates,coarse_ceiling,"
+               "two_stage_recall,coarse_scan_ms,coarse_select_ms,"
+               "fine_rerank_ms,total_ms,total_p95_ms,query_encode_us\n";
+
+    const double denom = double(cfg.k) * data.queries.count;
+    const double nq = double(data.queries.count);
+    for (const TwoStageResult& t : stages) {
+        const Variant& v = variants[t.variant_index];
+        const auto* codec = dynamic_cast<const hnswlib::SpaceRaBitQDense*>(
+            v.space.get());
+        if (!codec) throw std::logic_error("non-dense two-stage variant");
+        out << (data.real_embeddings ? "fvecs" : "synthetic-base-" +
+                    std::to_string(cfg.synthetic_base_seed)) << ','
+            << csv_quote(cfg.base_file) << ','
+            << csv_quote(cfg.query_file) << ','
+            << data.base.count << ',' << data.queries.count << ','
+            << data.base.dim << ",L2,true," << cfg.k << ','
+            << v.name << ',' << v.data_width << ',' << v.query_width << ','
+            << codec->rotation_matrix_bytes() << ','
+            << codec->cached_rotation_sign_bytes() << ','
+            << t.candidates << ',' << std::setprecision(10)
+            << t.coarse_ceiling_correct / denom << ','
+            << t.final_correct / denom << ','
+            << 1e3 * t.coarse_scan_s / nq << ','
+            << 1e3 * t.coarse_select_s / nq << ','
+            << 1e3 * t.fine_rerank_s / nq << ','
+            << 1e3 * (t.coarse_scan_s + t.coarse_select_s +
+                       t.fine_rerank_s) / nq << ','
+            << percentile(t.total_ms, 0.95) << ','
+            << 1e6 * v.result.encode_query_s / nq << '\n';
+    }
+    if (!out) throw std::runtime_error("two-stage CSV write failed: " + file);
+}
+
 int main(int argc, char** argv) {
     try {
         const Options cfg = parse(argc, argv);
@@ -621,7 +667,13 @@ int main(int argc, char** argv) {
                       << " B/vector, query=" << v.query_width
                       << " B/query, corpus payload MiB="
                       << (double(data.base.count) * v.data_width / (1024.0 * 1024.0))
-                      << " encode data s=" << v.result.encode_data_s << '\n';
+                      << " encode data s=" << v.result.encode_data_s;
+            if (const auto* d = dynamic_cast<const hnswlib::SpaceRaBitQDense*>(
+                    v.space.get()))
+                std::cout << " transform=" << (d->is_hadamard() ? "Hadamard" : "matrix")
+                          << " matrix_bytes=" << d->rotation_matrix_bytes()
+                          << " sign_cache_bytes=" << d->cached_rotation_sign_bytes();
+            std::cout << '\n';
         }
         std::cout << std::flush;
 
@@ -713,6 +765,7 @@ int main(int argc, char** argv) {
             }
         }
         append_csv(cfg, data, variants);
+        append_two_stage_csv(cfg, data, variants, two_stage);
         std::cout << "NOTE: exhaustive CODEC ranking only. This is not HNSW "
                      "latency, HNSW recall, BEIR relevance, or compressed "
                      "process RSS. Both original FP32 matrices and all "
