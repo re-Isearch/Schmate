@@ -685,7 +685,8 @@ int main(int argc, char** argv) {
                 std::vector<size_t> counts;
                 for (size_t requested : {size_t(50), size_t(100),
                                         size_t(200), size_t(500),
-                                        size_t(1000), cfg.pool, cfg.k}) {
+                                        size_t(1000), cfg.pool, cfg.k,
+                                        cfg.n}) {
                     if (requested < cfg.k || requested > cfg.n ||
                         std::find(counts.begin(), counts.end(), requested)
                             != counts.end())
@@ -699,6 +700,11 @@ int main(int argc, char** argv) {
         }
         double exact_seconds = 0.0;
         scan(cfg, data, variants, two_stage, exact_seconds);
+        for (const TwoStageResult& t : two_stage)
+            if (t.candidates == cfg.n &&
+                t.final_correct != variants[t.variant_index].result.topk_correct)
+                throw std::runtime_error(
+                    "C=N two-stage must reproduce exhaustive dense top-k");
 
         std::cout << "\nExact-FP32 oracle scan+top-k time s="
                   << exact_seconds << " (excluded from codec scan timings)\n"
