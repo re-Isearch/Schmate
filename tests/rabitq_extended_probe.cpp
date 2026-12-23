@@ -5,7 +5,7 @@
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
 //                           [--base-seed 1337] [--sweep] [--dense]
-//                           [--hadamard] [--two-stage] [--coarse-lut 4|8] [--verify-coarse] [--csv results.csv]
+//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--verify-coarse] [--csv results.csv]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -66,6 +66,8 @@ struct Options {
     bool hadamard = false; // compare opt-in fast seeded Walsh-Hadamard
     bool two_stage = false; // sign-only shortlist + full residual rerank
     std::string base_file, query_file, csv_file;
+    bool hare_only = false;
+    unsigned hare_bits = 0; // 0 selects all residual depths
     unsigned coarse_lut = 0;
     bool verify_coarse = false;
 };
@@ -313,6 +315,14 @@ static Options parse(int argc, char** argv) {
             cfg.dense = true;
         } else if (std::string(argv[i]) == "--hadamard") {
             cfg.hadamard = true;
+        } else if (std::string(argv[i]) == "--hare-only") {
+            cfg.hare_only = true;
+        } else if (std::string(argv[i]) == "--hare-bits") {
+            if (++i == argc) throw std::invalid_argument("--hare-bits needs 2..6");
+            const std::string bits = argv[i];
+            if (bits.size() != 1 || bits[0] < '2' || bits[0] > '6')
+                throw std::invalid_argument("--hare-bits needs 2..6");
+            cfg.hare_bits = static_cast<unsigned>(bits[0] - '0');
         } else if (std::string(argv[i]) == "--coarse-lut") {
             if (++i == argc) throw std::invalid_argument("--coarse-lut needs 4 or 8");
             const std::string width = argv[i];
@@ -327,7 +337,7 @@ static Options parse(int argc, char** argv) {
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--two-stage] [--coarse-lut 4|8] [--verify-coarse] [--csv output.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--verify-coarse] [--csv output.csv]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -339,6 +349,14 @@ static Options parse(int argc, char** argv) {
     if (!cfg.n || !cfg.nq || !cfg.k || cfg.k > cfg.pool ||
         cfg.pool > cfg.n || cfg.n > std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("require 1<=k<=pool<=N<=2^32-1 and Q>=1");
+    if (cfg.hare_only) {
+        if (cfg.dense || cfg.sweep)
+            throw std::invalid_argument("--hare-only excludes --dense and --sweep");
+        cfg.hadamard = true;
+        cfg.two_stage = true;
+    }
+    if (cfg.hare_bits && !cfg.hadamard)
+        throw std::invalid_argument("--hare-bits requires --hadamard or --hare-only");
     if ((cfg.coarse_lut || cfg.verify_coarse) && !cfg.two_stage)
         throw std::invalid_argument("coarse options require --two-stage");
     if (cfg.verify_coarse && !cfg.coarse_lut)
@@ -641,6 +659,8 @@ int main(int argc, char** argv) {
                   << "Q8=Schmate INT8 STANDARD (per-dimension calibration, "
                      "both stored and query vectors quantized); "
                      "RaBitQ variants use asymmetric rotated FP32 queries.\n"
+                  << "Focused HARE-only mode=" << (cfg.hare_only ? "enabled" : "disabled")
+                  << " (Q4/Q8 and FP32 controls retained).\n"
                   << "Manual sparse-residual sweep="
                   << (cfg.sweep ? "enabled" : "disabled")
                   << " (default RXP1/HIX always retains 64).\n"
@@ -657,8 +677,10 @@ int main(int argc, char** argv) {
                   << " (same calibrated data/query quantization as Q8).\n";
 
         std::vector<Variant> variants;
-        variants.push_back(Variant{"RaBitQ", std::make_unique<hnswlib::SpaceRaBitQ>(dim, false)});
-        variants.push_back(Variant{"RaBitQEx", std::make_unique<hnswlib::SpaceRaBitQExtended>(dim, false)});
+        if (!cfg.hare_only) {
+            variants.push_back(Variant{"RaBitQ", std::make_unique<hnswlib::SpaceRaBitQ>(dim, false)});
+            variants.push_back(Variant{"RaBitQEx", std::make_unique<hnswlib::SpaceRaBitQExtended>(dim, false)});
+        }
         if (cfg.sweep) {
             // Fixed HIX mode stays at 64; these manual-only controls expose
             // the accuracy/byte tradeoff without changing persisted defaults.
@@ -688,6 +710,7 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument(
                     "--hadamard needs D power of 2; 1024D fvecs works");
             for (unsigned bits : {2u, 3u, 4u, 5u, 6u})
+                if (!cfg.hare_bits || cfg.hare_bits == bits)
                 variants.push_back(Variant{
                     "RaBitQHd" + std::to_string(bits),
                     std::make_unique<hnswlib::SpaceRaBitQDense>(
@@ -706,7 +729,7 @@ int main(int argc, char** argv) {
             dim, hnswlib::StorageType::INT8, hnswlib::QuantMode::INT8,
             hnswlib::OptBinMode::STANDARD)});
 
-        if (!data.synthetic_centers.empty()) {
+        if (!cfg.hare_only && !data.synthetic_centers.empty()) {
             auto& base_codec =
                 static_cast<hnswlib::SpaceRaBitQ&>(*variants.front().space);
             const size_t head = std::min(dim, size_t(10));
