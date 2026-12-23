@@ -9,6 +9,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "hnswlib/hnswlib.h"
@@ -249,6 +250,69 @@ static void check_codec(size_t dim, unsigned bits, bool ip,
     std::remove(file.c_str());
 }
 
+static void check_true_two_stage(bool hadamard) {
+    constexpr size_t D = 32, N = 64, K = 5;
+    hnswlib::SpaceRaBitQDense space(D, false, 5, hadamard);
+    std::vector<std::vector<uint8_t>> codes;
+    codes.reserve(N);
+    for (size_t i = 0; i < N; ++i) {
+        std::vector<float> x(D);
+        for (size_t d = 0; d < D; ++d)
+            x[d] = float(0.7 * std::sin(i * 0.17 + d * 0.33) +
+                         0.25 * std::cos(i * 0.21 - d * 0.16));
+        codes.push_back(encode_data(space, x));
+    }
+    std::vector<float> q(D);
+    for (size_t d = 0; d < D; ++d)
+        q[d] = float(0.6 * std::cos(d * 0.17 + 1.8) +
+                     0.3 * std::sin(d * 0.29 - 0.6));
+    const auto query = encode_query(space, q);
+
+    using Entry = std::pair<float, size_t>;
+    std::vector<Entry> coarse, full;
+    for (size_t i = 0; i < N; ++i) {
+        coarse.emplace_back(
+            space.coarse_query_distance(query.data(), codes[i].data()), i);
+        full.emplace_back(distance(space, query, codes[i]), i);
+    }
+    std::partial_sort(full.begin(), full.begin() + K, full.end());
+
+    for (size_t candidates : {size_t(K), size_t(12), size_t(32), size_t(N)}) {
+        auto shortlisted = coarse;
+        std::partial_sort(shortlisted.begin(),
+                          shortlisted.begin() + candidates, shortlisted.end());
+        std::vector<bool> selected(N, false);
+        for (size_t i = 0; i < candidates; ++i)
+            selected[shortlisted[i].second] = true;
+
+        // Only selected candidates are passed through the refined scorer.
+        for (size_t i = 0; i < candidates; ++i) {
+            const size_t id = shortlisted[i].second;
+            shortlisted[i].first = distance(space, query, codes[id]);
+        }
+        std::partial_sort(shortlisted.begin(), shortlisted.begin() + K,
+                          shortlisted.begin() + candidates);
+        for (size_t i = 0; i < K; ++i) {
+            require(selected[shortlisted[i].second],
+                    "Two-stage returned a vector outside the coarse shortlist");
+            if (candidates == N)
+                require(shortlisted[i] == full[i],
+                    "Two-stage with C=N disagrees with exhaustive full scoring");
+        }
+    }
+
+    // Transform markers distinguish the two research codecs on disk.
+    hnswlib::SpaceRaBitQDense opposite(D, false, 5, !hadamard);
+    const auto other_code = encode_data(opposite, q);
+    bool rejected = false;
+    try {
+        (void)space.coarse_query_distance(query.data(), other_code.data());
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected, "Coarse stage accepted data from another transform");
+}
+
 static void check_zero() {
     const size_t dim = 13;
     std::vector<float> x(dim, 0.0f), q(dim, 1.0f);
@@ -296,6 +360,8 @@ int main() {
             for (unsigned bits : {2u, 3u, 4u, 5u, 6u})
                 for (bool ip : {false, true})
                     check_codec(dim, bits, ip, true);
+        check_true_two_stage(false);
+        check_true_two_stage(true);
         check_zero();
         check_invalid();
         return 0;
