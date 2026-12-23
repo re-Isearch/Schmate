@@ -526,8 +526,8 @@ int main(int argc, char** argv) {
                   << " (research-only; D must be power of 2).\n"
                   << "Sign-only shortlist plus dense rerank="
                   << (cfg.two_stage ? "enabled" : "disabled") << ".\n"
-                  << "Native Schmate Q4 control=
-                  << (cfg.dense ? "enabled" : "disabled")
+                  << "Native Schmate Q4 control="
+                  << ((cfg.dense || cfg.hadamard) ? "enabled" : "disabled")
                   << " (same calibrated data/query quantization as Q8).\n";
 
         std::vector<Variant> variants;
