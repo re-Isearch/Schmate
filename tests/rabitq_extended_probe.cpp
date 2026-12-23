@@ -65,6 +65,8 @@ struct Options {
     bool hadamard = false; // compare opt-in fast seeded Walsh-Hadamard
     bool two_stage = false; // sign-only shortlist + full residual rerank
     std::string base_file, query_file, csv_file;
+    unsigned coarse_lut = 0;
+    bool verify_coarse = false;
 };
 
 struct Matrix {
@@ -108,6 +110,58 @@ struct TwoStageResult {
     size_t coarse_ceiling_correct = 0, final_correct = 0;
     double coarse_scan_s = 0, coarse_select_s = 0, fine_rerank_s = 0;
     std::vector<double> total_ms;
+};
+
+// Probe-only query-local tables for the existing RBD2/RDH2 layout.
+// Double entries preserve the scalar accumulator's precision; grouping
+// changes summation order. No extra quantization or stored-code changes.
+class CoarseLut {
+    unsigned width_;
+    size_t groups_, stride_, sign_bytes_;
+    double query_norm_;
+    std::vector<double> table_;
+    static float read(const uint8_t* p) {
+        float v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+public:
+    CoarseLut(const uint8_t* q, size_t dim, unsigned width)
+        : width_(width), groups_((dim + width - 1) / width),
+          stride_(size_t(1) << width), sign_bytes_((dim + 7) / 8),
+          query_norm_(read(q + 4)), table_(groups_ * stride_) {
+        for (size_t g = 0; g < groups_; ++g) {
+            double values[8] = {};
+            double negative_sum = 0;
+            for (unsigned j = 0; j < width_; ++j) {
+                const size_t d = g * width_ + j;
+                if (d < dim) values[j] = read(q + 8 + d * sizeof(float));
+                negative_sum -= values[j];
+            }
+            double* row = table_.data() + g * stride_;
+            row[0] = negative_sum;
+            for (size_t m = 1; m < stride_; ++m) {
+                const unsigned bit = __builtin_ctz(static_cast<unsigned>(m));
+                row[m] = row[m & (m - 1)] + 2.0 * values[bit];
+            }
+        }
+    }
+    // Probe normalizes vectors and uses L2 only. Records were encoded
+    // by the matching codec in this process, not loaded from disk.
+    float distance(const uint8_t* data) const {
+        const uint8_t* signs = data + 8;
+        double dot = 0;
+        if (width_ == 4) {
+            for (size_t g = 0; g < groups_; ++g)
+                dot += table_[g * 16 + ((signs[g / 2] >> (4 * (g % 2))) & 15u)];
+        } else {
+            for (size_t g = 0; g < groups_; ++g)
+                dot += table_[g * 256 + signs[g]];
+        }
+        const double norm = read(signs + sign_bytes_);
+        const double alpha = read(signs + sign_bytes_ + sizeof(float));
+        return static_cast<float>(norm + query_norm_ - 2.0 * (alpha * dot));
+    }
 };
 
 static double seconds(Clock::time_point a, Clock::time_point b) {
@@ -258,6 +312,13 @@ static Options parse(int argc, char** argv) {
             cfg.dense = true;
         } else if (std::string(argv[i]) == "--hadamard") {
             cfg.hadamard = true;
+        } else if (std::string(argv[i]) == "--coarse-lut") {
+            if (++i == argc) throw std::invalid_argument("--coarse-lut needs 4 or 8");
+            const std::string width = argv[i];
+            if (width != "4" && width != "8") throw std::invalid_argument("--coarse-lut needs 4 or 8");
+            cfg.coarse_lut = width == "4" ? 4 : 8;
+        } else if (std::string(argv[i]) == "--verify-coarse") {
+            cfg.verify_coarse = true;
         } else if (std::string(argv[i]) == "--two-stage") {
             cfg.two_stage = true;
         } else {
@@ -277,6 +338,10 @@ static Options parse(int argc, char** argv) {
     if (!cfg.n || !cfg.nq || !cfg.k || cfg.k > cfg.pool ||
         cfg.pool > cfg.n || cfg.n > std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("require 1<=k<=pool<=N<=2^32-1 and Q>=1");
+    if ((cfg.coarse_lut || cfg.verify_coarse) && !cfg.two_stage)
+        throw std::invalid_argument("coarse options require --two-stage");
+    if (cfg.verify_coarse && !cfg.coarse_lut)
+        throw std::invalid_argument("--verify-coarse requires --coarse-lut");
     if (cfg.two_stage && !cfg.dense && !cfg.hadamard)
         throw std::invalid_argument("--two-stage requires --dense or --hadamard");
     return cfg;
@@ -383,9 +448,13 @@ static void scan(const Options& cfg, const Dataset& data,
                     const size_t vid = static_cast<size_t>(&v - variants.data());
                     std::vector<Entry> coarse(n);
                     const auto coarse_start = Clock::now();
+                    std::unique_ptr<CoarseLut> lut;
+                    if (cfg.coarse_lut)
+                        lut.reset(new CoarseLut(encoded_query, dim, cfg.coarse_lut));
                     for (size_t i = 0; i < n; ++i) {
-                        const float value = dense->coarse_query_distance(
-                            encoded_query, v.codes.data() + i * v.data_width);
+                        const auto* code = v.codes.data() + i * v.data_width;
+                        const float value = lut ? lut->distance(code)
+                            : dense->coarse_query_distance(encoded_query, code);
                         if (!std::isfinite(value))
                             throw std::runtime_error(v.name +
                                 " returned nonfinite coarse distance");
@@ -393,6 +462,16 @@ static void scan(const Options& cfg, const Dataset& data,
                     }
                     const double coarse_elapsed =
                         seconds(coarse_start, Clock::now());
+                    if (cfg.verify_coarse) {
+                        for (size_t i = 0; i < n; ++i) {
+                            const float ref = dense->coarse_query_distance(
+                                encoded_query, v.codes.data() + i * v.data_width);
+                            if (!std::isfinite(ref) ||
+                                std::abs(double(ref) - coarse[i].first) >
+                                    1e-6 * (1.0 + std::abs(double(ref))))
+                                throw std::runtime_error(v.name + " LUT coarse score disagrees with scalar");
+                        }
+                    }
 
                     for (TwoStageResult& t : two_stage) {
                         if (t.variant_index != vid) continue;
@@ -498,7 +577,7 @@ static void append_two_stage_csv(const Options& cfg, const Dataset& data,
                                  const std::vector<Variant>& variants,
                                  const std::vector<TwoStageResult>& stages) {
     if (cfg.csv_file.empty() || stages.empty()) return;
-    const std::string file = cfg.csv_file + ".two_stage.csv";
+    const std::string file = cfg.csv_file + (cfg.coarse_lut ? ".lut" + std::to_string(cfg.coarse_lut) : "") + ".two_stage.csv";
     std::ifstream probe(file, std::ios::binary | std::ios::ate);
     const bool header = !probe || probe.tellg() == std::streampos(0);
     std::ofstream out(file, std::ios::app);
@@ -736,7 +815,13 @@ int main(int argc, char** argv) {
         }
         if (!two_stage.empty()) {
             const double denom = double(cfg.k) * data.queries.count;
-            std::cout << "\nTRUE TWO-STAGE: scan all N with sign only; select"
+            std::cout << "
+Coarse kernel: " << (cfg.coarse_lut ? "LUT" + std::to_string(cfg.coarse_lut) : "scalar")
+                      << (cfg.verify_coarse ? " (scalar score verification enabled)" : "")
+                      << "; table preparation included in coarse time.\
+"
+                      << "\
+TRUE TWO-STAGE: scan all N with sign only; select"
                          " coarse top C; fully score only C; return top-k.\n"
                       << "Timing includes coarse scan, shortlist selection,"
                          " and C-code reranking, but excludes query encoding.\n"
