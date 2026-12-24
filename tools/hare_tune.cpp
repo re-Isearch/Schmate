@@ -169,6 +169,21 @@ static void load(std::istream& in, Layout layout, Study& study) {
     }
     if (!rows) throw std::runtime_error("CSV contains no measurements");
 }
+enum class Objective { Mean, P95, Payload, Recall };
+static const char* objective_name(Objective o) {
+    switch(o) {
+        case Objective::Mean: return "mean";
+        case Objective::P95: return "p95";
+        case Objective::Payload: return "payload";
+        case Objective::Recall: return "recall";
+    }
+    throw std::invalid_argument("invalid objective");
+}
+static Objective parse_objective(const std::string& s) {
+    for(auto o:{Objective::Mean,Objective::P95,Objective::Payload,Objective::Recall})
+        if(s==objective_name(o)) return o;
+    throw std::invalid_argument("--objective expects mean, p95, payload or recall");
+}
 struct Constraints {
     double recall=0, mean=std::numeric_limits<double>::infinity(),
            p95=std::numeric_limits<double>::infinity(), mib=std::numeric_limits<double>::infinity();
@@ -183,18 +198,81 @@ static bool dominates(const Point& a,const Point& b) {
         && (a.recall>b.recall || a.bytes<b.bytes || a.mean()<b.mean()
             || a.worst_p95<b.worst_p95);
 }
-static std::vector<const Point*> frontier(const Study& s,const Constraints& c) {
+static std::vector<const Point*> frontier(const Study& s,const Constraints& c, Objective objective=Objective::Mean) {
     std::vector<const Point*> all, result;
     for (const auto& entry:s.points)
         if (feasible(entry.second,s.n,c)) all.push_back(&entry.second);
     for (const auto* p:all)
         if (std::none_of(all.begin(),all.end(),[&](const Point* a){return dominates(*a,*p);}))
             result.push_back(p);
-    std::sort(result.begin(),result.end(),[](const Point* a,const Point* b) {
+    std::sort(result.begin(),result.end(),[objective](const Point* a,const Point* b) {
+        switch(objective) {
+            case Objective::Mean: break;
+            case Objective::P95:
+                if(a->worst_p95!=b->worst_p95) return a->worst_p95<b->worst_p95;
+                break;
+            case Objective::Payload:
+                if(a->bytes!=b->bytes) return a->bytes<b->bytes;
+                break;
+            case Objective::Recall:
+                if(a->recall!=b->recall) return a->recall>b->recall;
+                break;
+        }
         return std::tuple(a->mean(),a->worst_p95,a->bytes,-a->recall,a->name(),a->config.candidates)
              < std::tuple(b->mean(),b->worst_p95,b->bytes,-b->recall,b->name(),b->config.candidates);
     });
     return result;
+}
+// JSON uses names, not enum ordinals or an on-disk codec ABI.
+static void json_string(std::ostream& out,const std::string& s) {
+    const char* hex="0123456789abcdef";
+    out<<'"';
+    for(unsigned char c:s) {
+        if(c=='"' || c=='\\') out<<'\\'<<char(c);
+        else if(c<32) out<<"\\u00"<<hex[c>>4]<<hex[c&15];
+        else out<<char(c);
+    }
+    out<<'"';
+}
+static void json_number(std::ostream& out,double n) {
+    if(std::isfinite(n)) out<<n; else out<<"null";
+}
+static void export_selection(std::ostream& out,const Study& s,const Constraints& c,
+                             Objective objective,const Point* p,
+                             const std::vector<std::string>& files) {
+    out<<std::setprecision(17)
+       <<"{\n  \"schema_version\": 1,\n  \"status\": \""<<(p?"selected":"infeasible")
+       <<"\",\n  \"objective\": \""<<objective_name(objective)<<"\",\n  \"study\": {\"N\": "<<s.n
+       <<", \"Q\": "<<s.q<<", \"D\": "<<s.dim<<", \"k\": "<<s.k
+       <<", \"dataset\": ";
+    json_string(out,s.identity.at(0));
+    out<<", \"base_file\": "; json_string(out,s.identity.at(1));
+    out<<", \"query_file\": "; json_string(out,s.identity.at(2));
+    out<<", \"metric\": \"L2\", \"normalized\": true},\n"
+       <<"  \"constraints\": {\"min_recall\": "<<c.recall<<", \"max_mean_ms\": ";
+    json_number(out,c.mean);
+    out<<", \"max_search_p95_ms\": "; json_number(out,c.p95);
+    out<<", \"max_payload_mib\": "; json_number(out,c.mib);
+    out<<"},\n  \"inputs\": [";
+    for(size_t i=0;i<files.size();++i) { if(i) out<<", "; json_string(out,files[i]); }
+    out<<"],\n  \"selection\": ";
+    if(!p) out<<"null";
+    else {
+        const auto& cfg=p->config;
+        out<<"{\n    \"residual_bits\": "<<static_cast<unsigned>(cfg.residual)
+           <<", \"layout\": \""<<hare_layout_name(cfg.layout)
+           <<"\", \"kernel\": \""<<hare_kernel_name(cfg.kernel)
+           <<"\", \"precision\": \""<<(cfg.precision==HarePrecision::FP64?"FP64":"FP32")
+           <<"\", \"search\": \"two-stage\", \"native_storage\": true"
+           <<", \"rotation_seed\": "<<cfg.seed<<", \"candidates\": "<<cfg.candidates
+           <<",\n    \"measurements\": {\"runs\": "<<p->runs<<", \"min_recall\": "<<p->recall
+           <<", \"mean_ms_including_query_encoding\": "<<p->mean()
+           <<", \"worst_search_p95_ms\": "<<p->worst_p95
+           <<", \"payload_bytes_per_vector\": "<<p->bytes
+           <<", \"payload_mib\": "<<double(p->bytes)*s.n/1048576<<"}\n  }";
+    }
+    out<<",\n  \"held_out_validated\": false,\n  \"hardware_revision_verified\": false\n}\n";
+    if(!out) throw std::runtime_error("JSON export failed");
 }
 static void check(bool ok,const char* why) { if (!ok) throw std::runtime_error(why); }
 static void self_test() {
@@ -217,19 +295,41 @@ static void self_test() {
     Constraints c; c.recall=.98;
     f=frontier(s,c); check(f.size()==1 && f[0]->bytes==920,"recall filtering");
     c.mib=.08; check(frontier(s,c).empty(),"infeasible memory budget");
+    f=frontier(s,Constraints{},Objective::Recall);
+    check(f.front()->bytes==920,"recall objective");
+    f=frontier(s,Constraints{},Objective::Payload);
+    check(f.front()->bytes==792,"payload objective");
+    // Make a slower point with better tail latency to exercise p95 ordering.
+    for(auto& entry:s.points) if(entry.second.bytes==920) entry.second.worst_p95=2;
+    f=frontier(s,Constraints{},Objective::P95);
+    check(f.front()->bytes==920,"p95 objective");
+    std::ostringstream json;
+    export_selection(json,s,Constraints{},Objective::P95,f.front(),{"a\"b.csv"});
+    check(json.str().find("\"residual_bits\": 6")!=std::string::npos
+        && json.str().find("a\\\"b.csv")!=std::string::npos
+        && json.str().find("\"max_mean_ms\": null")!=std::string::npos,"JSON selection");
+    std::ostringstream empty;
+    export_selection(empty,s,c,Objective::Mean,nullptr,{});
+    check(empty.str().find("\"selection\": null")!=std::string::npos,"JSON infeasible");
     std::cout<<"HARE-Tune selection self-test passed\n";
 }
 int main(int argc,char** argv) {
     try {
         Constraints c; Study study; std::vector<std::string> files;
+        Objective objective=Objective::Mean;
+        std::string json_path;
         if (argc==2 && std::string(argv[1])=="--self-test") { self_test(); return 0; }
         for (int i=1;i<argc;++i) {
             const std::string arg=argv[i];
             if (arg=="--help") {
-                std::cout<<"hare_tune [--min-recall fraction] [--max-mean-ms ms] [--max-p95-ms ms] [--max-payload-mib MiB] native.two_stage.csv ...\n";
+                std::cout<<"hare_tune [--min-recall fraction] [--max-mean-ms ms] [--max-p95-ms ms] [--max-payload-mib MiB] [--objective mean|p95|payload|recall] [--json path] native.two_stage.csv ...\n";
                 return 0;
             }
-            if (arg=="--min-recall" || arg=="--max-mean-ms" || arg=="--max-p95-ms" || arg=="--max-payload-mib") {
+            if(arg=="--objective" || arg=="--json") {
+                if(++i==argc) throw std::invalid_argument("missing value for "+arg);
+                if(arg=="--objective") objective=parse_objective(argv[i]);
+                else { json_path=argv[i]; if(json_path.empty()) throw std::invalid_argument("empty JSON path"); }
+            } else if (arg=="--min-recall" || arg=="--max-mean-ms" || arg=="--max-p95-ms" || arg=="--max-payload-mib") {
                 if (++i==argc) throw std::invalid_argument("missing value for "+arg);
                 const double v=number(argv[i]);
                 if (arg=="--min-recall") { if(v>1) throw std::invalid_argument("recall is a fraction in [0,1]"); c.recall=v; }
@@ -248,21 +348,31 @@ int main(int argc,char** argv) {
             if(!in) throw std::runtime_error("cannot open "+file);
             load(in,layout_from_filename(file),study);
         }
-        auto f=frontier(study,c);
+        auto f=frontier(study,c,objective);
+        if(!json_path.empty()) {
+            // Refuse existing files rather than accidentally overwrite raw inputs.
+            std::ifstream existing(json_path);
+            if(existing.good()) throw std::runtime_error("JSON output already exists: "+json_path);
+            std::ofstream out(json_path);
+            if(!out) throw std::runtime_error("cannot open JSON output: "+json_path);
+            export_selection(out,study,c,objective,f.empty()?nullptr:f.front(),files);
+            out.close();
+            if(!out) throw std::runtime_error("cannot close JSON output");
+        }
         std::cout<<"HARE-Tune: N="<<study.n<<" Q="<<study.q<<" D="<<study.dim<<" k="<<study.k
                  <<"; "<<study.points.size()<<" measured operating points\n"
                  <<"Repeated rows: minimum recall, mean of run means incl. query encoding, maximum search-only p95.\n"
                  <<"Payload only; excludes scratch, rotation state, graph, RSS. Same-machine inputs required; CSV cannot verify hardware or revision.\n";
         if(f.empty()) { std::cout<<"No measured configuration satisfies constraints.\n"; return 2; }
         std::cout<<std::fixed<<std::setprecision(5)
-                 <<"Pareto frontier (fastest qualifying mean first):\n"
+                 <<"Pareto frontier (objective="<<objective_name(objective)<<"):\n"
                  <<"configuration,candidates,runs,min_recall,mean_ms,worst_search_p95_ms,payload_MiB\n";
         for(const auto* p:f)
             std::cout<<p->name()<<','<<p->config.candidates<<','<<p->runs<<','<<p->recall<<','
                      <<p->mean()<<','<<p->worst_p95<<','<<double(p->bytes)*study.n/1048576<<'\n';
         const auto& p=*f.front();
         std::cout<<"Selected: "<<p.name()<<" C="<<p.config.candidates
-                 <<" (fastest measured feasible mean; validate on held-out queries)\n"
+                 <<" (objective="<<objective_name(objective)<<"; validate on held-out queries)\n"
                  <<"Probe options: --hare-only --hare-bits "<<static_cast<unsigned>(p.config.residual)
                  <<" --native-split --coarse-lut "<<hare_lut_width(p.config.kernel);
         if(hare_unroll(p.config.kernel)!=1) std::cout<<" --coarse-unroll "<<hare_unroll(p.config.kernel);
