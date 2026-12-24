@@ -5,7 +5,7 @@
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
 //                           [--base-seed 1337] [--sweep] [--dense]
-//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--csv results.csv]
+//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv results.csv]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -76,6 +76,7 @@ struct Options {
     bool coarse_transpose = false;
     bool verify_coarse = false;
     bool coarse_split = false;
+    bool native_split = false;
     hnswlib::HareConfig hare_config() const {
         using namespace hnswlib;
         HareConfig c;
@@ -133,6 +134,7 @@ struct Variant {
     std::vector<uint8_t> coarse_codes;
     size_t coarse_width = 0;
     double coarse_copy_s = 0;
+    bool native_split = false;
 };
 
 // One row for a real two-stage codec pipeline:
@@ -447,6 +449,9 @@ static Options parse(int argc, char** argv) {
             cfg.coarse_unroll = static_cast<unsigned>(u[0] - '0');
         } else if (std::string(argv[i]) == "--coarse-lut-f32") {
             cfg.coarse_lut_f32 = true;
+        } else if (std::string(argv[i]) == "--native-split") {
+            cfg.native_split = true;
+            cfg.coarse_split = true;
         } else if (std::string(argv[i]) == "--coarse-split") {
             cfg.coarse_split = true;
         } else if (std::string(argv[i]) == "--verify-coarse") {
@@ -458,7 +463,7 @@ static Options parse(int argc, char** argv) {
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--csv output.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv output.csv]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -478,6 +483,8 @@ static Options parse(int argc, char** argv) {
     }
     if (cfg.hare_bits && !cfg.hadamard)
         throw std::invalid_argument("--hare-bits requires --hadamard or --hare-only");
+    if (cfg.native_split && (!cfg.hare_only || cfg.coarse_transpose))
+        throw std::invalid_argument("--native-split currently requires --hare-only and excludes --coarse-transpose");
     if (cfg.coarse_transpose && (!cfg.coarse_split || cfg.coarse_block == 1))
         throw std::invalid_argument("--coarse-transpose requires --coarse-split and --coarse-block 4, 8 or 16");
     if (cfg.coarse_block != 1 && (cfg.coarse_lut != 8 || cfg.coarse_unroll != 1))
@@ -497,18 +504,33 @@ static Options parse(int argc, char** argv) {
     return cfg;
 }
 
-static void encode(Variant& v, const Dataset& data) {
+static void encode(Variant& v, const Dataset& data, const Options& cfg) {
     v.data_width = v.space->get_data_size();
     v.query_width = v.space->get_query_data_size();
     if (!v.data_width || !v.query_width ||
         data.base.count > std::numeric_limits<size_t>::max() / v.data_width ||
         data.queries.count > std::numeric_limits<size_t>::max() / v.query_width)
         throw std::length_error("codec payload size overflows");
-    v.codes.resize(data.base.count * v.data_width);
+    const auto* dense = dynamic_cast<const hnswlib::SpaceRaBitQDense*>(v.space.get());
+    v.native_split = cfg.native_split && dense;
+    if (v.native_split) v.coarse_width = dense->coarse_data_size();
+    const size_t suffix = v.data_width - v.coarse_width;
+    v.codes.resize(data.base.count * suffix);
+    if (v.native_split) v.coarse_codes.resize(data.base.count * v.coarse_width);
     v.queries.resize(data.queries.count * v.query_width);
 
     auto start = Clock::now();
-    for (size_t i = 0; i < data.base.count; ++i)
+    if (v.native_split) {
+        // One temporary record, never an interleaved corpus allocation.
+        std::vector<uint8_t> record(v.data_width);
+        for (size_t i = 0; i < data.base.count; ++i) {
+            v.space->quantize(data.base.row(i), record.data());
+            std::memcpy(v.coarse_codes.data() + i * v.coarse_width,
+                        record.data(), v.coarse_width);
+            std::memcpy(v.codes.data() + i * suffix,
+                        record.data() + v.coarse_width, suffix);
+        }
+    } else for (size_t i = 0; i < data.base.count; ++i)
         v.space->quantize(data.base.row(i),
                           v.codes.data() + i * v.data_width);
     v.result.encode_data_s = seconds(start, Clock::now());
@@ -593,11 +615,19 @@ static void scan(const Options& cfg, const Dataset& data,
                 v.queries.data() + q * v.query_width;
             const auto fn = v.space->get_dist_func();
             void* const parameter = v.space->get_dist_func_param();
+            const auto* split_codec = v.native_split
+                ? static_cast<const hnswlib::SpaceRaBitQDense*>(v.space.get()) : nullptr;
+            const size_t suffix = v.data_width - v.coarse_width;
+            const auto refine = [&](size_t i) {
+                return split_codec ? split_codec->split_query_distance(
+                    encoded_query, v.coarse_codes.data() + i * v.coarse_width,
+                    v.codes.data() + i * suffix)
+                    : fn(encoded_query, v.codes.data() + i * v.data_width, parameter);
+            };
 
             start = Clock::now();
             for (size_t i = 0; i < n; ++i) {
-                const float approximate = fn(encoded_query,
-                    v.codes.data() + i * v.data_width, parameter);
+                const float approximate = refine(i);
                 if (!std::isfinite(approximate))
                     throw std::runtime_error(v.name + " returned nonfinite distance");
                 ranked[i] = Entry{approximate, i};
@@ -664,7 +694,8 @@ static void scan(const Options& cfg, const Dataset& data,
                     if (cfg.verify_coarse) {
                         for (size_t i = 0; i < n; ++i) {
                             const float ref = dense->coarse_query_distance(
-                                encoded_query, v.codes.data() + i * v.data_width);
+                                encoded_query, v.native_split ? v.coarse_codes.data() + i * v.coarse_width
+                                    : v.codes.data() + i * v.data_width);
                             if (!std::isfinite(ref) ||
                                 std::abs(double(ref) - coarse[i].first) >
                                     1e-6 * (1.0 + std::abs(double(ref))))
@@ -688,9 +719,7 @@ static void scan(const Options& cfg, const Dataset& data,
                         const auto rerank_start = Clock::now();
                         for (size_t j = 0; j < t.candidates; ++j) {
                             const size_t corpus_id = shortlist[j].second;
-                            const float refined = fn(encoded_query,
-                                v.codes.data() + corpus_id * v.data_width,
-                                parameter);
+                            const float refined = refine(corpus_id);
                             if (!std::isfinite(refined))
                                 throw std::runtime_error(v.name +
                                     " returned nonfinite refined distance");
@@ -776,7 +805,7 @@ static void append_two_stage_csv(const Options& cfg, const Dataset& data,
                                  const std::vector<Variant>& variants,
                                  const std::vector<TwoStageResult>& stages) {
     if (cfg.csv_file.empty() || stages.empty()) return;
-    const std::string file = cfg.csv_file + (cfg.coarse_lut ? ".lut" + std::to_string(cfg.coarse_lut) : "") + (cfg.coarse_block != 1 ? ".b" + std::to_string(cfg.coarse_block) : "") + (cfg.coarse_unroll != 1 ? ".u" + std::to_string(cfg.coarse_unroll) : "") + (cfg.coarse_lut_f32 ? ".f32" : "") + (cfg.coarse_split ? ".split" : "") + (cfg.coarse_transpose ? ".transpose" : "") + ".two_stage.csv";
+    const std::string file = cfg.csv_file + (cfg.coarse_lut ? ".lut" + std::to_string(cfg.coarse_lut) : "") + (cfg.coarse_block != 1 ? ".b" + std::to_string(cfg.coarse_block) : "") + (cfg.coarse_unroll != 1 ? ".u" + std::to_string(cfg.coarse_unroll) : "") + (cfg.coarse_lut_f32 ? ".f32" : "") + (cfg.coarse_split ? ".split" : "") + (cfg.coarse_transpose ? ".transpose" : "") + (cfg.native_split ? ".native" : "") + ".two_stage.csv";
     std::ifstream probe(file, std::ios::binary | std::ios::ate);
     const bool header = !probe || probe.tellg() == std::streampos(0);
     std::ofstream out(file, std::ios::app);
@@ -945,8 +974,8 @@ int main(int argc, char** argv) {
         training.shrink_to_fit();
 
         for (Variant& v : variants) {
-            encode(v, data);
-            if (cfg.coarse_split) prepare_coarse_copy(v, data, cfg);
+            encode(v, data, cfg);
+            if (cfg.coarse_split && !v.native_split) prepare_coarse_copy(v, data, cfg);
             std::cout << v.name << ": data=" << v.data_width
                       << " B/vector, query=" << v.query_width
                       << " B/query, corpus payload MiB="
@@ -957,7 +986,11 @@ int main(int argc, char** argv) {
                 std::cout << " transform=" << (d->is_hadamard() ? "Hadamard" : "matrix")
                           << " matrix_bytes=" << d->rotation_matrix_bytes()
                           << " sign_cache_bytes=" << d->cached_rotation_sign_bytes();
-            if (v.coarse_width)
+            if (v.native_split)
+                std::cout << " native_coarse_bytes=" << v.coarse_codes.size()
+                          << " native_residual_bytes=" << v.codes.size()
+                          << " actual_payload_bytes=" << v.coarse_codes.size() + v.codes.size();
+            else if (v.coarse_width)
                 std::cout << " coarse_copy_stride=" << v.coarse_width
                           << " coarse_copy_bytes=" << v.coarse_codes.size()
                           << " coarse_copy_s=" << v.coarse_copy_s;
@@ -1030,7 +1063,7 @@ int main(int argc, char** argv) {
                       << (cfg.coarse_block != 1 ? "-B" + std::to_string(cfg.coarse_block) : "")
                       << (cfg.coarse_lut ? " (FP64 accumulation)" : "")
                       << (cfg.verify_coarse ? " (scalar score verification enabled)" : "")
-                      << "; layout=" << (cfg.coarse_transpose ? "transposed duplicate coarse blocks" : cfg.coarse_split ? "contiguous duplicate coarse prefix" : "interleaved")
+                      << "; layout=" << (cfg.native_split ? "native split (no duplicate)" : cfg.coarse_transpose ? "transposed duplicate coarse blocks" : cfg.coarse_split ? "contiguous duplicate coarse prefix" : "interleaved")
                       << "; config=" << hnswlib::hare_kernel_name(cfg.hare_config().kernel)
                       << "/" << hnswlib::hare_layout_name(cfg.hare_config().layout)
                       << "; table preparation included in coarse time.\n"
