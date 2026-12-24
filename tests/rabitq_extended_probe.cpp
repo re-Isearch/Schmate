@@ -49,6 +49,7 @@
 
 #include "hnswlib/hnswlib.h"
 #include "hnswlib/space_rabitq_dense.h"
+#include "hnswlib/hare_config.h"
 
 using Clock = std::chrono::steady_clock;
 using Space = hnswlib::SpaceInterface<float>;
@@ -75,6 +76,26 @@ struct Options {
     bool coarse_transpose = false;
     bool verify_coarse = false;
     bool coarse_split = false;
+    hnswlib::HareConfig hare_config() const {
+        using namespace hnswlib;
+        HareConfig c;
+        c.residual = static_cast<HareResidual>(hare_bits ? hare_bits : 5);
+        c.layout = !coarse_split ? HareLayout::Interleaved :
+            !coarse_transpose ? HareLayout::Split :
+            coarse_block == 4 ? HareLayout::Transposed4 :
+            coarse_block == 8 ? HareLayout::Transposed8 : HareLayout::Transposed16;
+        c.kernel = !coarse_lut ? HareKernel::Scalar :
+            coarse_lut == 4 ? HareKernel::LUT4 :
+            coarse_block == 4 ? HareKernel::LUT8_B4 :
+            coarse_block == 8 ? HareKernel::LUT8_B8 :
+            coarse_block == 16 ? HareKernel::LUT8_B16 :
+            coarse_unroll == 4 ? HareKernel::LUT8_U4 :
+            coarse_unroll == 8 ? HareKernel::LUT8_U8 : HareKernel::LUT8;
+        c.precision = coarse_lut_f32 ? HarePrecision::FP32 : HarePrecision::FP64;
+        c.search = two_stage ? HareSearch::TwoStage : HareSearch::Exhaustive;
+        c.candidates = pool;
+        return c;
+    }
 };
 
 struct Matrix {
@@ -471,6 +492,8 @@ static Options parse(int argc, char** argv) {
         throw std::invalid_argument("--verify-coarse requires --coarse-lut or --coarse-split");
     if (cfg.two_stage && !cfg.dense && !cfg.hadamard)
         throw std::invalid_argument("--two-stage requires --dense or --hadamard");
+    if (cfg.hadamard)
+        hnswlib::validate_hare_config(cfg.hare_config(), 0, cfg.n, cfg.k);
     return cfg;
 }
 
@@ -1008,6 +1031,8 @@ int main(int argc, char** argv) {
                       << (cfg.coarse_lut ? " (FP64 accumulation)" : "")
                       << (cfg.verify_coarse ? " (scalar score verification enabled)" : "")
                       << "; layout=" << (cfg.coarse_transpose ? "transposed duplicate coarse blocks" : cfg.coarse_split ? "contiguous duplicate coarse prefix" : "interleaved")
+                      << "; config=" << hnswlib::hare_kernel_name(cfg.hare_config().kernel)
+                      << "/" << hnswlib::hare_layout_name(cfg.hare_config().layout)
                       << "; table preparation included in coarse time.\n"
                       << "\nTRUE TWO-STAGE: scan all N with sign only; select"
                          " coarse top C; fully score only C; return top-k.\n"
