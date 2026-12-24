@@ -176,7 +176,7 @@ Selected R6 T4 C100; earlier single-run mean including encoding 4.30700 ms (diff
 
 ### Frozen held-out evaluation
 
-`tools/hare_eval.py` ([eb3314c](https://github.com/re-Isearch/Schmate/commit/eb3314c5bdf0d58c76d24d66d025077460ef63b9)) checks the completed tuning study, original base/query/probe fingerprints and agreement between KV and optional report. It freezes the selected parameters, uses the next unused records of the original query file or a separate query source, rejects exact normalized duplicates against the tuning prefix and within evaluation, and measures only the selected C for acceptance. The probe still emits diagnostic sweep rows; do not use them to reselect on held-out data. Exact normalized duplicate checks use double precision, not a semantic/near-duplicate detector. The unused records must genuinely have been unseen in prior tuning; the program cannot establish that historical fact. No held-out measurements have yet been reported.
+`tools/hare_eval.py` ([eb3314c](https://github.com/re-Isearch/Schmate/commit/eb3314c5bdf0d58c76d24d66d025077460ef63b9)) checks the completed tuning study, original base/query/probe fingerprints and agreement between KV and optional report. It freezes the selected parameters, uses the next unused records of the original query file or a separate query source, rejects exact normalized duplicates against the tuning prefix and within evaluation, and measures only the selected C for acceptance. The probe still emits diagnostic sweep rows; do not use them to reselect on held-out data. Exact normalized duplicate checks use double precision, not a semantic/near-duplicate detector. The unused records must genuinely have been unseen in prior tuning; the program cannot establish that historical fact. The first additional-query evaluation is recorded below.
 
 From build/:
 
@@ -186,3 +186,22 @@ python3 ../tools/hare_eval.py --study bench/hare-auto-100k \
 ```
 
 If the query source has fewer than 100 records, supply a separate genuinely unseen fvecs file with `--query`. Exit 0 means measured constraints passed; exit 2 means measured constraints failed; exit 1 indicates an execution/input error. Do not silently relax the threshold or tune again on the evaluation set.
+
+
+### Additional-query evaluation: frozen R6 T4 C100 (2026-12-24)
+
+The original source `shakespeare-passages.txt` has 107776 lines. Original corpus and tuning fvecs contain exactly 100000 and 50 records respectively (1024 dimensions). The operator identified the original model as `bge-large-en-v1.5-q8_0.gguf` (358235712 bytes) and the exporter as likely `schmate_fvecs`. Historical command, partitioning and prefix settings could not be recovered. The new export used the last 2000 nonblank lines, the same identified model, default automatic role prefixes and L2 normalization in the native exporter. A byte-identical record filter against the original base, tuning and candidate records retained 1995 candidates and rejected 5; the first 500 eligible records were selected before evaluation. The evaluation driver additionally checked exact normalized query overlap with tuning.
+
+Operator-supplied console result, same base/probe fingerprints checked by the driver, three repetitions, original minimum recall .98:
+
+| Metric | Tuning (50 queries) | Additional evaluation (500 queries) |
+|---|---:|---:|
+| Minimum recall@10 | .982 | .9764 |
+| Mean including query encoding (ms) | 4.32104 | 4.2692481473 |
+| Worst run search-only p95 (ms) | 4.65283 | 4.472917 |
+| Payload MiB | 87.73804 | 87.738037109375 |
+| Constraint outcome | selected | failed_constraints |
+
+The frozen point missed the recall requirement by .0036 (0.36 percentage points), equivalent to 18 of 5000 reference neighbor positions in the minimum-recall run. Mean and p95 were lower, not evidence of a controlled speed improvement. Repetitions reuse the same queries and are not independent recall samples. No threshold relaxation or reselection was performed. Raw evaluation CSVs and full report were not independently inspected.
+
+Because historical text partitioning and role prefixes are unknown, exact vector filtering does not guarantee text-level or semantic independence from the corpus or earlier queries. Describe this as additional-query evaluation with duplicate filtering, not fully provenance-verified held-out validation. The result nevertheless demonstrates that the tuning-set observed recall did not transfer to this larger query sample at the required threshold. Keep the failed result; any further tuning using these queries makes them development data and requires a fresh evaluation set for subsequent acceptance.
