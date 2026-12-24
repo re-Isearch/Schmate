@@ -5,7 +5,7 @@
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
 //                           [--base-seed 1337] [--sweep] [--dense]
-//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--verify-coarse] [--csv results.csv]
+//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--verify-coarse] [--coarse-split] [--csv results.csv]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -70,6 +70,7 @@ struct Options {
     unsigned hare_bits = 0; // 0 selects all residual depths
     unsigned coarse_lut = 0;
     bool verify_coarse = false;
+    bool coarse_split = false;
 };
 
 struct Matrix {
@@ -103,6 +104,10 @@ struct Variant {
     size_t data_width = 0, query_width = 0;
     std::vector<uint8_t> codes, queries;
     Results result;
+    // Experimental duplicate prefix array, not a new storage format.
+    std::vector<uint8_t> coarse_codes;
+    size_t coarse_width = 0;
+    double coarse_copy_s = 0;
 };
 
 // One row for a real two-stage codec pipeline:
@@ -328,6 +333,8 @@ static Options parse(int argc, char** argv) {
             const std::string width = argv[i];
             if (width != "4" && width != "8") throw std::invalid_argument("--coarse-lut needs 4 or 8");
             cfg.coarse_lut = width == "4" ? 4 : 8;
+        } else if (std::string(argv[i]) == "--coarse-split") {
+            cfg.coarse_split = true;
         } else if (std::string(argv[i]) == "--verify-coarse") {
             cfg.verify_coarse = true;
         } else if (std::string(argv[i]) == "--two-stage") {
@@ -337,7 +344,7 @@ static Options parse(int argc, char** argv) {
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--verify-coarse] [--csv output.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--verify-coarse] [--coarse-split] [--csv output.csv]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -357,10 +364,10 @@ static Options parse(int argc, char** argv) {
     }
     if (cfg.hare_bits && !cfg.hadamard)
         throw std::invalid_argument("--hare-bits requires --hadamard or --hare-only");
-    if ((cfg.coarse_lut || cfg.verify_coarse) && !cfg.two_stage)
+    if ((cfg.coarse_lut || cfg.verify_coarse || cfg.coarse_split) && !cfg.two_stage)
         throw std::invalid_argument("coarse options require --two-stage");
-    if (cfg.verify_coarse && !cfg.coarse_lut)
-        throw std::invalid_argument("--verify-coarse requires --coarse-lut");
+    if (cfg.verify_coarse && !cfg.coarse_lut && !cfg.coarse_split)
+        throw std::invalid_argument("--verify-coarse requires --coarse-lut or --coarse-split");
     if (cfg.two_stage && !cfg.dense && !cfg.hadamard)
         throw std::invalid_argument("--two-stage requires --dense or --hadamard");
     return cfg;
@@ -387,6 +394,24 @@ static void encode(Variant& v, const Dataset& data) {
         v.space->quantize_query(data.queries.row(q),
                                 v.queries.data() + q * v.query_width);
     v.result.encode_query_s = seconds(start, Clock::now());
+}
+
+// Copy exactly the dense record marker, embedded RBQ1 marker, signs,
+// norm and original alpha. Stage 2 still uses the original full record.
+// This deliberately isolates stride/locality without a persistence change.
+static void prepare_coarse_copy(Variant& v, const Dataset& data) {
+    if (!dynamic_cast<hnswlib::SpaceRaBitQDense*>(v.space.get())) return;
+    const size_t width = 4 * sizeof(uint32_t) + (data.base.dim + 7) / 8;
+    if (width > v.data_width ||
+        data.base.count > std::numeric_limits<size_t>::max() / width)
+        throw std::length_error("coarse prefix size overflows");
+    const auto start = Clock::now();
+    v.coarse_width = width;
+    v.coarse_codes.resize(data.base.count * width);
+    for (size_t i = 0; i < data.base.count; ++i)
+        std::memcpy(v.coarse_codes.data() + i * width,
+                    v.codes.data() + i * v.data_width, width);
+    v.coarse_copy_s = seconds(start, Clock::now());
 }
 
 static void scan(const Options& cfg, const Dataset& data,
@@ -470,8 +495,10 @@ static void scan(const Options& cfg, const Dataset& data,
                     std::unique_ptr<CoarseLut> lut;
                     if (cfg.coarse_lut)
                         lut.reset(new CoarseLut(encoded_query, dim, cfg.coarse_lut));
+                    const auto* coarse_base = cfg.coarse_split ? v.coarse_codes.data() : v.codes.data();
+                    const size_t coarse_stride = cfg.coarse_split ? v.coarse_width : v.data_width;
                     for (size_t i = 0; i < n; ++i) {
-                        const auto* code = v.codes.data() + i * v.data_width;
+                        const auto* code = coarse_base + i * coarse_stride;
                         const float value = lut ? lut->distance(code)
                             : dense->coarse_query_distance(encoded_query, code);
                         if (!std::isfinite(value))
@@ -488,7 +515,7 @@ static void scan(const Options& cfg, const Dataset& data,
                             if (!std::isfinite(ref) ||
                                 std::abs(double(ref) - coarse[i].first) >
                                     1e-6 * (1.0 + std::abs(double(ref))))
-                                throw std::runtime_error(v.name + " LUT coarse score disagrees with scalar");
+                                throw std::runtime_error(v.name + " coarse score disagrees with interleaved scalar");
                         }
                     }
 
@@ -596,7 +623,7 @@ static void append_two_stage_csv(const Options& cfg, const Dataset& data,
                                  const std::vector<Variant>& variants,
                                  const std::vector<TwoStageResult>& stages) {
     if (cfg.csv_file.empty() || stages.empty()) return;
-    const std::string file = cfg.csv_file + (cfg.coarse_lut ? ".lut" + std::to_string(cfg.coarse_lut) : "") + ".two_stage.csv";
+    const std::string file = cfg.csv_file + (cfg.coarse_lut ? ".lut" + std::to_string(cfg.coarse_lut) : "") + (cfg.coarse_split ? ".split" : "") + ".two_stage.csv";
     std::ifstream probe(file, std::ios::binary | std::ios::ate);
     const bool header = !probe || probe.tellg() == std::streampos(0);
     std::ofstream out(file, std::ios::app);
@@ -766,6 +793,7 @@ int main(int argc, char** argv) {
 
         for (Variant& v : variants) {
             encode(v, data);
+            if (cfg.coarse_split) prepare_coarse_copy(v, data);
             std::cout << v.name << ": data=" << v.data_width
                       << " B/vector, query=" << v.query_width
                       << " B/query, corpus payload MiB="
@@ -776,6 +804,10 @@ int main(int argc, char** argv) {
                 std::cout << " transform=" << (d->is_hadamard() ? "Hadamard" : "matrix")
                           << " matrix_bytes=" << d->rotation_matrix_bytes()
                           << " sign_cache_bytes=" << d->cached_rotation_sign_bytes();
+            if (v.coarse_width)
+                std::cout << " coarse_copy_stride=" << v.coarse_width
+                          << " coarse_copy_bytes=" << v.coarse_codes.size()
+                          << " coarse_copy_s=" << v.coarse_copy_s;
             std::cout << '\n';
         }
         std::cout << std::flush;
@@ -841,6 +873,7 @@ int main(int argc, char** argv) {
             const double denom = double(cfg.k) * data.queries.count;
             std::cout << "\nCoarse kernel: " << (cfg.coarse_lut ? "LUT" + std::to_string(cfg.coarse_lut) : "scalar")
                       << (cfg.verify_coarse ? " (scalar score verification enabled)" : "")
+                      << "; layout=" << (cfg.coarse_split ? "contiguous duplicate coarse prefix" : "interleaved")
                       << "; table preparation included in coarse time.\n"
                       << "\nTRUE TWO-STAGE: scan all N with sign only; select"
                          " coarse top C; fully score only C; return top-k.\n"
