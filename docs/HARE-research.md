@@ -151,3 +151,38 @@ This conclusion is specific to the measured workload and machine, not a prohibit
 - Decide persistent layout identifiers, seed/version semantics, validation, graph proxy and HIX/HNSW integration only after evidence supports them. No production claims yet.
 
 The results establish a promising portable graph-free estimator on one workload, not superiority over FAISS or production ANN systems. Preserve negative results and account for every material overhead.
+
+
+## 8. HARE-Tune and configuration exchange (2026-12-24)
+
+The standalone C++ selector `hare_tune` consumes native two-stage benchmark CSVs, validates workload identity, groups repeated operating points, applies hard constraints and computes a Pareto frontier over minimum observed recall, mean of run means (including query encoding), worst run search-only p95 and encoded corpus payload. These aggregates are descriptive, not confidence bounds. The user can minimize mean, p95 or payload, or maximize recall. No feasible point returns exit 2, without relaxing constraints.
+
+Native configuration exchange is flat key/value text (`--config selected.conf`); optional JSON reporting (`--json report.json`) is retained for external consumers. The existing editor imports KV transactionally, validates the staged configuration and persists HARE preferences in HnswConfig v5. No JSON parsing dependency in the editor or codec. The operator confirmed all seven fields round-trip, successful KV import and rejection/rollback of an incompatible scalar kernel with transpose4 (including rollback of a preceding valid depth change). These preferences do not activate a production HIX codec.
+
+The standard-library Python driver `tools/hare_run.py` runs the existing C++ probe sequentially in seeded shuffled order. It retains separate CSVs/logs, records file/executable SHA-256 fingerprints, and invokes the C++ selector only after all jobs complete. It currently explores FP64 native U4/T4, residual depths 2..6.
+
+### Repeated selection on the established tuning workload
+
+Operator-supplied selection log and manifest summary: M1 Pro, Shakespeare, N=100000, Q=50, D=1024, k=10, normalized L2, 2 residual depths (5/6), 2 layouts (U4/T4), 3 repetitions, 12/12 completed, 28 distinct operating points, selector exit 0. Minimum recall requirement .98, minimize mean.
+
+| Variant | C | Runs | Minimum recall | Mean incl. query encode (ms) | Worst run search p95 (ms) | Payload MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| R6 T4 | 100 | 3 | .982 | 4.32104 | 4.65283 | 87.73804 |
+| R6 U4 | 100 | 3 | .982 | 4.40157 | 4.60704 | 87.73804 |
+| R6 T4 | 200 | 3 | .986 | 4.51901 | 4.84087 | 87.73804 |
+| R6 U4 | 200 | 3 | .986 | 4.57114 | 4.79288 | 87.73804 |
+
+Selected R6 T4 C100; earlier single-run mean including encoding 4.30700 ms (difference +0.33%). T4 has lower mean but higher worst run p95 at both candidate counts. This reproduces the observed trade-off on the same queries, not generalization. Raw individual runs and full manifest were not independently inspected for this notebook entry.
+
+### Frozen held-out evaluation
+
+`tools/hare_eval.py` ([eb3314c](https://github.com/re-Isearch/Schmate/commit/eb3314c5bdf0d58c76d24d66d025077460ef63b9)) checks the completed tuning study, original base/query/probe fingerprints and agreement between KV and optional report. It freezes the selected parameters, uses the next unused records of the original query file or a separate query source, rejects exact normalized duplicates against the tuning prefix and within evaluation, and measures only the selected C for acceptance. The probe still emits diagnostic sweep rows; do not use them to reselect on held-out data. Exact normalized duplicate checks use double precision, not a semantic/near-duplicate detector. The unused records must genuinely have been unseen in prior tuning; the program cannot establish that historical fact. No held-out measurements have yet been reported.
+
+From build/:
+
+```sh
+python3 ../tools/hare_eval.py --study bench/hare-auto-100k \
+  --out bench/hare-heldout-100k --queries 50 --repeats 3
+```
+
+If the query source has fewer than 100 records, supply a separate genuinely unseen fvecs file with `--query`. Exit 0 means measured constraints passed; exit 2 means measured constraints failed; exit 1 indicates an execution/input error. Do not silently relax the threshold or tune again on the evaluation set.
