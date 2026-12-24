@@ -992,8 +992,17 @@ bool SpecificationString::parse(const std::string& s) {
       if (metric) metric_ = *metric;
     }
 
+    // The serializer emits Metric-NONE-FP32 for unquantized vectors.
+    // FP32 is a storage type, not an OptBinMode.
+    if ((tokens[1] == "NONE" || tokens[1] == "None") && tokens[2] == "FP32") {
+        quantization_ = QuantMode::NONE;
+        mode_ = OptBinMode::PASS;
+        storage_type_ = StorageType::FLOAT32;
+        use_storage_ = false;
+        rescore_ = false;
+    }
     // If quant == PASS, interpret the last token as StorageType
-    if (tokens[1] == "PASS" || tokens[1] == "pass") {
+    else if (tokens[1] == "PASS" || tokens[1] == "pass") {
         rescore_ = false;
         storage_type_ = string_to_storage_type(tokens[2]);
         auto q = hnswlib::toQuantMode(storage_type_);
