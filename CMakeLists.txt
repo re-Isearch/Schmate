@@ -156,6 +156,10 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # Empirical quality only; do not gate CTest on expected recall.
     add_executable(rabitq_extended_probe tests/rabitq_extended_probe.cpp)
     target_link_libraries(rabitq_extended_probe PRIVATE sbert_core Threads::Threads)
+    # Standalone measured configuration selector; no model/codec dependencies.
+    add_executable(hare_tune tools/hare_tune.cpp)
+    target_include_directories(hare_tune PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME hare_tune_selection COMMAND hare_tune --self-test)
     # Manual two-shard PASS compaction benchmark; excludes model inference.
     # Deliberately not registered with CTest.
     add_executable(packed_merge_bench tests/packed_merge_bench.cpp)
