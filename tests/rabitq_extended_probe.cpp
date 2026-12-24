@@ -50,6 +50,7 @@
 #include "hnswlib/hnswlib.h"
 #include "hnswlib/space_rabitq_dense.h"
 #include "hnswlib/hare_config.h"
+#include "hnswlib/hare_storage.h"
 
 using Clock = std::chrono::steady_clock;
 using Space = hnswlib::SpaceInterface<float>;
@@ -483,8 +484,8 @@ static Options parse(int argc, char** argv) {
     }
     if (cfg.hare_bits && !cfg.hadamard)
         throw std::invalid_argument("--hare-bits requires --hadamard or --hare-only");
-    if (cfg.native_split && (!cfg.hare_only || cfg.coarse_transpose))
-        throw std::invalid_argument("--native-split currently requires --hare-only and excludes --coarse-transpose");
+    if (cfg.native_split && !cfg.hare_only)
+        throw std::invalid_argument("--native-split requires --hare-only");
     if (cfg.coarse_transpose && (!cfg.coarse_split || cfg.coarse_block == 1))
         throw std::invalid_argument("--coarse-transpose requires --coarse-split and --coarse-block 4, 8 or 16");
     if (cfg.coarse_block != 1 && (cfg.coarse_lut != 8 || cfg.coarse_unroll != 1))
@@ -525,8 +526,9 @@ static void encode(Variant& v, const Dataset& data, const Options& cfg) {
         std::vector<uint8_t> record(v.data_width);
         for (size_t i = 0; i < data.base.count; ++i) {
             v.space->quantize(data.base.row(i), record.data());
-            std::memcpy(v.coarse_codes.data() + i * v.coarse_width,
-                        record.data(), v.coarse_width);
+            hnswlib::hare_store_coarse(v.coarse_codes.data(), v.coarse_width,
+                data.base.count, i, cfg.coarse_transpose ? cfg.coarse_block : 1,
+                record.data());
             std::memcpy(v.codes.data() + i * suffix,
                         record.data() + v.coarse_width, suffix);
         }
@@ -618,9 +620,14 @@ static void scan(const Options& cfg, const Dataset& data,
             const auto* split_codec = v.native_split
                 ? static_cast<const hnswlib::SpaceRaBitQDense*>(v.space.get()) : nullptr;
             const size_t suffix = v.data_width - v.coarse_width;
+            std::vector<uint8_t> coarse_scratch(split_codec && cfg.coarse_transpose ? v.coarse_width : 0);
+            const auto native_coarse = [&](size_t i) {
+                return hnswlib::hare_coarse_record(v.coarse_codes.data(), v.coarse_width,
+                    n, i, cfg.coarse_transpose ? cfg.coarse_block : 1, coarse_scratch.data());
+            };
             const auto refine = [&](size_t i) {
                 return split_codec ? split_codec->split_query_distance(
-                    encoded_query, v.coarse_codes.data() + i * v.coarse_width,
+                    encoded_query, native_coarse(i),
                     v.codes.data() + i * suffix)
                     : fn(encoded_query, v.codes.data() + i * v.data_width, parameter);
             };
@@ -694,7 +701,7 @@ static void scan(const Options& cfg, const Dataset& data,
                     if (cfg.verify_coarse) {
                         for (size_t i = 0; i < n; ++i) {
                             const float ref = dense->coarse_query_distance(
-                                encoded_query, v.native_split ? v.coarse_codes.data() + i * v.coarse_width
+                                encoded_query, v.native_split ? native_coarse(i)
                                     : v.codes.data() + i * v.data_width);
                             if (!std::isfinite(ref) ||
                                 std::abs(double(ref) - coarse[i].first) >
@@ -1063,7 +1070,7 @@ int main(int argc, char** argv) {
                       << (cfg.coarse_block != 1 ? "-B" + std::to_string(cfg.coarse_block) : "")
                       << (cfg.coarse_lut ? " (FP64 accumulation)" : "")
                       << (cfg.verify_coarse ? " (scalar score verification enabled)" : "")
-                      << "; layout=" << (cfg.native_split ? "native split (no duplicate)" : cfg.coarse_transpose ? "transposed duplicate coarse blocks" : cfg.coarse_split ? "contiguous duplicate coarse prefix" : "interleaved")
+                      << "; layout=" << (cfg.native_split ? (cfg.coarse_transpose ? "native transposed (no duplicate)" : "native split (no duplicate)") : cfg.coarse_transpose ? "transposed duplicate coarse blocks" : cfg.coarse_split ? "contiguous duplicate coarse prefix" : "interleaved")
                       << "; config=" << hnswlib::hare_kernel_name(cfg.hare_config().kernel)
                       << "/" << hnswlib::hare_layout_name(cfg.hare_config().layout)
                       << "; table preparation included in coarse time.\n"
