@@ -152,13 +152,16 @@ class SpaceRaBitQDense final : public SpaceInterface<float> {
     }
 
     float estimate(const uint8_t* query, const uint8_t* data) const {
-        const uint8_t* rbq = data + sizeof(uint32_t);
-        const uint8_t* signs = rbq + sizeof(uint32_t);
+        return estimate_parts(query, data, data + coarse_data_size());
+    }
+
+    float estimate_parts(const uint8_t* query, const uint8_t* coarse,
+                         const uint8_t* residuals) const {
+        const uint8_t* signs = coarse + 2 * sizeof(uint32_t);
         const uint8_t* factors = signs + sign_bytes_;
         const double norm2 = read_f32(factors);
         const double query_norm2 = read_f32(query + sizeof(uint32_t));
 
-        const uint8_t* residuals = rbq + base_.get_data_size();
         const double step = read_f32(residuals);
         const double alpha = read_f32(residuals + sizeof(float));
         const uint8_t* packed = residuals + 2 * sizeof(float);
@@ -201,6 +204,15 @@ public:
                 hadamard ? RaBitQRotation::SeededHadamard
                          : RaBitQRotation::DenseOrthogonal,
                 transform_seed) {}
+
+    size_t coarse_data_size() const { return 4 * sizeof(uint32_t) + sign_bytes_; }
+    // Same estimator and byte representation, with independent prefix/suffix.
+    float split_query_distance(const uint8_t* query, const uint8_t* coarse,
+                               const uint8_t* residuals) const {
+        if (read_u32(query) != kQuery || read_u32(coarse) != data_marker())
+            throw std::runtime_error("Dense RaBitQ split score marker mismatch");
+        return estimate_parts(query, coarse, residuals);
+    }
 
     bool is_hadamard() const { return hadamard_; }
     size_t rotation_matrix_bytes() const { return base_.get_rotation_matrix_bytes(); }
