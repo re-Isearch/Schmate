@@ -1,0 +1,143 @@
+# HARE — Hadamard-Accelerated Residual Estimation
+
+Research notebook | 22–24 December 2026 | draft PR [#15](https://github.com/re-Isearch/Schmate/pull/15)
+
+**Status:** experimental, graph-free codec research; not a production HIX mode. HARE is the Hadamard family of our RaBitQ-inspired dense residual estimator. HARE-Tune (internal nickname Harebrain) is a proposed empirical configuration harness, not a delivered utility.
+
+## 1. Motivation and method
+
+We began by investigating sparse residual refinement (RDX1/RXP1) of RaBitQ. Sparse correction did not provide the desired synthetic-data quality relative to Q8, motivating dense low-bit residuals. The research implementation retains the original sign-only coefficient for coarse retrieval and a separately calibrated coefficient for refined retrieval. Dense matrix rotation remains a reference, while HARE uses a seeded normalized Walsh–Hadamard transform.
+
+For dimension D (power of two for HARE), define R = H diag(s)/sqrt(D), where H is the unnormalized Walsh–Hadamard matrix and s is a deterministic Rademacher sign vector from seed 20261223. Apply the signs and butterfly in O(D log D), instead of storing and multiplying an O(D²) matrix. At D=1024, the matrix reference stores 4 MiB; HARE caches 1024 sign bytes (plus other object state and scratch). Queries retain FP32 rotated coordinates.
+
+Let z=Rx, t=Rq, sigma=sign(z), n=||x||², and L=||z||₁. The original sign coefficient a=n/L (zero if L=0). Set e=z-a sigma. For b residual bits, m=2^(b-1)-1, step h=max(|e|)/m, and c=clip(round(e/h),-m,m), with c=0 when h=0. Store c in a little-endian packed two's-complement stream. Recalibrate a'= (n-h sum(c_i z_i))/L, or zero when L=0. This preserves the self-dot identity up to floating-point rounding; it is not a claim of general statistical unbiasedness for the refined estimator.
+
+Coarse dot estimate: a sum(sigma_i t_i).
+Refined dot estimate: a' sum(sigma_i t_i)+h sum(c_i t_i).
+Squared L2 estimate: n+||q||²-2 estimated_dot; inner-product distance: 1-estimated_dot.
+
+The dense decoder computes both dots in one pass, with compile-time residual bit depth dispatch. Data/data graph proxy still uses the original sign-only symmetric score. Graph quality has not been evaluated here.
+
+## 2. Record layout and configuration
+
+At D=1024, the coarse prefix is 144 bytes: two 32-bit markers, 128 sign bytes, FP32 squared norm and original alpha. The suffix contains FP32 step, adjusted alpha and ceil(D*b/8) packed bytes. General payload = 24+ceil(D/8)+ceil(D*b/8) bytes. Query width = 8+4D bytes. RBD2/RDH2 and RDP2/RHP2 distinguish the research transform families; the native arrays do not define a new persisted format.
+
+| Residual bits (excluding sign) | B/vector at 1024D |
+|---:|---:|
+| 2 | 408 |
+| 3 | 536 |
+| 4 | 664 |
+| 5 | 792 |
+| 6 | 920 |
+
+Two-stage search scans every coarse code, selects C candidates and decodes only those residuals, returning top k. CoarseCap is the fraction of oracle top-k contained in that shortlist; it bounds final recall. C=N is the exhaustive refined ranking control.
+
+LUT4/LUT8 precompute signed query sums for 4/8 coordinates per lookup. For each group, all 2^g sign patterns are represented; table construction uses double arithmetic. FP32 optionally rounds table entries once, but both variants accumulate in FP64. At D=1024 the FP64 tables occupy 32/256 KiB. Table construction is timed. U4/U8 use independent accumulation chains across groups of one record; B4/B8/B16 traverse groups across multiple records. T4/T8/T16 physically transpose full coarse blocks into group-major sign bytes followed by lane-major norm/alpha pairs and markers. Incomplete blocks remain vector-major, without padding. Native refinement gathers a prefix into reusable scratch (144 B at D=1024), then reads the residual directly. No handwritten SIMD intrinsics or assembly.
+
+The initial split experiment duplicated the prefix; native split allocates only the coarse array and residual array, encoding through one temporary record. At 100k vectors this removes 14.4 MB (13.73 MiB) of duplication. Native transposed storage has the same payload. See [hare_config.h](../include/hnswlib/hare_config.h), [hare_storage.h](../include/hnswlib/hare_storage.h), [space_rabitq_dense.h](../include/hnswlib/space_rabitq_dense.h), and [probe](../tests/rabitq_extended_probe.cpp).
+
+Typed axes: HareResidual, HareLayout, HareKernel, HarePrecision, HareSearch. Enumerations are research configuration identifiers, not disk ABI. Transposed layout must match block kernel; FP32 table requires LUT; exhaustive research configuration uses scalar interleaved. The legacy CLI maps to this configuration (not yet a sole internal source of truth). The current Split layout enum does not by itself distinguish duplicate versus native allocation; the probe flag does.
+
+## 3. Experimental history
+
+The following historical figures are **conversation-reported**, not independently re-extracted from archived raw logs for this document. Treat them as a research trail, not publication-ready measurements. Archive the original logs and exact revisions before formal reporting. Times in this table are illustrative across different sessions; no confidence intervals or matched-recall comparisons.
+
+| Experiment | Observation |
+|---|---|
+| Sparse residual | Insufficient synthetic quality versus Q8; moved to dense residuals. |
+| Dense matrix, 5k Shakespeare, 50 queries | R5 recall 97%, Q8 99.2%, Q4 87.4%. |
+| Seeded Hadamard, 5k | R5 97.6%, R6 98.6%; reported query encoding ~2.29 us vs matrix ~925 us. |
+| Scalar two-stage, 100k | R5 97.4%, R6 98.6%; C=200 CoarseCap 100%; R5 ~93.47 ms. |
+| LUT4 then LUT8 | R5 ~24.91 then ~15.43 ms, no reported recall loss. |
+| Duplicate split prefix | ~9 ms total, substantially improved locality. |
+| FP32 table | No demonstrated improvement on M1 Pro; retain FP64 reference. |
+| U4/U8 | U4 ~4 ms coarse; U8 did not improve it. |
+| Original B4/B8/B16 | Coarse 4.126/4.473/5.561 ms, U4 control 4.124 ms. Larger blocks negative. |
+| Duplicate transposition | T4 modest improvement; T8/T16 not preferred. |
+| Native split | Removed duplicate prefix, reported similar timings and aggregate accuracy. |
+| Native transpose | Latest raw-log results below. |
+
+Important implementation checkpoints: [dense test fix](https://github.com/re-Isearch/Schmate/commit/1b9f1cd3bca9ea84b27930d794808fa9b7d73f4b), [LUT](https://github.com/re-Isearch/Schmate/commit/6288eaef9462768ed8dea896f9435edb1061da75), [focused probe](https://github.com/re-Isearch/Schmate/commit/53c10a9f56efd2d3cd3e84db20d1a6f20a37937d), [duplicate split](https://github.com/re-Isearch/Schmate/commit/c6f9e3679de931f1cbc595c33aeacef8af68ffeb), [FP32 LUT](https://github.com/re-Isearch/Schmate/commit/e562e62cb3635c17f774cf5550886bf9a7361350), [unroll](https://github.com/re-Isearch/Schmate/commit/a8d0df20337db19462d3de236c39da9dcf6184af), [BlockScan](https://github.com/re-Isearch/Schmate/commit/2fda86c759f5567aedf3affc9a4c79ed3a5ea5b2), [transpose](https://github.com/re-Isearch/Schmate/commit/581570ccf918ce4d7225306243417520b43dedfb), [configuration](https://github.com/re-Isearch/Schmate/commit/613a9dcd743be5a37d848ea36b41a60a3bf67c7d), [native split](https://github.com/re-Isearch/Schmate/commit/63c30f3fca0e3f37638b08ef1d5237d5c1129d1e), [native transpose](https://github.com/re-Isearch/Schmate/commit/1036ffc6fd15d6bb5a9c3ee4fd685fecb1e123e7).
+
+## 4. Latest directly inspected benchmark (24 December 2026)
+
+Source: operator-uploaded terminal log 11(20261224-172017), four complete runs; raw text is not currently archived in this repository. Hardware reported by operator: Apple M1 Pro. N=100000, Q=50, D=1024, k=10, pool=200, unit-normalized Shakespeare fvecs, squared L2, exact FP32 oracle with double accumulation, graph-free. Q4/Q8 use the same 4096 corpus-only calibration sample and quantized queries; HARE uses asymmetric FP32 queries. Actual compiler version/build flags, clock/thermal state and dataset hashes not recorded in this log.
+
+### C=200, native storage, FP64 LUT8
+
+| Variant | B/vector | Recall@10 | Coarse ms | Select ms | Fine ms | Total ms | p95 ms | Query encode us | Corpus encode s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| R5 U4 | 792 | .974 | 4.04649 | .22314 | .29010 | 4.55974 | 4.73496 | 2.73750 | 1.00757 |
+| R5 T4 | 792 | .974 | 3.90596 | .22038 | .31042 | 4.43676 | 4.58912 | 2.73250 | 1.02435 |
+| R6 U4 | 920 | .986 | 4.04307 | .21899 | .28725 | 4.54931 | 4.73325 | 3.14582 | 1.01205 |
+| R6 T4 | 920 | .986 | 3.95910 | .22324 | .29696 | 4.47930 | 4.86792 | 2.55918 | 1.05407 |
+
+All CoarseCap=1.0 at C=200. T4 reduces mean search by 2.70% (R5) and 1.54% (R6), but R6 p95 increases by 2.85%; fine scoring is slower for both. One run per configuration cannot establish a robust winner. Exhaustive R5 U4/T4 scans: 127.06213/132.46461 ms; R6 U4/T4: 127.98632/133.17417 ms. T4 gathering has a cost, particularly for C=N. R5 MAE/RMSE .00199/.00251; R6 .00096/.00122, unchanged across layouts at printed precision.
+
+### Candidate sweep
+
+| C | CoarseCap | R5 recall | R6 recall | R5 U4 ms | R5 T4 ms | R6 U4 ms | R6 T4 ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | .690 | .690 | .690 | 4.38323 | 4.25851 | 4.35395 | 4.23481 |
+| 50 | .978 | .956 | .970 | 4.29784 | 4.16524 | 4.29795 | 4.22024 |
+| 100 | .994 | .970 | .982 | 4.38190 | 4.25038 | 4.37703 | 4.30444 |
+| 200 | 1.000 | .974 | .986 | 4.55974 | 4.43676 | 4.54931 | 4.47930 |
+| 500 | 1.000 | .974 | .986 | 5.07675 | 4.97905 | 5.06909 | 5.00923 |
+| 1000 | 1.000 | .974 | .986 | 5.87347 | 5.78693 | 5.86457 | 5.85116 |
+| 100000 | 1.000 | .974 | .986 | 151.12028 | 162.83881 | 152.35576 | 167.01105 |
+
+Total includes LUT prep, coarse scan, selection and fine ranking, excludes query encoding, oracle and diagnostic work. C=200 avoids 99.8% of full residual evaluations but still scans all coarse codes. Selection at C=10 is unexpectedly slower than C=50 in these measurements; do not assume monotonically increasing latency.
+
+### Controls and memory
+
+Q4 recall .904, MAE .03225, RMSE .03556, scan 124.03–128.12 ms. Q8 recall .998, MAE .00278, RMSE .00370, scan 89.29–90.48 ms. These are native Schmate implementations as measured, not optimized external baselines. R5 T4 is ~20.1x faster than its own Q8 scan including query encoding on this workload, **at lower recall**. Q8 is much faster to encode: ~.028–.060 s per corpus versus ~1.01–1.05 s for HARE.
+
+| Variant | Coarse bytes | Residual bytes | Total bytes | MiB |
+|---|---:|---:|---:|---:|
+| Native R5 | 14400000 | 64800000 | 79200000 | 75.53101 |
+| Native R6 | 14400000 | 77600000 | 92000000 | 87.73804 |
+| Q4 | — | — | 51200000 | 48.82812 |
+| Q8 | — | — | 102400000 | 97.65625 |
+
+R5/R6 save 22.66%/10.16% of Q8 vector payload. These are array lengths, not RSS. Original FP32 matrices and all selected encoded corpora coexist; allocator, graph, Q8 calibration table, query state, LUT and scratch are not included in payload totals.
+
+## 5. Reproduction and correctness
+
+From build/ on the experimental branch:
+
+```sh
+git pull --ff-only origin experiment/rabitq-extended-20261222
+cmake -S .. -B .
+cmake --build . --target rabitq_extended_probe rabitq_dense_test hare_config_test -j 4
+ctest -R '^(hare_config|rabitq_v1|rabitq_extended|rabitq_dense)$' --output-on-failure
+
+for b in 4 8 16; do
+  ./rabitq_extended_probe 5003 10 10 200 \
+    bench/shakespeare-100k/base.fvecs bench/shakespeare-100k/queries.fvecs \
+    --hare-only --hare-bits 5 --coarse-lut 8 --native-split \
+    --coarse-block "$b" --coarse-transpose --verify-coarse
+done
+
+for r in 5 6; do
+  ./rabitq_extended_probe 100000 50 10 200 \
+    bench/shakespeare-100k/base.fvecs bench/shakespeare-100k/queries.fvecs \
+    --hare-only --hare-bits "$r" --coarse-lut 8 --native-split \
+    --coarse-unroll 4 --csv "bench/hare${r}-native-u4-100k.csv"
+  ./rabitq_extended_probe 100000 50 10 200 \
+    bench/shakespeare-100k/base.fvecs bench/shakespeare-100k/queries.fvecs \
+    --hare-only --hare-bits "$r" --coarse-lut 8 --native-split \
+    --coarse-block 4 --coarse-transpose --csv "bench/hare${r}-native-t4-100k.csv"
+done
+```
+
+The operator previously reported all four CTests passing (13.91 s) after configuration tests were added, and subsequently reported passing split-equivalence tests. The configuration matrix checks 800 combinations, with expected 185 valid and 615 invalid. Split equivalence checks 6120 vector/query pairs (12240 bitwise coarse/refined comparisons) across metrics, residual depths and rotations. Native transpose tests ([4f3fbd6](https://github.com/re-Isearch/Schmate/commit/4f3fbd6d3be1f4448de24f8947c90c23b21a29db)) check physical bytes and bitwise scores for block sizes 1/4/8/16 and all tails. The latest uploaded log confirms native T4 runs, but contains neither these CTest results nor the 5003-vector verification output; those remain to be explicitly recorded. LUT verification uses tolerance 1e-6*(1+abs(reference)), rather than bitwise equality, because summation order differs.
+
+## 6. Open work and publication discipline
+
+- Archive raw logs, revision, compiler/flags, dataset hashes, hardware and thread configuration. Repeat with randomized run order and report distributions, not just best runs.
+- Tune residual depth, candidate count and native layout independently. HARE-Tune should select a measured Pareto point given recall, latency and memory constraints, and report infeasibility when no candidate qualifies. Use separate tuning and held-out evaluation queries.
+- Benchmark optimized native Q4/Q8 and FAISS RaBitQ/multi-bit/FastScan where available; verify actual ARM kernels and bit-count conventions (HARE residual bits exclude the sign). Compare at matched recall and comparable memory, including build, query prep, RSS and serialized size.
+- Scale beyond 100k, test other corpora/dimensions/seeds, metrics and concurrency. Measure non-power-of-two support separately if padding is introduced.
+- Decide persistent layout identifiers, seed/version semantics, validation, graph proxy and HIX/HNSW integration only after evidence supports them. No production claims yet.
+
+The results establish a promising portable graph-free estimator on one workload, not superiority over FAISS or production ANN systems. Preserve negative results and account for every material overhead.
