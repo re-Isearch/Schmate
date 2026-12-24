@@ -5,7 +5,7 @@
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
 //                           [--base-seed 1337] [--sweep] [--dense]
-//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--verify-coarse] [--coarse-split] [--csv results.csv]
+//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--verify-coarse] [--coarse-split] [--csv results.csv]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -71,6 +71,7 @@ struct Options {
     unsigned coarse_lut = 0;
     bool coarse_lut_f32 = false;
     unsigned coarse_unroll = 1;
+    unsigned coarse_block = 1;
     bool verify_coarse = false;
     bool coarse_split = false;
 };
@@ -180,6 +181,48 @@ public:
         for (unsigned j = 0; j < U; ++j) dot += a[j];
         for (; g < groups_; ++g) dot += table_[g * 256 + signs[g]];
         return dot;
+    }
+    // Row-major traversal across B database records. Each lane retains
+    // the original sequential group accumulation order. No repacking,
+    // quantization, intrinsics or additional persistent storage.
+    template <unsigned B>
+    void scan_blocks(const uint8_t* base, size_t stride, size_t n,
+                     std::vector<Entry>& out) const {
+        size_t i = 0;
+        for (; n - i >= B; i += B) {
+            const uint8_t* block = base + i * stride;
+            double dot[B] = {};
+            for (size_t g = 0; g < groups_; ++g) {
+                const TableValue* row = table_.data() + g * 256;
+                for (unsigned j = 0; j < B; ++j)
+                    dot[j] += row[block[j * stride + 8 + g]];
+            }
+            for (unsigned j = 0; j < B; ++j) {
+                const uint8_t* signs = block + j * stride + 8;
+                const double norm = read(signs + sign_bytes_);
+                const double alpha = read(signs + sign_bytes_ + sizeof(float));
+                const float value = static_cast<float>(
+                    norm + query_norm_ - 2.0 * (alpha * dot[j]));
+                if (!std::isfinite(value))
+                    throw std::runtime_error("nonfinite BlockScan distance");
+                out[i + j] = Entry{value, i + j};
+            }
+        }
+        for (; i < n; ++i) {
+            const float value = distance(base + i * stride);
+            if (!std::isfinite(value))
+                throw std::runtime_error("nonfinite BlockScan tail distance");
+            out[i] = Entry{value, i};
+        }
+    }
+    void scan_blocked(const uint8_t* base, size_t stride, size_t n,
+                      std::vector<Entry>& out, unsigned block) const {
+        switch (block) {
+            case 4: scan_blocks<4>(base, stride, n, out); break;
+            case 8: scan_blocks<8>(base, stride, n, out); break;
+            case 16: scan_blocks<16>(base, stride, n, out); break;
+            default: throw std::invalid_argument("invalid coarse block size");
+        }
     }
     // Probe normalizes vectors and uses L2 only. Records were encoded
     // by the matching codec in this process, not loaded from disk.
@@ -364,6 +407,12 @@ static Options parse(int argc, char** argv) {
             const std::string width = argv[i];
             if (width != "4" && width != "8") throw std::invalid_argument("--coarse-lut needs 4 or 8");
             cfg.coarse_lut = width == "4" ? 4 : 8;
+        } else if (std::string(argv[i]) == "--coarse-block") {
+            if (++i == argc) throw std::invalid_argument("--coarse-block needs 1, 4, 8 or 16");
+            const std::string b = argv[i];
+            if (b != "1" && b != "4" && b != "8" && b != "16")
+                throw std::invalid_argument("--coarse-block needs 1, 4, 8 or 16");
+            cfg.coarse_block = b == "16" ? 16 : static_cast<unsigned>(b[0] - '0');
         } else if (std::string(argv[i]) == "--coarse-unroll") {
             if (++i == argc) throw std::invalid_argument("--coarse-unroll needs 1, 4 or 8");
             const std::string u = argv[i];
@@ -383,7 +432,7 @@ static Options parse(int argc, char** argv) {
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--verify-coarse] [--coarse-split] [--csv output.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--verify-coarse] [--coarse-split] [--csv output.csv]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -403,6 +452,8 @@ static Options parse(int argc, char** argv) {
     }
     if (cfg.hare_bits && !cfg.hadamard)
         throw std::invalid_argument("--hare-bits requires --hadamard or --hare-only");
+    if (cfg.coarse_block != 1 && (cfg.coarse_lut != 8 || cfg.coarse_unroll != 1))
+        throw std::invalid_argument("--coarse-block requires LUT8 and --coarse-unroll 1");
     if (cfg.coarse_unroll != 1 && cfg.coarse_lut != 8)
         throw std::invalid_argument("--coarse-unroll 4 or 8 requires --coarse-lut 8");
     if (cfg.coarse_lut_f32 && !cfg.coarse_lut)
@@ -545,7 +596,10 @@ static void scan(const Options& cfg, const Dataset& data,
                     }
                     const auto* coarse_base = cfg.coarse_split ? v.coarse_codes.data() : v.codes.data();
                     const size_t coarse_stride = cfg.coarse_split ? v.coarse_width : v.data_width;
-                    for (size_t i = 0; i < n; ++i) {
+                    if (cfg.coarse_block != 1) {
+                        if (lut_f32) lut_f32->scan_blocked(coarse_base, coarse_stride, n, coarse, cfg.coarse_block);
+                        else lut->scan_blocked(coarse_base, coarse_stride, n, coarse, cfg.coarse_block);
+                    } else for (size_t i = 0; i < n; ++i) {
                         const auto* code = coarse_base + i * coarse_stride;
                         const float value = lut_f32 ? lut_f32->distance(code)
                             : lut ? lut->distance(code)
@@ -672,7 +726,7 @@ static void append_two_stage_csv(const Options& cfg, const Dataset& data,
                                  const std::vector<Variant>& variants,
                                  const std::vector<TwoStageResult>& stages) {
     if (cfg.csv_file.empty() || stages.empty()) return;
-    const std::string file = cfg.csv_file + (cfg.coarse_lut ? ".lut" + std::to_string(cfg.coarse_lut) : "") + (cfg.coarse_unroll != 1 ? ".u" + std::to_string(cfg.coarse_unroll) : "") + (cfg.coarse_lut_f32 ? ".f32" : "") + (cfg.coarse_split ? ".split" : "") + ".two_stage.csv";
+    const std::string file = cfg.csv_file + (cfg.coarse_lut ? ".lut" + std::to_string(cfg.coarse_lut) : "") + (cfg.coarse_block != 1 ? ".b" + std::to_string(cfg.coarse_block) : "") + (cfg.coarse_unroll != 1 ? ".u" + std::to_string(cfg.coarse_unroll) : "") + (cfg.coarse_lut_f32 ? ".f32" : "") + (cfg.coarse_split ? ".split" : "") + ".two_stage.csv";
     std::ifstream probe(file, std::ios::binary | std::ios::ate);
     const bool header = !probe || probe.tellg() == std::streampos(0);
     std::ofstream out(file, std::ios::app);
@@ -923,6 +977,7 @@ int main(int argc, char** argv) {
             std::cout << "\nCoarse kernel: " << (cfg.coarse_lut ? "LUT" + std::to_string(cfg.coarse_lut) : "scalar")
                       << (cfg.coarse_lut ? (cfg.coarse_lut_f32 ? "-F32" : "-F64") : "")
                       << (cfg.coarse_lut ? "-U" + std::to_string(cfg.coarse_unroll) : "")
+                      << (cfg.coarse_block != 1 ? "-B" + std::to_string(cfg.coarse_block) : "")
                       << (cfg.coarse_lut ? " (FP64 accumulation)" : "")
                       << (cfg.verify_coarse ? " (scalar score verification enabled)" : "")
                       << "; layout=" << (cfg.coarse_split ? "contiguous duplicate coarse prefix" : "interleaved")
