@@ -364,6 +364,62 @@ static void check_true_two_stage(bool hadamard) {
     require(rejected, "Coarse stage accepted data from another transform");
 }
 
+// Independently allocated arrays, not two pointers into the same record.
+static void check_split_equivalence(size_t dim, unsigned bits, bool ip,
+                                    bool hadamard) {
+    constexpr size_t N = 17, Q = 9;
+    hnswlib::SpaceRaBitQDense space(dim, ip, bits, hadamard);
+    const size_t width = space.get_data_size();
+    const size_t prefix = space.coarse_data_size();
+    const size_t suffix = width - prefix;
+    require(prefix == 16 + (dim + 7) / 8, "Split prefix width mismatch");
+    require(suffix == 8 + (dim * bits + 7) / 8, "Split suffix width mismatch");
+    std::vector<uint8_t> coarse(N * prefix), residual(N * suffix);
+    std::vector<std::vector<uint8_t>> reference;
+    std::mt19937 rng(82119u);
+    std::uniform_real_distribution<float> random(-1.0f, 1.0f);
+    std::vector<float> x(dim);
+    for (size_t i = 0; i < N; ++i) {
+        for (auto& v : x) v = i == 0 ? 0.0f : random(rng);
+        reference.push_back(encode_data(space, x));
+        std::memcpy(coarse.data() + i * prefix, reference.back().data(), prefix);
+        std::memcpy(residual.data() + i * suffix, reference.back().data() + prefix, suffix);
+    }
+    for (size_t q = 0; q < Q; ++q) {
+        for (auto& v : x) v = q == 0 ? 0.0f : random(rng);
+        const auto query = encode_query(space, x);
+        for (size_t i = 0; i < N; ++i) {
+            const auto* c = coarse.data() + i * prefix;
+            const auto* r = residual.data() + i * suffix;
+            const float expected = distance(space, query, reference[i]);
+            const float actual = space.split_query_distance(query.data(), c, r);
+            require(std::isfinite(expected) && std::isfinite(actual),
+                    "Nonfinite split score");
+            require(std::memcmp(&actual, &expected, sizeof(float)) == 0,
+                    "Split refined score differs bitwise");
+            const float expected_coarse = space.coarse_query_distance(query.data(), reference[i].data());
+            const float actual_coarse = space.coarse_query_distance(query.data(), c);
+            require(std::isfinite(actual_coarse) &&
+                    std::memcmp(&actual_coarse, &expected_coarse, sizeof(float)) == 0,
+                    "Split coarse score differs bitwise");
+        }
+        if (q == 0) {
+            auto invalid = query;
+            invalid[0] ^= 0xffu;
+            bool rejected = false;
+            try { (void)space.split_query_distance(invalid.data(), coarse.data(), residual.data()); }
+            catch (const std::runtime_error&) { rejected = true; }
+            require(rejected, "Split scorer accepted invalid query marker");
+            auto invalid_coarse = coarse;
+            invalid_coarse[0] ^= 0xffu;
+            rejected = false;
+            try { (void)space.split_query_distance(query.data(), invalid_coarse.data(), residual.data()); }
+            catch (const std::runtime_error&) { rejected = true; }
+            require(rejected, "Split scorer accepted invalid data marker");
+        }
+    }
+}
+
 static void check_zero() {
     const size_t dim = 13;
     std::vector<float> x(dim, 0.0f), q(dim, 1.0f);
@@ -415,6 +471,13 @@ int main() {
         check_hadamard_reference(1024);
         check_true_two_stage(false);
         check_true_two_stage(true);
+        for (unsigned bits : {2u, 3u, 4u, 5u, 6u})
+            for (bool ip : {false, true}) {
+                check_split_equivalence(7, bits, ip, false);
+                check_split_equivalence(13, bits, ip, false);
+                check_split_equivalence(16, bits, ip, true);
+                check_split_equivalence(1024, bits, ip, true);
+            }
         check_zero();
         check_invalid();
         return 0;
