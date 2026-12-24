@@ -15,6 +15,7 @@
 
 #include "hnswlib/hnswlib.h"
 #include "hnswlib/space_rabitq_dense.h"
+#include "hnswlib/hare_storage.h"
 
 static void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -420,6 +421,84 @@ static void check_split_equivalence(size_t dim, unsigned bits, bool ip,
     }
 }
 
+static void check_native_transpose() {
+    // Every full-block lane and every possible incomplete tail length
+    // are exercised. Check bytes independently, then both score paths.
+    for (size_t dim : {size_t(16), size_t(1024)})
+    for (unsigned bits : {2u, 3u, 4u, 5u, 6u})
+    for (bool ip : {false, true}) {
+        hnswlib::SpaceRaBitQDense space(dim, ip, bits, true);
+        const size_t width = space.get_data_size();
+        const size_t prefix = space.coarse_data_size();
+        const size_t suffix = width - prefix;
+        constexpr size_t max_n = 47;
+        std::vector<std::vector<uint8_t>> reference;
+        std::vector<float> x(dim);
+        std::mt19937 rng(17381u);
+        std::uniform_real_distribution<float> random(-1.0f, 1.0f);
+        for (size_t i = 0; i < max_n; ++i) {
+            for (auto& f : x) f = i == 0 ? 0.0f : random(rng);
+            reference.push_back(encode_data(space, x));
+        }
+        for (auto& f : x) f = random(rng);
+        const auto query = encode_query(space, x);
+        for (size_t b : {size_t(1), size_t(4), size_t(8), size_t(16)}) {
+            for (size_t tail = 0; tail < b; ++tail) {
+                for (size_t n : {tail, 2 * b + tail}) {
+                    if (!n) continue;
+                    std::vector<uint8_t> coarse(n * prefix, 0xA5);
+                    std::vector<uint8_t> residual(n * suffix);
+                    std::vector<uint8_t> scratch(prefix);
+                    for (size_t i = 0; i < n; ++i) {
+                        hnswlib::hare_store_coarse(coarse.data(), prefix, n, i, b,
+                                                    reference[i].data());
+                        std::memcpy(residual.data() + i * suffix,
+                                    reference[i].data() + prefix, suffix);
+                    }
+                    const size_t signs = prefix - 16;
+                    // Independent check of the actual physical layout.
+                    for (size_t i = 0; i < n; ++i) {
+                        const size_t start = i - i % b;
+                        if (b == 1 || n - start < b) {
+                            require(std::memcmp(coarse.data() + i * prefix,
+                                                reference[i].data(), prefix) == 0,
+                                    "Native transpose tail bytes differ");
+                        } else {
+                            const uint8_t* block = coarse.data() + start * prefix;
+                            const size_t lane = i % b;
+                            for (size_t g = 0; g < signs; ++g)
+                                require(block[g * b + lane] == reference[i][8 + g],
+                                        "Native transpose sign layout differs");
+                            require(std::memcmp(block + signs * b + lane * 8,
+                                                reference[i].data() + 8 + signs, 8) == 0,
+                                    "Native transpose factors differ");
+                            require(std::memcmp(block + (signs + 8) * b + lane * 8,
+                                                reference[i].data(), 8) == 0,
+                                    "Native transpose markers differ");
+                        }
+                        const auto* c = hnswlib::hare_coarse_record(
+                            coarse.data(), prefix, n, i, b, scratch.data());
+                        require(std::memcmp(c, reference[i].data(), prefix) == 0,
+                                "Native transpose gathered prefix differs");
+                        const float expected = distance(space, query, reference[i]);
+                        const float actual = space.split_query_distance(
+                            query.data(), c, residual.data() + i * suffix);
+                        require(std::isfinite(expected) &&
+                                std::memcmp(&actual, &expected, sizeof(float)) == 0,
+                                "Native transpose refined score differs bitwise");
+                        const float expected_coarse = space.coarse_query_distance(
+                            query.data(), reference[i].data());
+                        const float actual_coarse = space.coarse_query_distance(query.data(), c);
+                        require(std::isfinite(expected_coarse) &&
+                                std::memcmp(&actual_coarse, &expected_coarse, sizeof(float)) == 0,
+                                "Native transpose coarse score differs bitwise");
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void check_zero() {
     const size_t dim = 13;
     std::vector<float> x(dim, 0.0f), q(dim, 1.0f);
@@ -478,6 +557,7 @@ int main() {
                 check_split_equivalence(16, bits, ip, true);
                 check_split_equivalence(1024, bits, ip, true);
             }
+        check_native_transpose();
         check_zero();
         check_invalid();
         return 0;
