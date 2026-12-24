@@ -274,6 +274,24 @@ static void export_selection(std::ostream& out,const Study& s,const Constraints&
     out<<",\n  \"held_out_validated\": false,\n  \"hardware_revision_verified\": false\n}\n";
     if(!out) throw std::runtime_error("JSON export failed");
 }
+static void export_config(std::ostream& out,const Study& s,Objective objective,const Point& p) {
+    const auto& c=p.config;
+    out<<std::setprecision(10)
+       <<"# HARE-Tune research preferences (not an active HIX codec)\n"
+       <<"# Objective: "<<objective_name(objective)<<"; N="<<s.n<<" Q="<<s.q<<" D="<<s.dim<<" k="<<s.k<<"\n"
+       <<"# Minimum observed recall: "<<p.recall<<"; runs: "<<p.runs<<"\n"
+       <<"# Mean ms incl. query encoding: "<<p.mean()<<"; worst search p95 ms: "<<p.worst_p95<<"\n"
+       <<"# Payload MiB: "<<double(p.bytes)*s.n/1048576<<"\n"
+       <<"# Held-out validation and hardware/revision verification outstanding.\n"
+       <<"hare_residual_bits="<<static_cast<unsigned>(c.residual)<<'\n'
+       <<"hare_layout="<<hare_layout_name(c.layout)<<'\n'
+       <<"hare_kernel="<<hare_kernel_name(c.kernel)<<'\n'
+       <<"hare_precision="<<(c.precision==HarePrecision::FP64?"FP64":"FP32")<<'\n'
+       <<"hare_search=two-stage\n"
+       <<"hare_candidates="<<c.candidates<<'\n'
+       <<"hare_seed="<<c.seed<<'\n';
+    if(!out) throw std::runtime_error("KV export failed");
+}
 static void check(bool ok,const char* why) { if (!ok) throw std::runtime_error(why); }
 static void self_test() {
     std::istringstream csv("a,b\r\n\"x,y\",\"z\"\"w\"\r\n");
@@ -308,6 +326,9 @@ static void self_test() {
     check(json.str().find("\"residual_bits\": 6")!=std::string::npos
         && json.str().find("a\\\"b.csv")!=std::string::npos
         && json.str().find("\"max_mean_ms\": null")!=std::string::npos,"JSON selection");
+    std::ostringstream kv;
+    export_config(kv,s,Objective::P95,*f.front());
+    check(kv.str().find("hare_residual_bits=6\nhare_layout=split\nhare_kernel=lut8-u4\nhare_precision=FP64\nhare_search=two-stage\nhare_candidates=20\nhare_seed=20261223\n")!=std::string::npos,"KV export");
     std::ostringstream empty;
     export_selection(empty,s,c,Objective::Mean,nullptr,{});
     check(empty.str().find("\"selection\": null")!=std::string::npos,"JSON infeasible");
@@ -317,18 +338,18 @@ int main(int argc,char** argv) {
     try {
         Constraints c; Study study; std::vector<std::string> files;
         Objective objective=Objective::Mean;
-        std::string json_path;
+        std::string json_path, config_path;
         if (argc==2 && std::string(argv[1])=="--self-test") { self_test(); return 0; }
         for (int i=1;i<argc;++i) {
             const std::string arg=argv[i];
             if (arg=="--help") {
-                std::cout<<"hare_tune [--min-recall fraction] [--max-mean-ms ms] [--max-p95-ms ms] [--max-payload-mib MiB] [--objective mean|p95|payload|recall] [--json path] native.two_stage.csv ...\n";
+                std::cout<<"hare_tune [--min-recall fraction] [--max-mean-ms ms] [--max-p95-ms ms] [--max-payload-mib MiB] [--objective mean|p95|payload|recall] [--json path] [--config path] native.two_stage.csv ...\n";
                 return 0;
             }
-            if(arg=="--objective" || arg=="--json") {
+            if(arg=="--objective" || arg=="--json" || arg=="--config") {
                 if(++i==argc) throw std::invalid_argument("missing value for "+arg);
                 if(arg=="--objective") objective=parse_objective(argv[i]);
-                else { json_path=argv[i]; if(json_path.empty()) throw std::invalid_argument("empty JSON path"); }
+                else { auto& path=arg=="--json"?json_path:config_path; path=argv[i]; if(path.empty()) throw std::invalid_argument("empty output path"); }
             } else if (arg=="--min-recall" || arg=="--max-mean-ms" || arg=="--max-p95-ms" || arg=="--max-payload-mib") {
                 if (++i==argc) throw std::invalid_argument("missing value for "+arg);
                 const double v=number(argv[i]);
@@ -349,6 +370,12 @@ int main(int argc,char** argv) {
             load(in,layout_from_filename(file),study);
         }
         auto f=frontier(study,c,objective);
+        if(!config_path.empty() && config_path==json_path)
+            throw std::invalid_argument("JSON and KV output paths must differ");
+        if(!config_path.empty() && !f.empty()) {
+            std::ifstream existing(config_path);
+            if(existing.good()) throw std::runtime_error("KV output already exists: "+config_path);
+        }
         if(!json_path.empty()) {
             // Refuse existing files rather than accidentally overwrite raw inputs.
             std::ifstream existing(json_path);
@@ -359,6 +386,17 @@ int main(int argc,char** argv) {
             out.close();
             if(!out) throw std::runtime_error("cannot close JSON output");
         }
+        if(!config_path.empty() && !f.empty()) {
+            std::ifstream existing(config_path);
+            if(existing.good()) throw std::runtime_error("KV output already exists: "+config_path);
+            std::ofstream out(config_path);
+            if(!out) throw std::runtime_error("cannot open KV output: "+config_path);
+            export_config(out,study,objective,*f.front());
+            out.close();
+            if(!out) throw std::runtime_error("cannot close KV output");
+        }
+        if(!config_path.empty() && f.empty())
+            std::cout<<"No KV configuration written (infeasible).\n";
         std::cout<<"HARE-Tune: N="<<study.n<<" Q="<<study.q<<" D="<<study.dim<<" k="<<study.k
                  <<"; "<<study.points.size()<<" measured operating points\n"
                  <<"Repeated rows: minimum recall, mean of run means incl. query encoding, maximum search-only p95.\n"
