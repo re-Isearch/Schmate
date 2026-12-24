@@ -132,7 +132,17 @@ done
 
 The operator previously reported all four CTests passing (13.91 s) after configuration tests were added, and subsequently reported passing split-equivalence tests. The configuration matrix checks 800 combinations, with expected 185 valid and 615 invalid. Split equivalence checks 6120 vector/query pairs (12240 bitwise coarse/refined comparisons) across metrics, residual depths and rotations. Native transpose tests ([4f3fbd6](https://github.com/re-Isearch/Schmate/commit/4f3fbd6d3be1f4448de24f8947c90c23b21a29db)) check physical bytes and bitwise scores for block sizes 1/4/8/16 and all tails. The latest uploaded log confirms native T4 runs, but contains neither these CTest results nor the 5003-vector verification output; those remain to be explicitly recorded. LUT verification uses tolerance 1e-6*(1+abs(reference)), rather than bitwise equality, because summation order differs.
 
-## 6. Open work and publication discipline
+## 6. Compiler-first optimization policy
+
+On the Apple M1 Pro, our portable C++ LUT kernels benefited substantially from exposing independent accumulation chains to the compiler. The U4 experiment roughly halved coarse scan latency relative to U1; increasing to U8 did not improve it. Inspection of generated machine code during the investigation and the observed timings gave us no compelling motivation to handcraft SIMD or assembly for this hot path. The current kernels deliberately use ordinary C++, compile-time specialization and straightforward data layouts.
+
+In particular, LUT8 involves data-dependent indexed loads, not simply contiguous arithmetic that can be assumed to benefit from wider vector instructions. The useful optimization was exposing independent work and reducing memory-access costs. This does not establish that the compiler auto-vectorized the entire loop or that a carefully engineered SIMD implementation cannot outperform it.
+
+**Guidance for contributors:** please do not treat the absence of NEON, AVX or other intrinsics as an outstanding optimization task in itself. Begin with profiling, optimized compiler output and a portable baseline on the target architecture. Prefer compiler-friendly transformations and measure end-to-end effects, including LUT construction, candidate selection, refinement, numerical accuracy and memory overhead. Consider architecture-specific intrinsics only when a repeatable, material bottleneck and a measured improvement justify their maintenance and dispatch costs. Preserve a portable fallback; handwritten assembly is a last resort.
+
+This conclusion is specific to the measured workload and machine, not a prohibition on SIMD for future kernels or other architectures. No controlled handwritten-SIMD-versus-portable benchmark was performed, and the original disassembly and compiler metadata should be archived before making more specific instruction-level claims.
+
+## 7. Open work and publication discipline
 
 - Archive raw logs, revision, compiler/flags, dataset hashes, hardware and thread configuration. Repeat with randomized run order and report distributions, not just best runs.
 - Tune residual depth, candidate count and native layout independently. HARE-Tune should select a measured Pareto point given recall, latency and memory constraints, and report infeasibility when no candidate qualifies. Use separate tuning and held-out evaluation queries.
