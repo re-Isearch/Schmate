@@ -395,3 +395,43 @@ python3 ../tools/embed_msmarco.py --prepared bench/msmarco-100k-text \
 ```
 
 The same query fvecs file contains tuning rows 0..999 and acceptance rows 1000..1999. Subsequent tuning must read only its first 1000 records. The separate frozen evaluation driver will extract the next 1000, checking overlap and fingerprints. MS MARCO subset relevance metrics still require a dedicated rank/ID evaluation step; the existing HARE probe's oracle recall does not measure judged relevance. No official full-corpus MS MARCO score or independent acceptance result is implied.
+
+
+#### Native MS MARCO export completed and first 1000-query tuning experiment (2026-12-25)
+
+Operator console output confirms successful `embed_msmarco.py` export to `../data/bench/msmarco-100k` (relative to build), using BGE-large-en-v1.5 Q8_0 GGUF, bert architecture, D=1024, explicit empty document prefix and query prefix `Represent this sentence for searching relevant passages: `. Exported 100000 base and 2000 query records, L2 normalized, zero blank lines skipped, embedding-manifest.json produced. This verifies reported wrapper execution, including its validation path, not independent recomputation of the full vector/model hashes. Tuning uses only the first 1000 query records; the remaining 1000 are reserved.
+
+First single-run instrumented native R6 T4/LUT8-B4 FP64 graph-free experiment: N=100000, Q=1000, D=1024, k=10, pool=200, normalized L2, same M1 Pro reference. Operator ran the query-statistics analyzer with 10000 query-level bootstrap draws and default seed 20261225. Console measurements:
+
+| Operating point | Coarse capture | Recall@10 | Bootstrap 95% interval | Perfect queries / 1000 | Mean search ms | Search p95 ms |
+|---|---:|---:|---|---:|---:|---:|
+| R6 exhaustive | — | .98860 | [.98660,.99050] | 886 | 135.16432 | 139.32063 |
+| R6 C10 | .71930 | .71930 | [.71070,.72770] | 25 | 4.63206 | 4.78787 |
+| R6 C50 | .98160 | .97280 | [.96950,.97600] | 766 | 4.69870 | 4.84679 |
+| R6 C100 | .99590 | .98520 | [.98290,.98740] | 854 | 4.78380 | 4.93679 |
+| R6 C200 | .99930 | .98800 | [.98590,.99000] | 880 | 4.96218 | 5.11829 |
+| R6 C500 | 1 | .98860 | [.98660,.99050] | 886 | 5.49089 | 5.66317 |
+| R6 C1000 | 1 | .98860 | [.98660,.99050] | 886 | 6.34164 | 6.55188 |
+| R6 C=N | 1 | .98860 | [.98660,.99050] | 886 | 169.28096 | 175.93967 |
+| Q4 exhaustive | — | .91240 | [.90780,.91700] | 326 | 126.46401 | 130.54021 |
+| Q8 exhaustive | — | .99200 | [.99030,.99360] | 921 | 90.93204 | 93.94712 |
+
+R6 native payload 920 B/vector (87.73804 MiB), coarse 14,400,000 bytes, residual 77,600,000 bytes, zero rotation matrix bytes, 1024 cached sign bytes; Q4/Q8 512/1024 B/vector. R6/Q4/Q8 query encode 2.93596/.24338/.25979 us; corpus encode 1.02864/.02817/.02893 s. R6 exhaustive MAE/RMSE .00098/.00124, Q4 .03457/.03804, Q8 .00177/.00261. FP32 oracle 89.61440 s for all 1000 queries. C100 coarse/select/fine 4.41389/.22283/.14708 ms; C200 4.41389/.25528/.29301 ms; C500 4.41389/.34222/.73477 ms. Search times exclude query encoding. C200 observed mean ratio vs exhaustive Q8 approximately 18.32x, 10.15625% lower encoded payload, but not matched recall or production ANN; memory is payload, not RSS. Single-run p95, not worst across repeated runs.
+
+Paired C100->C200 delta .00280, bootstrap interval [.00170,.00400], 27 improved, 972 unchanged, 1 worsened by match count. Unlike the prior 50-query result, the paired pointwise percentile interval excludes zero on this tuning sample. The increase costs .17838 ms/query (approximately 3.73%) and gains 28 net neighbor positions out of 10000. Candidate expansion is not monotone per query. C100 misses 148 positions (41 coarse, 107 refinement); C200 misses 120 (7 coarse, 113 refinement); C500 misses 114 (0 coarse, 114 refinement). C200 has 880 perfect queries and 120 queries with exactly nine matches; exhaustive has 886 perfect and 114 queries with exactly nine matches, inferred from totals. C100 has 146 imperfect queries and 148 missing positions; exact histogram requires raw stats. C500 matches exhaustive aggregate recall, not necessarily retrieved IDs. The last six net positions gained from C200 to C500 cost .52871 ms/query (~10.65%).
+
+Both C100 and C200 pointwise bootstrap lower bounds exceed the .98 target on this tuning sample. Compared with Shakespeare (50 queries), C200 interval width fell from 1.80 to .41 percentage points, and the Q8-to-C200 recall gap from 1.20 to .40 points; different datasets prevent attributing the width change solely to sample size. R6 does not show perfect coarse capture at C200 on MS MARCO. This is stronger tuning evidence, not an independent acceptance pass or a calibrated guarantee. Query-level intervals assume representative exchangeable queries; selection-adjustment and semantic clustering remain unresolved. Relevance against qrels has not yet been measured. No official full-corpus MS MARCO/BEIR score, matched-recall FAISS comparison or general superiority claim.
+
+Reproduce from build:
+
+```sh
+./rabitq_extended_probe 100000 1000 10 200 \
+  ../data/bench/msmarco-100k/base.fvecs ../data/bench/msmarco-100k/queries.fvecs \
+  --hare-only --hare-bits 6 --coarse-lut 8 --native-split \
+  --coarse-block 4 --coarse-transpose \
+  --csv bench/hare6-msmarco.csv --query-stats bench/hare6-msmarco-per-query.csv
+python3 ../tools/hare_query_stats.py bench/hare6-msmarco-per-query.csv \
+  --out bench/hare6-msmarco-statistics.json --draws 10000 --compare-c 100 200
+```
+
+All new measurements are operator-provided console output. Raw per-query CSV, JSON report, and embedding manifest have not been independently inspected in this entry. No acceptance-query retrieval results observed. Next: repeated R5/R6 and U4/T4 tuning with a predeclared selection policy, then frozen evaluation on the reserved 1000 queries; relevance-rank export and matched-recall FAISS comparisons on identical vectors remain outstanding.
