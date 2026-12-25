@@ -96,10 +96,17 @@ def main():
     parser.add_argument("--min-recall", type=fraction, default=0.98)
     parser.add_argument("--recall-margin", type=fraction, default=0.0,
                         help="additional tuning recall fraction; acceptance threshold unchanged")
-    parser.add_argument("--objective", choices=["mean", "p95", "payload", "recall"], default="mean")
+    parser.add_argument("--objective", choices=["mean", "p95", "payload", "recall", "utility"], default="mean")
     parser.add_argument("--max-mean-ms", type=float)
     parser.add_argument("--max-p95-ms", type=float)
     parser.add_argument("--max-payload-mib", type=float)
+    utility_options = ("recall-bonus", "recall-saturation", "preferred-mean-ms",
+                       "preferred-payload-mib", "preferred-p95-ms",
+                       "latency-overage-weight", "latency-overage-exponent",
+                       "payload-overage-weight", "payload-overage-exponent",
+                       "p95-overage-weight", "p95-overage-exponent")
+    for option in utility_options:
+        parser.add_argument("--"+option, type=float)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.min_recall + args.recall_margin > 1:
@@ -109,6 +116,23 @@ def main():
     for value in (args.max_mean_ms, args.max_p95_ms, args.max_payload_mib):
         if value is not None and not 0 <= value < float("inf"):
             parser.error("budgets must be finite and nonnegative")
+    utility_args = []
+    for option in utility_options:
+        value = getattr(args, option.replace("-", "_"))
+        if value is None:
+            continue
+        if not 0 <= value < float("inf"):
+            parser.error("utility parameters must be finite and nonnegative")
+        if option.endswith("-exponent") and value < 1:
+            parser.error("overage exponents must be >= 1")
+        if option == "recall-saturation" and value == 0:
+            parser.error("recall saturation must be positive")
+        utility_args.extend(["--"+option, str(value)])
+    if args.objective == "utility":
+        if not any((args.preferred_mean_ms, args.preferred_payload_mib, args.preferred_p95_ms)):
+            parser.error("utility requires at least one positive preferred budget")
+    elif utility_args:
+        parser.error("utility parameters require --objective utility")
     jobs = plan(args.bits, args.layouts, args.repeats, args.seed)
     commands = []
     for rep, bits, layout in jobs:
@@ -128,6 +152,7 @@ def main():
                         ("--max-payload-mib", args.max_payload_mib)):
         if value is not None:
             selector.extend([flag, str(value)])
+    selector.extend(utility_args)
     selector.extend(str(item[4]) for item in commands)
     if args.dry_run:
         for item in commands:
