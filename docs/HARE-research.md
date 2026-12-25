@@ -251,3 +251,40 @@ python3 ../tools/hare_policy_sweep.py --out bench/hare-policy-sweep \
 ```
 
 Future direction: versioned named administrative KV profiles, separate from codec configuration and hard constraints; community evidence with hardware, workload, compiler, policy and validation provenance. M1 Pro is an intentional accessible development baseline rather than a hardware availability constraint. Cross-platform measurements remain future work.
+
+
+#### Completed policy sensitivity grid: operator results (2026-12-25)
+
+The operator reported manifest status `complete`, 60 policy combinations and 60 completed cells for the default grid above. Selection counts:
+
+| Residual depth | Layout | Kernel | LUT precision | Candidates | Selected cells | Grid share |
+|---|---|---|---|---:|---:|---:|
+| R6 | transpose4 | LUT8-B4 | FP64 | 100 | 18/60 | 30% |
+| R6 | transpose4 | LUT8-B4 | FP64 | 200 | 42/60 | 70% |
+
+All 60 cells selected an admissible measured point. R6, transpose4 and LUT8-B4 were invariant across this sampled policy grid; the candidate count changed. No U4 point was selected. This is a useful distinction between representation/layout choices and operational search effort. On this fixed representation, C can be changed without re-encoding the stored corpus in the research implementation. A future production interface could expose operational profiles without forcing an index rebuild, subject to independently validated bounds and concurrency/lifetime semantics. A kernel change need not itself imply a storage change if the physical layout is compatible.
+
+The underlying repeated measurements for the two selected points remain:
+
+| C | Minimum tuning recall | Mean incl. query encoding (ms) | Worst run search p95 (ms) | Payload MiB |
+|---:|---:|---:|---:|---:|
+| 100 | .982 | 4.32104 | 4.65283 | 87.73804 |
+| 200 | .986 | 4.51901 | 4.84087 | 87.73804 |
+
+C200 buys 0.40 percentage points of measured tuning recall for approximately 4.58% additional mean latency and unchanged payload. The earlier C100 additional-query acceptance failure (.9764 against .98) remains recorded; C200 has not passed independent acceptance.
+
+Interpretation and scope:
+
+- The 18/42 counts describe the deliberately chosen finite policy grid, not probabilities, confidence levels or a population of actual administrators.
+- The grid varies mean latency preference, latency penalty weight and recall bonus only. Payload preference is fixed at 80 MiB and the search p95 penalty is disabled. The .98 acceptance floor and zero fixed tuning margin remain unchanged.
+- The study reuses the same 28 measured operating points, N=100000, Q=50, D=1024, k=10, normalized L2, M1 Pro. It is not 60 new benchmark runs. R5/R6 and U4/T4 were measured; FP64 was fixed, so its invariance cannot establish a precision preference. No conclusion about other workloads, hardware, kernels or depths follows from these counts.
+- Results are based on the operator's pasted manifest summary, not independently inspected raw sweep CSVs, logs or hashes. Exact cell-by-cell transition boundaries remain to be inspected.
+- Policy sensitivity characterizes decision robustness within the measured evidence and selected preference range, not out-of-sample algorithm robustness.
+
+#### Administrative policy profiles and community evidence (design direction)
+
+Introduce versioned named KV policy profiles (e.g. balanced, latency-sensitive, memory-constrained, quality-oriented, tail-sensitive), with explicit parameters and reproducible provenance. Keep three independent domains: codec configuration (how), hard constraints (what is admissible), and utility policy (what is worthwhile). Existing CLI control suffices for external programs today; profile-file support and its validation remain future implementation work. Profiles should be illustrative until justified by empirical evidence, not universal hardware recommendations.
+
+Community contributions should preserve hardware and power/clock configuration, compiler/flags, software revision, workload and dataset provenance, raw measurements, policy/version, selected point and independent evaluation, including negative outcomes. Policies can be transferred and replayed; measurements are contextual and selections should be locally determined. The M1 Pro reference is intentionally accessible commodity hardware, not the limit of available hardware. Other platforms and energy measurements remain research directions, not established results.
+
+Guiding principle: constraints define what is acceptable; utility defines what is worthwhile; evidence determines what is achievable. Local-first operation and portable, efficient implementations are broader Schmate design motivations.
