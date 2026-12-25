@@ -212,3 +212,19 @@ Because historical text partitioning and role prefixes are unknown, exact vector
 The failed additional-query acceptance experiment motivates a separate, optional tuning margin. `hare_tune --min-recall 0.98 --recall-margin 0.005` requires observed minimum tuning recall of 0.985 while preserving 0.98 as the frozen evaluation threshold. Default margin zero preserves the prior selection policy. Invalid sums above one are rejected. The JSON report records the acceptance constraints separately from the tuning policy; KV comments record both thresholds without adding persistent configuration fields. The Python experiment driver forwards the optional margin. The evaluator continues to use the original acceptance constraints.
 
 The margin is a heuristic engineering policy, not a confidence interval or a guarantee of out-of-sample recall. On the earlier 50-query measurements, C100 (.982) would be excluded and C200 (.986) would qualify; this is a retrospective illustration, not a new independent validation. The 500 additional queries are now observed development evidence and must not serve as a fresh acceptance sample for a policy chosen in response to their outcome. A new, provenance-controlled query set is needed. No new runtime measurements are claimed.
+
+
+### Continuous utility policy (2026-12-25)
+
+Inspired by Schmate Display Evidence's configurable bonus and convex overage policy, HARE-Tune now offers an opt-in `--objective utility`. The independent research header `include/hnswlib/hare_utility.h` defines a deterministic decision policy, not persistent codec parameters. Hard constraints (including an optional fixed tuning margin) are applied before Pareto filtering. Utility ranks the remaining points by recall reward minus mean latency, payload and search-only p95 overage penalties. Recall reward is bonus * (1 - exp(-max(0, recall - acceptance_target)/saturation)). Each resource penalty is weight * max(0, measured/preferred - 1)^exponent; zero preferred budget disables that term, and at least one positive preferred budget is required. Defaults: bonus .05, saturation .005 (recall fraction), each weight .25 and exponent 2. These are illustrative policy defaults, not calibrated constants. Exponents >=1, finite nonnegative weights/budgets, positive saturation. No benefit for reducing a resource below its preferred budget in the utility itself; existing deterministic mean/p95/bytes/recall/name/C tie-break applies. Scores are independent of candidate population. The optional fixed margin remains available, default zero. No acceptance threshold is relaxed.
+
+The selector prints component scores for all feasible Pareto points and exports the selected score and policy in optional JSON; the seven KV settings remain unchanged. The Python runner forwards policy options. The evaluator still uses the original hard constraints, not utility scores. Replay existing CSVs without generating new embeddings or timing runs:
+
+```sh
+./hare_tune --min-recall 0.98 --objective utility \
+  --preferred-mean-ms 4 --preferred-payload-mib 80 \
+  --config bench/hare-utility.conf --json bench/hare-utility.json \
+  bench/hare-auto-100k/*.two_stage.csv
+```
+
+These budgets are examples, not requirements. On the four previously reported repeated Pareto points the illustrative policy favors R6 T4 C200 over C100, based on the recorded rounded measurements, not a fresh run or independent acceptance. The policy may be varied to study decision robustness; no new performance evidence or validation is implied. The additional 500 queries previously examined remain development evidence. New provenance-controlled evaluation queries are required for acceptance. No optimizer library, SIMD changes, persistent format changes or production HIX activation.
