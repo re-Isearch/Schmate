@@ -187,9 +187,15 @@ static Objective parse_objective(const std::string& s) {
 struct Constraints {
     double recall=0, mean=std::numeric_limits<double>::infinity(),
            p95=std::numeric_limits<double>::infinity(), mib=std::numeric_limits<double>::infinity();
+    double recall_margin=0;
+    double tuning_recall() const { return recall+recall_margin; }
+    void validate() const {
+        if (recall_margin>1 || tuning_recall()>1)
+            throw std::invalid_argument("min recall plus recall margin must not exceed 1");
+    }
 };
 static bool feasible(const Point& p, size_t n, const Constraints& c) {
-    return p.recall>=c.recall && p.mean()<=c.mean && p.worst_p95<=c.p95
+    return p.recall>=c.tuning_recall()-1e-12 && p.mean()<=c.mean && p.worst_p95<=c.p95
         && double(p.bytes)*double(n)/1048576<=c.mib;
 }
 static bool dominates(const Point& a,const Point& b) {
@@ -253,7 +259,8 @@ static void export_selection(std::ostream& out,const Study& s,const Constraints&
     json_number(out,c.mean);
     out<<", \"max_search_p95_ms\": "; json_number(out,c.p95);
     out<<", \"max_payload_mib\": "; json_number(out,c.mib);
-    out<<"},\n  \"inputs\": [";
+    out<<"},\n  \"tuning_policy\": {\"recall_margin\": "<<c.recall_margin
+       <<", \"min_tuning_recall\": "<<c.tuning_recall()<<"},\n  \"inputs\": [";
     for(size_t i=0;i<files.size();++i) { if(i) out<<", "; json_string(out,files[i]); }
     out<<"],\n  \"selection\": ";
     if(!p) out<<"null";
@@ -274,11 +281,13 @@ static void export_selection(std::ostream& out,const Study& s,const Constraints&
     out<<",\n  \"held_out_validated\": false,\n  \"hardware_revision_verified\": false\n}\n";
     if(!out) throw std::runtime_error("JSON export failed");
 }
-static void export_config(std::ostream& out,const Study& s,Objective objective,const Point& p) {
+static void export_config(std::ostream& out,const Study& s,const Constraints& constraints,Objective objective,const Point& p) {
     const auto& c=p.config;
     out<<std::setprecision(10)
        <<"# HARE-Tune research preferences (not an active HIX codec)\n"
        <<"# Objective: "<<objective_name(objective)<<"; N="<<s.n<<" Q="<<s.q<<" D="<<s.dim<<" k="<<s.k<<"\n"
+       <<"# Acceptance recall: "<<constraints.recall<<"; tuning margin: "<<constraints.recall_margin
+       <<"; required tuning recall: "<<constraints.tuning_recall()<<"\n"
        <<"# Minimum observed recall: "<<p.recall<<"; runs: "<<p.runs<<"\n"
        <<"# Mean ms incl. query encoding: "<<p.mean()<<"; worst search p95 ms: "<<p.worst_p95<<"\n"
        <<"# Payload MiB: "<<double(p.bytes)*s.n/1048576<<"\n"
@@ -312,6 +321,13 @@ static void self_test() {
         && f[0]->recall==.96 && f[0]->worst_p95==5,"aggregation/frontier");
     Constraints c; c.recall=.98;
     f=frontier(s,c); check(f.size()==1 && f[0]->bytes==920,"recall filtering");
+    c.recall_margin=.01; c.validate();
+    check(frontier(s,c).size()==1,"margin boundary");
+    c.recall_margin=.011; check(frontier(s,c).empty(),"margin exclusion");
+    c.recall_margin=.03;
+    bool rejected=false; try { c.validate(); } catch(const std::invalid_argument&) { rejected=true; }
+    check(rejected,"impossible recall margin");
+    c.recall_margin=0;
     c.mib=.08; check(frontier(s,c).empty(),"infeasible memory budget");
     f=frontier(s,Constraints{},Objective::Recall);
     check(f.front()->bytes==920,"recall objective");
@@ -327,7 +343,7 @@ static void self_test() {
         && json.str().find("a\\\"b.csv")!=std::string::npos
         && json.str().find("\"max_mean_ms\": null")!=std::string::npos,"JSON selection");
     std::ostringstream kv;
-    export_config(kv,s,Objective::P95,*f.front());
+    export_config(kv,s,Constraints{},Objective::P95,*f.front());
     check(kv.str().find("hare_residual_bits=6\nhare_layout=split\nhare_kernel=lut8-u4\nhare_precision=FP64\nhare_search=two-stage\nhare_candidates=20\nhare_seed=20261223\n")!=std::string::npos,"KV export");
     std::ostringstream empty;
     export_selection(empty,s,c,Objective::Mean,nullptr,{});
@@ -343,23 +359,25 @@ int main(int argc,char** argv) {
         for (int i=1;i<argc;++i) {
             const std::string arg=argv[i];
             if (arg=="--help") {
-                std::cout<<"hare_tune [--min-recall fraction] [--max-mean-ms ms] [--max-p95-ms ms] [--max-payload-mib MiB] [--objective mean|p95|payload|recall] [--json path] [--config path] native.two_stage.csv ...\n";
+                std::cout<<"hare_tune [--min-recall fraction] [--recall-margin fraction] [--max-mean-ms ms] [--max-p95-ms ms] [--max-payload-mib MiB] [--objective mean|p95|payload|recall] [--json path] [--config path] native.two_stage.csv ...\n";
                 return 0;
             }
             if(arg=="--objective" || arg=="--json" || arg=="--config") {
                 if(++i==argc) throw std::invalid_argument("missing value for "+arg);
                 if(arg=="--objective") objective=parse_objective(argv[i]);
                 else { auto& path=arg=="--json"?json_path:config_path; path=argv[i]; if(path.empty()) throw std::invalid_argument("empty output path"); }
-            } else if (arg=="--min-recall" || arg=="--max-mean-ms" || arg=="--max-p95-ms" || arg=="--max-payload-mib") {
+            } else if (arg=="--min-recall" || arg=="--recall-margin" || arg=="--max-mean-ms" || arg=="--max-p95-ms" || arg=="--max-payload-mib") {
                 if (++i==argc) throw std::invalid_argument("missing value for "+arg);
                 const double v=number(argv[i]);
                 if (arg=="--min-recall") { if(v>1) throw std::invalid_argument("recall is a fraction in [0,1]"); c.recall=v; }
+                else if (arg=="--recall-margin") c.recall_margin=v;
                 else if (arg=="--max-mean-ms") c.mean=v;
                 else if (arg=="--max-p95-ms") c.p95=v;
                 else c.mib=v;
             } else if (arg.rfind("--",0)==0) throw std::invalid_argument("unknown option: "+arg);
             else files.push_back(arg);
         }
+        c.validate();
         if(files.empty()) throw std::invalid_argument("supply native two-stage CSVs; see --help");
         std::sort(files.begin(),files.end());
         if(std::adjacent_find(files.begin(),files.end())!=files.end())
@@ -391,7 +409,7 @@ int main(int argc,char** argv) {
             if(existing.good()) throw std::runtime_error("KV output already exists: "+config_path);
             std::ofstream out(config_path);
             if(!out) throw std::runtime_error("cannot open KV output: "+config_path);
-            export_config(out,study,objective,*f.front());
+            export_config(out,study,c,objective,*f.front());
             out.close();
             if(!out) throw std::runtime_error("cannot close KV output");
         }
@@ -401,6 +419,8 @@ int main(int argc,char** argv) {
                  <<"; "<<study.points.size()<<" measured operating points\n"
                  <<"Repeated rows: minimum recall, mean of run means incl. query encoding, maximum search-only p95.\n"
                  <<"Payload only; excludes scratch, rotation state, graph, RSS. Same-machine inputs required; CSV cannot verify hardware or revision.\n";
+        std::cout<<"Acceptance recall="<<c.recall<<"; tuning margin="<<c.recall_margin
+                 <<"; required tuning recall="<<c.tuning_recall()<<"\n";
         if(f.empty()) { std::cout<<"No measured configuration satisfies constraints.\n"; return 2; }
         std::cout<<std::fixed<<std::setprecision(5)
                  <<"Pareto frontier (objective="<<objective_name(objective)<<"):\n"
