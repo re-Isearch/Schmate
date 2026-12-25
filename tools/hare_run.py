@@ -94,12 +94,16 @@ def main():
     parser.add_argument("--repeats", type=positive, default=3)
     parser.add_argument("--seed", type=int, default=20261224)
     parser.add_argument("--min-recall", type=fraction, default=0.98)
+    parser.add_argument("--recall-margin", type=fraction, default=0.0,
+                        help="additional tuning recall fraction; acceptance threshold unchanged")
     parser.add_argument("--objective", choices=["mean", "p95", "payload", "recall"], default="mean")
     parser.add_argument("--max-mean-ms", type=float)
     parser.add_argument("--max-p95-ms", type=float)
     parser.add_argument("--max-payload-mib", type=float)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.min_recall + args.recall_margin > 1:
+        parser.error("min recall plus recall margin must not exceed 1")
     if not args.k <= args.pool <= args.n:
         parser.error("require k <= pool <= n")
     for value in (args.max_mean_ms, args.max_p95_ms, args.max_payload_mib):
@@ -116,6 +120,7 @@ def main():
                    "--coarse-lut", "8", *flags, "--csv", str(prefix)]
         commands.append((rep, bits, layout, prefix, pathlib.Path(str(prefix) + suffix), command))
     selector = [str(args.selector.resolve()), "--min-recall", str(args.min_recall),
+                "--recall-margin", str(args.recall_margin),
                 "--objective", args.objective, "--config", str(args.out / "selected.conf"),
                 "--json", str(args.out / "report.json")]
     for flag, value in (("--max-mean-ms", args.max_mean_ms),
