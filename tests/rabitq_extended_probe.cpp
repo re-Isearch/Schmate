@@ -5,7 +5,7 @@
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
 //                           [--base-seed 1337] [--sweep] [--dense]
-//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv results.csv]
+//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv results.csv] [--query-stats queries.csv]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -67,7 +67,7 @@ struct Options {
     bool dense = false;  // manual low-bit, all-dimension correction control
     bool hadamard = false; // compare opt-in fast seeded Walsh-Hadamard
     bool two_stage = false; // sign-only shortlist + full residual rerank
-    std::string base_file, query_file, csv_file;
+    std::string base_file, query_file, csv_file, query_stats_file;
     bool hare_only = false;
     unsigned hare_bits = 0; // 0 selects all residual depths
     unsigned coarse_lut = 0;
@@ -118,11 +118,17 @@ struct Dataset {
     std::vector<std::vector<float>> synthetic_centers;
 };
 
+struct QueryOutcome {
+    size_t matches, coarse_matches;
+    double scan_ms, select_ms, fine_ms;
+};
+
 struct Results {
     size_t topk_correct = 0, depth10_correct = 0, pool_correct = 0;
     double sum_error = 0.0, sum_abs_error = 0.0, sum_squared_error = 0.0;
     double encode_data_s = 0.0, encode_query_s = 0.0, scan_s = 0.0;
     std::vector<double> scan_ms;
+    std::vector<QueryOutcome> outcomes;
 };
 
 struct Variant {
@@ -146,6 +152,7 @@ struct TwoStageResult {
     size_t coarse_ceiling_correct = 0, final_correct = 0;
     double coarse_scan_s = 0, coarse_select_s = 0, fine_rerank_s = 0;
     std::vector<double> total_ms;
+    std::vector<QueryOutcome> outcomes;
 };
 
 // Probe-only query-local tables for the existing RBD2/RDH2 layout.
@@ -409,6 +416,10 @@ static Options parse(int argc, char** argv) {
         if (std::string(argv[i]) == "--csv") {
             if (++i == argc) throw std::invalid_argument("--csv needs a path");
             cfg.csv_file = argv[i];
+        } else if (std::string(argv[i]) == "--query-stats") {
+            if (++i == argc || !*argv[i] || !cfg.query_stats_file.empty())
+                throw std::invalid_argument("--query-stats needs one new output path");
+            cfg.query_stats_file = argv[i];
         } else if (std::string(argv[i]) == "--base-seed") {
             if (++i == argc) throw std::invalid_argument("--base-seed needs a value");
             const auto v = std::stoull(argv[i]);
@@ -464,7 +475,7 @@ static Options parse(int argc, char** argv) {
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv output.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv output.csv] [--query-stats queries.csv]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -653,12 +664,17 @@ static void scan(const Options& cfg, const Dataset& data,
                 v.result.sum_abs_error += std::abs(error);
                 v.result.sum_squared_error += error * error;
             }
+            const size_t previous_topk = v.result.topk_correct;
             for (size_t j = 0; j < cfg.pool; ++j) {
                 if (!is_truth[ranked[j].second]) continue;
                 if (j < cfg.k) ++v.result.topk_correct;
                 if (j < depth10) ++v.result.depth10_correct;
                 ++v.result.pool_correct;
             }
+
+            if (!cfg.query_stats_file.empty())
+                v.result.outcomes.push_back({v.result.topk_correct - previous_topk, 0,
+                                             1000.0 * elapsed, 0, 0});
 
             // TRUE two-stage retrieval, separate from the exhaustive
             // all-vector dense baseline above. Stage 1 computes only
@@ -719,6 +735,8 @@ static void scan(const Options& cfg, const Dataset& data,
                         const double select_elapsed =
                             seconds(select_start, Clock::now());
 
+                        const size_t previous_coarse = t.coarse_ceiling_correct;
+                        const size_t previous_final = t.final_correct;
                         for (size_t j = 0; j < t.candidates; ++j)
                             if (is_truth[shortlist[j].second])
                                 ++t.coarse_ceiling_correct;
@@ -747,6 +765,11 @@ static void scan(const Options& cfg, const Dataset& data,
                         t.fine_rerank_s += fine_elapsed;
                         t.total_ms.push_back(1000.0 *
                             (coarse_elapsed + select_elapsed + fine_elapsed));
+                        if (!cfg.query_stats_file.empty())
+                            t.outcomes.push_back({t.final_correct - previous_final,
+                                t.coarse_ceiling_correct - previous_coarse,
+                                1000.0 * coarse_elapsed, 1000.0 * select_elapsed,
+                                1000.0 * fine_elapsed});
                     }
                 }
             }
@@ -854,9 +877,73 @@ static void append_two_stage_csv(const Options& cfg, const Dataset& data,
     if (!out) throw std::runtime_error("two-stage CSV write failed: " + file);
 }
 
+// Separate single-run diagnostic output; never append repeated queries.
+static void write_query_stats(const Options& cfg, const Dataset& data,
+                              const std::vector<Variant>& variants,
+                              const std::vector<TwoStageResult>& stages) {
+    if (cfg.query_stats_file.empty()) return;
+    std::ifstream existing(cfg.query_stats_file);
+    if (existing.good()) throw std::runtime_error("query stats output already exists");
+    std::ofstream out(cfg.query_stats_file);
+    if (!out) throw std::runtime_error("cannot open query stats output");
+    out << "dataset,base_file,query_file,N,Q,D,metric,normalized,k,mode,search,"
+           "layout,kernel,precision,native_storage,candidates,query_id,matches,"
+           "coarse_matches,scan_ms,select_ms,fine_ms,total_ms\n";
+    out << std::setprecision(17);
+    const auto config = cfg.hare_config();
+    auto write = [&](const Variant& v, const std::vector<QueryOutcome>& rows,
+                     const TwoStageResult* stage) {
+        if (rows.size() != data.queries.count)
+            throw std::logic_error("incomplete query outcomes");
+        size_t matches = 0, coarse = 0;
+        for (size_t q = 0; q < rows.size(); ++q) {
+            const auto& r = rows[q];
+            matches += r.matches;
+            coarse += r.coarse_matches;
+            if (r.matches > cfg.k || (stage && (r.matches > r.coarse_matches ||
+                                                r.coarse_matches > cfg.k)))
+                throw std::logic_error("invalid query match counts");
+            out << (data.real_embeddings ? "fvecs" : "synthetic-base-" +
+                        std::to_string(cfg.synthetic_base_seed)) << ','
+                << csv_quote(cfg.base_file) << ',' << csv_quote(cfg.query_file) << ','
+                << data.base.count << ',' << data.queries.count << ','
+                << data.base.dim << ",L2,true," << cfg.k << ',' << v.name << ','
+                << (stage ? "two-stage" : "exhaustive") << ','
+                << (v.native_split || stage ? hnswlib::hare_layout_name(config.layout) : "interleaved") << ','
+                << (stage ? hnswlib::hare_kernel_name(config.kernel) : "full-distance") << ','
+                << (stage ? (cfg.coarse_lut ? (cfg.coarse_lut_f32 ? "FP32" : "FP64") : "none") : "none") << ','
+                << (v.native_split ? "true" : "false") << ','
+                << (stage ? stage->candidates : data.base.count) << ',' << q << ','
+                << r.matches << ',';
+            if (stage) out << r.coarse_matches;
+            out << ',' << r.scan_ms << ',' << r.select_ms << ',' << r.fine_ms << ','
+                << (stage ? stage->total_ms.at(q) : v.result.scan_ms.at(q)) << '\n';
+        }
+        if (matches != (stage ? stage->final_correct : v.result.topk_correct) ||
+            (stage && coarse != stage->coarse_ceiling_correct))
+            throw std::logic_error("query counts disagree with aggregate");
+    };
+    for (const auto& v : variants) write(v, v.result.outcomes, nullptr);
+    for (const auto& t : stages) {
+        const auto& v = variants[t.variant_index];
+        if (t.candidates == data.base.count)
+            for (size_t q = 0; q < t.outcomes.size(); ++q)
+                if (t.outcomes[q].matches != v.result.outcomes.at(q).matches)
+                    throw std::logic_error("C=N disagrees with exhaustive per-query recall");
+        write(v, t.outcomes, &t);
+    }
+    out.close();
+    if (!out) throw std::runtime_error("query stats write failed");
+}
+
 int main(int argc, char** argv) {
     try {
         const Options cfg = parse(argc, argv);
+        if (!cfg.query_stats_file.empty()) {
+            std::ifstream existing(cfg.query_stats_file);
+            if (existing.good() || cfg.query_stats_file == cfg.csv_file)
+                throw std::invalid_argument("--query-stats requires a new distinct file");
+        }
         const Dataset data = make_dataset(cfg);
         const size_t dim = data.base.dim;
         const size_t depth10 = std::min(cfg.pool, cfg.k > cfg.pool / 10
@@ -1110,6 +1197,7 @@ int main(int argc, char** argv) {
         }
         append_csv(cfg, data, variants);
         append_two_stage_csv(cfg, data, variants, two_stage);
+        write_query_stats(cfg, data, variants, two_stage);
         std::cout << "NOTE: exhaustive CODEC ranking only. This is not HNSW "
                      "latency, HNSW recall, BEIR relevance, or compressed "
                      "process RSS. Both original FP32 matrices and all "
@@ -1120,7 +1208,7 @@ int main(int argc, char** argv) {
         std::cerr << "rabitq_extended_probe: " << e.what() << '\n'
                   << "Usage: rabitq_extended_probe [N] [Q] [k] [pool] "
                      "[base.fvecs query.fvecs] [--base-seed value] "
-                     "[--sweep] [--dense] [--csv output.csv]\n";
+                     "[--sweep] [--dense] [--csv output.csv] [--query-stats queries.csv]\n";
         return 1;
     }
 }
