@@ -107,6 +107,7 @@ def main():
                        "p95-overage-weight", "p95-overage-exponent")
     for option in utility_options:
         parser.add_argument("--"+option, type=float)
+    parser.add_argument("--policy", type=pathlib.Path, help="versioned KV profile for utility objective")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.min_recall + args.recall_margin > 1:
@@ -129,9 +130,9 @@ def main():
             parser.error("recall saturation must be positive")
         utility_args.extend(["--"+option, str(value)])
     if args.objective == "utility":
-        if not any((args.preferred_mean_ms, args.preferred_payload_mib, args.preferred_p95_ms)):
+        if not args.policy and not any((args.preferred_mean_ms, args.preferred_payload_mib, args.preferred_p95_ms)):
             parser.error("utility requires at least one positive preferred budget")
-    elif utility_args:
+    elif utility_args or args.policy:
         parser.error("utility parameters require --objective utility")
     jobs = plan(args.bits, args.layouts, args.repeats, args.seed)
     commands = []
@@ -152,6 +153,8 @@ def main():
                         ("--max-payload-mib", args.max_payload_mib)):
         if value is not None:
             selector.extend([flag, str(value)])
+    if args.policy:
+        selector.extend(["--policy", str(args.policy.resolve())])
     selector.extend(utility_args)
     selector.extend(str(item[4]) for item in commands)
     if args.dry_run:
@@ -162,7 +165,14 @@ def main():
     for path in (args.base, args.query, args.probe, args.selector):
         if not path.is_file():
             parser.error(f"missing input: {path}")
+    if args.policy and not args.policy.is_file():
+        parser.error(f"missing policy: {args.policy}")
     args.out.mkdir(parents=True, exist_ok=False)
+    if args.policy:
+        # Freeze the supplied bytes before benchmarking; the selector reads this copy.
+        frozen = args.out / "policy.conf"
+        frozen.write_bytes(args.policy.read_bytes())
+        selector[selector.index("--policy")+1] = str(frozen.resolve())
     manifest = {
         "schema_version": 1, "status": "running", "shuffle_seed": args.seed,
         "platform": platform.platform(), "machine": platform.machine(),
@@ -173,6 +183,9 @@ def main():
                  for item in commands],
         "selector": selector, "held_out_validated": False,
     }
+    if args.policy:
+        manifest["policy_source"] = str(args.policy.resolve())
+        manifest["inputs_sha256"]["policy"] = {"path": str(frozen.resolve()), "sha256": digest(frozen)}
     manifest_path = args.out / "manifest.json"
 
     def record():
@@ -193,6 +206,8 @@ def main():
             sweep = current
             manifest["jobs"][i]["status"] = "complete"
             record()
+        if args.policy and digest(frozen) != manifest["inputs_sha256"]["policy"]["sha256"]:
+            raise RuntimeError("frozen policy changed during benchmark")
         with (args.out / "selection.log").open("x") as log:
             result = subprocess.run(selector, stdout=log, stderr=subprocess.STDOUT)
         print((args.out / "selection.log").read_text(), end="")
