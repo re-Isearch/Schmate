@@ -240,6 +240,65 @@ static std::vector<const Point*> frontier(const Study& s,const Constraints& c, O
     });
     return result;
 }
+// A profile is a complete, versioned snapshot of preferences, not constraints.
+// Use the same field map for CLI and profile parsing.
+using PolicyFields = std::map<std::string,double HareUtilityPolicy::*>;
+static const PolicyFields& policy_fields() {
+    static const PolicyFields fields{
+        {"recall_bonus",&HareUtilityPolicy::recall_bonus},
+        {"recall_saturation",&HareUtilityPolicy::recall_saturation},
+        {"preferred_mean_ms",&HareUtilityPolicy::preferred_mean_ms},
+        {"preferred_payload_mib",&HareUtilityPolicy::preferred_payload_mib},
+        {"preferred_p95_ms",&HareUtilityPolicy::preferred_p95_ms},
+        {"latency_overage_weight",&HareUtilityPolicy::latency_overage_weight},
+        {"latency_overage_exponent",&HareUtilityPolicy::latency_overage_exponent},
+        {"payload_overage_weight",&HareUtilityPolicy::payload_overage_weight},
+        {"payload_overage_exponent",&HareUtilityPolicy::payload_overage_exponent},
+        {"p95_overage_weight",&HareUtilityPolicy::p95_overage_weight},
+        {"p95_overage_exponent",&HareUtilityPolicy::p95_overage_exponent}};
+    return fields;
+}
+struct PolicyProfile {
+    std::string name, revision;
+    HareUtilityPolicy policy;
+};
+static std::string trim_policy(const std::string& s) {
+    const auto first=s.find_first_not_of(" \t\r\n");
+    if(first==std::string::npos) return {};
+    return s.substr(first,s.find_last_not_of(" \t\r\n")-first+1);
+}
+static PolicyProfile read_profile(std::istream& in) {
+    std::map<std::string,std::string> values;
+    std::string line;
+    size_t lineno=0;
+    while(std::getline(in,line)) {
+        ++lineno;
+        line=trim_policy(line);
+        if(line.empty() || line[0]=='#') continue;
+        const auto eq=line.find('=');
+        if(eq==std::string::npos) throw std::invalid_argument("invalid policy line "+std::to_string(lineno));
+        const auto key=trim_policy(line.substr(0,eq)), value=trim_policy(line.substr(eq+1));
+        if(key.empty() || value.empty() || !values.emplace(key,value).second)
+            throw std::invalid_argument("empty or duplicate policy key at line "+std::to_string(lineno));
+    }
+    if(in.bad()) throw std::runtime_error("policy read failed");
+    auto take=[&](const std::string& key) {
+        auto it=values.find(key);
+        if(it==values.end()) throw std::invalid_argument("missing policy key: "+key);
+        auto value=it->second; values.erase(it); return value;
+    };
+    if(take("policy_schema")!="1") throw std::invalid_argument("unsupported policy schema");
+    PolicyProfile result;
+    result.name=take("profile_name");
+    result.revision=take("profile_revision");
+    for(const auto& token:{result.name,result.revision})
+        if(token.size()>128 || token.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.")!=std::string::npos)
+            throw std::invalid_argument("invalid policy name or revision");
+    for(const auto& field:policy_fields()) result.policy.*(field.second)=number(take(field.first));
+    if(!values.empty()) throw std::invalid_argument("unknown policy key: "+values.begin()->first);
+    result.policy.validate();
+    return result;
+}
 // JSON uses names, not enum ordinals or an on-disk codec ABI.
 static void json_string(std::ostream& out,const std::string& s) {
     const char* hex="0123456789abcdef";
@@ -256,7 +315,9 @@ static void json_number(std::ostream& out,double n) {
 }
 static void export_selection(std::ostream& out,const Study& s,const Constraints& c,
                              Objective objective,const Point* p,
-                             const std::vector<std::string>& files, const HareUtilityPolicy& policy=HareUtilityPolicy{}) {
+                             const std::vector<std::string>& files, const HareUtilityPolicy& policy=HareUtilityPolicy{},
+                             const PolicyProfile* profile=nullptr, const std::string& profile_path="",
+                             const std::map<std::string,double>& overrides={}) {
     out<<std::setprecision(17)
        <<"{\n  \"schema_version\": 1,\n  \"status\": \""<<(p?"selected":"infeasible")
        <<"\",\n  \"objective\": \""<<objective_name(objective)<<"\",\n  \"study\": {\"N\": "<<s.n
@@ -272,6 +333,20 @@ static void export_selection(std::ostream& out,const Study& s,const Constraints&
     out<<", \"max_payload_mib\": "; json_number(out,c.mib);
     out<<"},\n  \"tuning_policy\": {\"recall_margin\": "<<c.recall_margin
        <<", \"min_tuning_recall\": "<<c.tuning_recall()<<"},\n";
+    if(profile) {
+        out<<"  \"policy_profile\": {\"schema\": 1, \"name\": ";
+        json_string(out,profile->name);
+        out<<", \"revision\": "; json_string(out,profile->revision);
+        out<<", \"source\": "; json_string(out,profile_path);
+        out<<", \"cli_overrides\": {";
+        bool first=true;
+        for(const auto& entry:overrides) {
+            if(!first) out<<", ";
+            first=false;
+            json_string(out,entry.first); out<<": "<<entry.second;
+        }
+        out<<"}},\n";
+    }
     if(objective==Objective::Utility) {
         out<<"  \"utility_policy\": {\"recall_bonus\": "<<policy.recall_bonus
            <<", \"recall_saturation\": "<<policy.recall_saturation
@@ -393,6 +468,19 @@ static void self_test() {
     utility.preferred_mean_ms=5;
     u=frontier(s,uc,Objective::Utility,utility);
     check(u.front()->bytes==920,"utility rewards recall within budget");
+    std::ostringstream profile_text;
+    profile_text<<"# profile\r\npolicy_schema=1\r\nprofile_name=test\r\nprofile_revision=1\r\n";
+    for(const auto& entry:policy_fields())
+        profile_text<<entry.first<<"="<<(utility.*entry.second)<<"\r\n";
+    std::istringstream profile_in(profile_text.str());
+    const auto profile=read_profile(profile_in);
+    check(profile.name=="test" && profile.revision=="1" && profile.policy.preferred_mean_ms==5,"policy parse");
+    for(const auto& suffix:{"recall_bonus=1\n","min_recall=0\n","unknown=1\n"}) {
+        std::istringstream bad(profile_text.str()+suffix);
+        bool failed=false;
+        try { read_profile(bad); } catch(const std::invalid_argument&) { failed=true; }
+        check(failed,"policy rejects duplicate/unknown/constraint key");
+    }
     std::cout<<"HARE-Tune selection self-test passed\n";
 }
 int main(int argc,char** argv) {
@@ -400,27 +488,32 @@ int main(int argc,char** argv) {
         Constraints c; Study study; std::vector<std::string> files;
         Objective objective=Objective::Mean;
         HareUtilityPolicy policy;
-        std::map<std::string,double*> policy_options{
-            {"--recall-bonus",&policy.recall_bonus}, {"--recall-saturation",&policy.recall_saturation},
-            {"--preferred-mean-ms",&policy.preferred_mean_ms}, {"--preferred-payload-mib",&policy.preferred_payload_mib},
-            {"--preferred-p95-ms",&policy.preferred_p95_ms},
-            {"--latency-overage-weight",&policy.latency_overage_weight}, {"--latency-overage-exponent",&policy.latency_overage_exponent},
-            {"--payload-overage-weight",&policy.payload_overage_weight}, {"--payload-overage-exponent",&policy.payload_overage_exponent},
-            {"--p95-overage-weight",&policy.p95_overage_weight}, {"--p95-overage-exponent",&policy.p95_overage_exponent}};
-        bool policy_supplied=false;
+        std::map<std::string,std::string> policy_options;
+        for(const auto& entry:policy_fields()) {
+            auto flag=entry.first;
+            std::replace(flag.begin(),flag.end(),'_','-');
+            policy_options.emplace("--"+flag,entry.first);
+        }
+        std::map<std::string,double> overrides;
+        std::string profile_path;
+        PolicyProfile profile;
         std::string json_path, config_path;
         if (argc==2 && std::string(argv[1])=="--self-test") { self_test(); return 0; }
         for (int i=1;i<argc;++i) {
             const std::string arg=argv[i];
             if (arg=="--help") {
-                std::cout<<"hare_tune [--min-recall fraction] [--recall-margin fraction] [--max-mean-ms ms] [--max-p95-ms ms] [--max-payload-mib MiB] [--objective mean|p95|payload|recall|utility] [--json path] [--config path] native.two_stage.csv ...\n";
+                std::cout<<"hare_tune [--min-recall fraction] [--recall-margin fraction] [--max-mean-ms ms] [--max-p95-ms ms] [--max-payload-mib MiB] [--objective mean|p95|payload|recall|utility] [--policy path] [--json path] [--config path] native.two_stage.csv ...\n";
                 std::cout<<"Utility options (zero preferred budget disables term):\n";
-                for(const auto& entry:policy_options) std::cout<<entry.first<<" "<<*entry.second<<" (default)\n";
+                for(const auto& entry:policy_options) std::cout<<entry.first<<" "<<(policy.*policy_fields().at(entry.second))<<" (default)\n";
                 return 0;
             }
             if(policy_options.count(arg)) {
                 if(++i==argc) throw std::invalid_argument("missing value for "+arg);
-                *policy_options.at(arg)=number(argv[i]); policy_supplied=true;
+                if(!overrides.emplace(policy_options.at(arg),number(argv[i])).second)
+                    throw std::invalid_argument("duplicate utility option: "+arg);
+            } else if(arg=="--policy") {
+                if(++i==argc || !profile_path.empty() || !*argv[i]) throw std::invalid_argument("supply exactly one policy path");
+                profile_path=argv[i];
             } else if(arg=="--objective" || arg=="--json" || arg=="--config") {
                 if(++i==argc) throw std::invalid_argument("missing value for "+arg);
                 if(arg=="--objective") objective=parse_objective(argv[i]);
@@ -437,8 +530,16 @@ int main(int argc,char** argv) {
             else files.push_back(arg);
         }
         c.validate();
+        if(!profile_path.empty()) {
+            if(objective!=Objective::Utility) throw std::invalid_argument("--policy requires --objective utility");
+            std::ifstream in(profile_path);
+            if(!in) throw std::runtime_error("cannot open policy: "+profile_path);
+            profile=read_profile(in);
+            policy=profile.policy;
+        }
+        for(const auto& entry:overrides) policy.*policy_fields().at(entry.first)=entry.second;
         if(objective==Objective::Utility) policy.validate();
-        else if(policy_supplied) throw std::invalid_argument("utility options require --objective utility");
+        else if(!overrides.empty()) throw std::invalid_argument("utility options require --objective utility");
         if(files.empty()) throw std::invalid_argument("supply native two-stage CSVs; see --help");
         std::sort(files.begin(),files.end());
         if(std::adjacent_find(files.begin(),files.end())!=files.end())
@@ -461,7 +562,8 @@ int main(int argc,char** argv) {
             if(existing.good()) throw std::runtime_error("JSON output already exists: "+json_path);
             std::ofstream out(json_path);
             if(!out) throw std::runtime_error("cannot open JSON output: "+json_path);
-            export_selection(out,study,c,objective,f.empty()?nullptr:f.front(),files,policy);
+            export_selection(out,study,c,objective,f.empty()?nullptr:f.front(),files,policy,
+                             profile_path.empty()?nullptr:&profile,profile_path,overrides);
             out.close();
             if(!out) throw std::runtime_error("cannot close JSON output");
         }
@@ -482,6 +584,8 @@ int main(int argc,char** argv) {
                  <<"Payload only; excludes scratch, rotation state, graph, RSS. Same-machine inputs required; CSV cannot verify hardware or revision.\n";
         std::cout<<"Acceptance recall="<<c.recall<<"; tuning margin="<<c.recall_margin
                  <<"; required tuning recall="<<c.tuning_recall()<<"\n";
+        if(!profile_path.empty()) std::cout<<"Policy profile: "<<profile.name<<"@"<<profile.revision
+                 <<"; CLI overrides="<<overrides.size()<<"\n";
         if(f.empty()) { std::cout<<"No measured configuration satisfies constraints.\n"; return 2; }
         std::cout<<std::fixed<<std::setprecision(5)
                  <<"Pareto frontier (objective="<<objective_name(objective)<<"):\n"
