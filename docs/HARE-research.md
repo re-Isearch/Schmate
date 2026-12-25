@@ -304,3 +304,20 @@ The Python runner snapshots the policy bytes in its new study directory, fingerp
 ```
 
 The balanced example is intended to reproduce the earlier utility selection exactly on unchanged CSV inputs. The other profiles allow preference comparisons on those same measurements. In particular, the memory-constrained profile cannot distinguish the two previously selected R6 points by payload because their payloads are identical; a stricter hard memory ceiling may make the study infeasible rather than justify relaxing recall.
+
+
+#### Administrative profile replay results (2026-12-25)
+
+Operator console output confirms successful balanced@1 replay, reproducing the earlier explicit-CLI utility ranking and rounded component scores (selected R6 T4 C200, total .02839). All five revision-1 profile files were then successfully replayed with zero CLI overrides on the same 28 measured operating points and .98 hard recall floor:
+
+| Profile | Layout/kernel | C | Minimum tuning recall | Mean incl. encoding ms | Worst run search p95 ms | Payload MiB |
+|---|---|---:|---:|---:|---:|---:|
+| balanced | T4/LUT8-B4 | 200 | .986 | 4.51901 | 4.84087 | 87.73804 |
+| latency-sensitive | T4/LUT8-B4 | 100 | .982 | 4.32104 | 4.65283 | 87.73804 |
+| memory-constrained | T4/LUT8-B4 | 200 | .986 | 4.51901 | 4.84087 | 87.73804 |
+| quality-oriented | T4/LUT8-B4 | 200 | .986 | 4.51901 | 4.84087 | 87.73804 |
+| tail-sensitive | split/LUT8-U4 | 200 | .986 | 4.57114 | 4.79288 | 87.73804 |
+
+All selected R6 and FP64. Metrics are the existing repeated measurements, not new benchmark executions. Tail-sensitive is the first named profile in this study to select U4 rather than T4: its mean is approximately 1.15% higher and worst-run search p95 approximately 0.99% lower than T4 at C200. The observed differences are small and not established as statistically robust. Unlike the earlier grid (p95 preference disabled), this replay demonstrates a structural layout/kernel change in response to a tail preference. A physical layout change would require reorganization, unlike a change of candidate count. Memory-constrained cannot reduce payload among these admissible points, since all have identical R6 payload; a hard 80 MiB limit would exclude all previously observed feasible points at .98 recall. Soft preferences never relax hard constraints.
+
+The successful console runs verify profile loading and selection for the supplied profiles. Parser negative tests, CLI override precedence, runner snapshot integration, and raw JSON reports have not been independently verified in this entry. Independent recall acceptance of C200 remains outstanding. The earlier C100 failure is preserved. These profiles remain illustrative, workload-specific preferences rather than production recommendations.
