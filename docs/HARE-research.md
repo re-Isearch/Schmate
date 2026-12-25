@@ -288,3 +288,19 @@ Introduce versioned named KV policy profiles (e.g. balanced, latency-sensitive, 
 Community contributions should preserve hardware and power/clock configuration, compiler/flags, software revision, workload and dataset provenance, raw measurements, policy/version, selected point and independent evaluation, including negative outcomes. Policies can be transferred and replayed; measurements are contextual and selections should be locally determined. The M1 Pro reference is intentionally accessible commodity hardware, not the limit of available hardware. Other platforms and energy measurements remain research directions, not established results.
 
 Guiding principle: constraints define what is acceptable; utility defines what is worthwhile; evidence determines what is achievable. Local-first operation and portable, efficient implementations are broader Schmate design motivations.
+
+
+### Administrative KV profiles (2026-12-25)
+
+Implemented `hare_tune --objective utility --policy path` in commit c4af27f. A complete schema-1 profile requires `policy_schema=1`, `profile_name`, `profile_revision` and all eleven utility parameters. Blank lines, surrounding whitespace, CRLF and full-line hash comments are supported. Unknown, duplicate, missing and invalid fields are rejected, including attempts to set hard constraints in a profile. Explicit CLI utility overrides are applied after loading the profile regardless of argument order; duplicate utility overrides are rejected. Optional JSON records profile name, revision, source, overrides and effective numerical policy. No changes to the seven codec KV fields or binary configuration. Example profiles under `tools/hare_profiles/`: balanced, latency-sensitive, quality-oriented, memory-constrained and tail-sensitive, all illustrative revision 1 for the 100k M1 Pro study, not calibrated or production defaults. Revise profile identifiers when changing shared policies.
+
+The Python runner snapshots the policy bytes in its new study directory, fingerprints the snapshot and uses that copy for selection. It checks the snapshot before invoking the selector. Direct selector replay does not hash the profile file but records its effective numerical parameters and metadata. No new benchmarks or independent validation are implied. The new parser self-tests and integration have not yet been executed by the operator.
+
+```sh
+./hare_tune --min-recall 0.98 --objective utility \
+  --policy ../tools/hare_profiles/balanced.conf \
+  --json bench/hare-balanced-report.json \
+  bench/hare-auto-100k/*.two_stage.csv
+```
+
+The balanced example is intended to reproduce the earlier utility selection exactly on unchanged CSV inputs. The other profiles allow preference comparisons on those same measurements. In particular, the memory-constrained profile cannot distinguish the two previously selected R6 points by payload because their payloads are identical; a stricter hard memory ceiling may make the study infeasible rather than justify relaxing recall.
