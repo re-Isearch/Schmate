@@ -1,6 +1,7 @@
 // HARE-Tune, phase 1: select from measured native HARE benchmark CSVs.
 // No codec training, prediction or automatic benchmark execution.
 #include "hnswlib/hare_config.h"
+#include "hnswlib/hare_utility.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -169,20 +170,21 @@ static void load(std::istream& in, Layout layout, Study& study) {
     }
     if (!rows) throw std::runtime_error("CSV contains no measurements");
 }
-enum class Objective { Mean, P95, Payload, Recall };
+enum class Objective { Mean, P95, Payload, Recall, Utility };
 static const char* objective_name(Objective o) {
     switch(o) {
         case Objective::Mean: return "mean";
         case Objective::P95: return "p95";
         case Objective::Payload: return "payload";
         case Objective::Recall: return "recall";
+        case Objective::Utility: return "utility";
     }
     throw std::invalid_argument("invalid objective");
 }
 static Objective parse_objective(const std::string& s) {
-    for(auto o:{Objective::Mean,Objective::P95,Objective::Payload,Objective::Recall})
+    for(auto o:{Objective::Mean,Objective::P95,Objective::Payload,Objective::Recall,Objective::Utility})
         if(s==objective_name(o)) return o;
-    throw std::invalid_argument("--objective expects mean, p95, payload or recall");
+    throw std::invalid_argument("--objective expects mean, p95, payload, recall or utility");
 }
 struct Constraints {
     double recall=0, mean=std::numeric_limits<double>::infinity(),
@@ -204,16 +206,25 @@ static bool dominates(const Point& a,const Point& b) {
         && (a.recall>b.recall || a.bytes<b.bytes || a.mean()<b.mean()
             || a.worst_p95<b.worst_p95);
 }
-static std::vector<const Point*> frontier(const Study& s,const Constraints& c, Objective objective=Objective::Mean) {
+static HareUtilityScore score(const Point& p, size_t n, const Constraints& c, const HareUtilityPolicy& policy) {
+    return hare_utility(policy,c.recall,p.recall,p.mean(),double(p.bytes)*n/1048576,p.worst_p95);
+}
+static std::vector<const Point*> frontier(const Study& s,const Constraints& c, Objective objective=Objective::Mean,
+                                          const HareUtilityPolicy& policy=HareUtilityPolicy{}) {
     std::vector<const Point*> all, result;
     for (const auto& entry:s.points)
         if (feasible(entry.second,s.n,c)) all.push_back(&entry.second);
     for (const auto* p:all)
         if (std::none_of(all.begin(),all.end(),[&](const Point* a){return dominates(*a,*p);}))
             result.push_back(p);
-    std::sort(result.begin(),result.end(),[objective](const Point* a,const Point* b) {
+    std::sort(result.begin(),result.end(),[&](const Point* a,const Point* b) {
         switch(objective) {
             case Objective::Mean: break;
+            case Objective::Utility: {
+                const double x=score(*a,s.n,c,policy).total(), y=score(*b,s.n,c,policy).total();
+                if(x!=y) return x>y;
+                break;
+            }
             case Objective::P95:
                 if(a->worst_p95!=b->worst_p95) return a->worst_p95<b->worst_p95;
                 break;
@@ -245,7 +256,7 @@ static void json_number(std::ostream& out,double n) {
 }
 static void export_selection(std::ostream& out,const Study& s,const Constraints& c,
                              Objective objective,const Point* p,
-                             const std::vector<std::string>& files) {
+                             const std::vector<std::string>& files, const HareUtilityPolicy& policy=HareUtilityPolicy{}) {
     out<<std::setprecision(17)
        <<"{\n  \"schema_version\": 1,\n  \"status\": \""<<(p?"selected":"infeasible")
        <<"\",\n  \"objective\": \""<<objective_name(objective)<<"\",\n  \"study\": {\"N\": "<<s.n
@@ -260,7 +271,29 @@ static void export_selection(std::ostream& out,const Study& s,const Constraints&
     out<<", \"max_search_p95_ms\": "; json_number(out,c.p95);
     out<<", \"max_payload_mib\": "; json_number(out,c.mib);
     out<<"},\n  \"tuning_policy\": {\"recall_margin\": "<<c.recall_margin
-       <<", \"min_tuning_recall\": "<<c.tuning_recall()<<"},\n  \"inputs\": [";
+       <<", \"min_tuning_recall\": "<<c.tuning_recall()<<"},\n";
+    if(objective==Objective::Utility) {
+        out<<"  \"utility_policy\": {\"recall_bonus\": "<<policy.recall_bonus
+           <<", \"recall_saturation\": "<<policy.recall_saturation
+           <<", \"preferred_mean_ms\": "<<policy.preferred_mean_ms
+           <<", \"preferred_payload_mib\": "<<policy.preferred_payload_mib
+           <<", \"preferred_p95_ms\": "<<policy.preferred_p95_ms
+           <<", \"latency_overage_weight\": "<<policy.latency_overage_weight
+           <<", \"latency_overage_exponent\": "<<policy.latency_overage_exponent
+           <<", \"payload_overage_weight\": "<<policy.payload_overage_weight
+           <<", \"payload_overage_exponent\": "<<policy.payload_overage_exponent
+           <<", \"p95_overage_weight\": "<<policy.p95_overage_weight
+           <<", \"p95_overage_exponent\": "<<policy.p95_overage_exponent<<"},\n";
+        if(p) {
+            const auto v=score(*p,s.n,c,policy);
+            out<<"  \"utility_score\": {\"recall_reward\": "<<v.recall_reward
+               <<", \"mean_penalty\": "<<v.mean_penalty
+               <<", \"payload_penalty\": "<<v.payload_penalty
+               <<", \"p95_penalty\": "<<v.p95_penalty
+               <<", \"total\": "<<v.total()<<"},\n";
+        }
+    }
+    out<<"  \"inputs\": [";
     for(size_t i=0;i<files.size();++i) { if(i) out<<", "; json_string(out,files[i]); }
     out<<"],\n  \"selection\": ";
     if(!p) out<<"null";
@@ -348,21 +381,47 @@ static void self_test() {
     std::ostringstream empty;
     export_selection(empty,s,c,Objective::Mean,nullptr,{});
     check(empty.str().find("\"selection\": null")!=std::string::npos,"JSON infeasible");
+    HareUtilityPolicy utility; utility.preferred_mean_ms=3.1; utility.validate();
+    const auto a=hare_utility(utility,.95,.96,3.1,1,1);
+    const auto b=hare_utility(utility,.95,.97,3.1,1,1);
+    check(a.total()>0 && b.total()>a.total() && b.total()-a.total()<a.total(),"diminishing recall reward");
+    check(std::abs(hare_overage(140,130,.25,2)-.25*std::pow(10.0/130,2))<1e-12,"normalized overage");
+    check(hare_overage(120,130,.25,2)==0,"no under-budget penalty");
+    Constraints uc; uc.recall=.95;
+    auto u=frontier(s,uc,Objective::Utility,utility);
+    check(u.front()->bytes==792,"utility trades recall for latency");
+    utility.preferred_mean_ms=5;
+    u=frontier(s,uc,Objective::Utility,utility);
+    check(u.front()->bytes==920,"utility rewards recall within budget");
     std::cout<<"HARE-Tune selection self-test passed\n";
 }
 int main(int argc,char** argv) {
     try {
         Constraints c; Study study; std::vector<std::string> files;
         Objective objective=Objective::Mean;
+        HareUtilityPolicy policy;
+        std::map<std::string,double*> policy_options{
+            {"--recall-bonus",&policy.recall_bonus}, {"--recall-saturation",&policy.recall_saturation},
+            {"--preferred-mean-ms",&policy.preferred_mean_ms}, {"--preferred-payload-mib",&policy.preferred_payload_mib},
+            {"--preferred-p95-ms",&policy.preferred_p95_ms},
+            {"--latency-overage-weight",&policy.latency_overage_weight}, {"--latency-overage-exponent",&policy.latency_overage_exponent},
+            {"--payload-overage-weight",&policy.payload_overage_weight}, {"--payload-overage-exponent",&policy.payload_overage_exponent},
+            {"--p95-overage-weight",&policy.p95_overage_weight}, {"--p95-overage-exponent",&policy.p95_overage_exponent}};
+        bool policy_supplied=false;
         std::string json_path, config_path;
         if (argc==2 && std::string(argv[1])=="--self-test") { self_test(); return 0; }
         for (int i=1;i<argc;++i) {
             const std::string arg=argv[i];
             if (arg=="--help") {
-                std::cout<<"hare_tune [--min-recall fraction] [--recall-margin fraction] [--max-mean-ms ms] [--max-p95-ms ms] [--max-payload-mib MiB] [--objective mean|p95|payload|recall] [--json path] [--config path] native.two_stage.csv ...\n";
+                std::cout<<"hare_tune [--min-recall fraction] [--recall-margin fraction] [--max-mean-ms ms] [--max-p95-ms ms] [--max-payload-mib MiB] [--objective mean|p95|payload|recall|utility] [--json path] [--config path] native.two_stage.csv ...\n";
+                std::cout<<"Utility options (zero preferred budget disables term):\n";
+                for(const auto& entry:policy_options) std::cout<<entry.first<<" "<<*entry.second<<" (default)\n";
                 return 0;
             }
-            if(arg=="--objective" || arg=="--json" || arg=="--config") {
+            if(policy_options.count(arg)) {
+                if(++i==argc) throw std::invalid_argument("missing value for "+arg);
+                *policy_options.at(arg)=number(argv[i]); policy_supplied=true;
+            } else if(arg=="--objective" || arg=="--json" || arg=="--config") {
                 if(++i==argc) throw std::invalid_argument("missing value for "+arg);
                 if(arg=="--objective") objective=parse_objective(argv[i]);
                 else { auto& path=arg=="--json"?json_path:config_path; path=argv[i]; if(path.empty()) throw std::invalid_argument("empty output path"); }
@@ -378,6 +437,8 @@ int main(int argc,char** argv) {
             else files.push_back(arg);
         }
         c.validate();
+        if(objective==Objective::Utility) policy.validate();
+        else if(policy_supplied) throw std::invalid_argument("utility options require --objective utility");
         if(files.empty()) throw std::invalid_argument("supply native two-stage CSVs; see --help");
         std::sort(files.begin(),files.end());
         if(std::adjacent_find(files.begin(),files.end())!=files.end())
@@ -387,7 +448,7 @@ int main(int argc,char** argv) {
             if(!in) throw std::runtime_error("cannot open "+file);
             load(in,layout_from_filename(file),study);
         }
-        auto f=frontier(study,c,objective);
+        auto f=frontier(study,c,objective,policy);
         if(!config_path.empty() && config_path==json_path)
             throw std::invalid_argument("JSON and KV output paths must differ");
         if(!config_path.empty() && !f.empty()) {
@@ -400,7 +461,7 @@ int main(int argc,char** argv) {
             if(existing.good()) throw std::runtime_error("JSON output already exists: "+json_path);
             std::ofstream out(json_path);
             if(!out) throw std::runtime_error("cannot open JSON output: "+json_path);
-            export_selection(out,study,c,objective,f.empty()?nullptr:f.front(),files);
+            export_selection(out,study,c,objective,f.empty()?nullptr:f.front(),files,policy);
             out.close();
             if(!out) throw std::runtime_error("cannot close JSON output");
         }
@@ -428,6 +489,15 @@ int main(int argc,char** argv) {
         for(const auto* p:f)
             std::cout<<p->name()<<','<<p->config.candidates<<','<<p->runs<<','<<p->recall<<','
                      <<p->mean()<<','<<p->worst_p95<<','<<double(p->bytes)*study.n/1048576<<'\n';
+        if(objective==Objective::Utility) {
+            std::cout<<"Utility contributions (reward minus penalties):\n"
+                     <<"configuration,candidates,recall_reward,mean_penalty,payload_penalty,p95_penalty,total\n";
+            for(const auto* point:f) {
+                const auto v=score(*point,study.n,c,policy);
+                std::cout<<point->name()<<','<<point->config.candidates<<','<<v.recall_reward<<','
+                         <<v.mean_penalty<<','<<v.payload_penalty<<','<<v.p95_penalty<<','<<v.total()<<'\n';
+            }
+        }
         const auto& p=*f.front();
         std::cout<<"Selected: "<<p.name()<<" C="<<p.config.candidates
                  <<" (objective="<<objective_name(objective)<<"; validate on held-out queries)\n"
