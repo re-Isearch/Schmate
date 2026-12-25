@@ -378,3 +378,20 @@ python3 ../tools/prepare_msmarco.py --source ../data/msmarco \
 ```
 
 Source path is relative to the build directory and should be adjusted if the extracted dataset is elsewhere. Preparation and self-test not yet executed by the operator. Existing Shakespeare results remain a regression reference; MS MARCO is planned as the shared HARE/Schmate/FAISS comparative workload. Numerical oracle recall and judged relevance metrics remain separate evaluation targets.
+
+
+#### Completed MS MARCO text preparation and native embedding export protocol
+
+The operator reported the synthetic preparation self-test passed. The subsequently uploaded preparation manifest was inspected directly and reports status complete, seed 20261225, N=100000, 8,841,823 source passages, zero blank passages, 6,980 eligible development queries, 43 reserved test queries, 7,433 mandatory positive-development passages and 92,567 sampled distractors. Both 1,000-query partitions retain all positive judgments (tuning 1,061/1,061; acceptance 1,069/1,069). Source corpus SHA-256: `bb51d9f60a8c7e3fd2749040a217f316d5c0a9e2a72bc0b939234d628da67795`. Prepared base text SHA-256: `cb90c4aa6f3281597c3767045bd731bbc4fbe49494ef8e6f2dd2044f13fe6abe`. Prepared combined query text SHA-256: `3aeb996873e705975f33e3260930e3e762b8a689622b2b2788e65030227d450c`. These hashes were read from the manifest, not independently recomputed against the full source/text files.
+
+Commit 424809e adds `tools/embed_msmarco.py`, a standard-library wrapper around the existing `schmate_fvecs` executable. It verifies prepared artifact hashes, nonblank text counts and sequential ID mappings, snapshots the preparation manifest and copies ID maps/qrels, records the model and exporter fingerprints and explicit role prefixes, captures exporter diagnostics, checks fvecs sizes and each record's dimension, and rechecks input hashes after export. Vector normalization is delegated to the native exporter. It refuses to overwrite an existing output directory. Output manifest status is complete only after validation. Defaults correspond to BGE-large-en-v1.5 (empty passage prefix; query prefix `Represent this sentence for searching relevant passages: `, including trailing space). The wrapper is committed but not yet executed; no new embeddings or recall evidence are claimed.
+
+From the build directory (adjust model path if necessary):
+
+```sh
+python3 ../tools/embed_msmarco.py --prepared bench/msmarco-100k-text \
+  --model ../models/bge-large-en-v1.5-q8_0.gguf \
+  --out bench/msmarco-100k
+```
+
+The same query fvecs file contains tuning rows 0..999 and acceptance rows 1000..1999. Subsequent tuning must read only its first 1000 records. The separate frozen evaluation driver will extract the next 1000, checking overlap and fingerprints. MS MARCO subset relevance metrics still require a dedicated rank/ID evaluation step; the existing HARE probe's oracle recall does not measure judged relevance. No official full-corpus MS MARCO score or independent acceptance result is implied.
