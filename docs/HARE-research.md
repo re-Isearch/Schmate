@@ -321,3 +321,43 @@ Operator console output confirms successful balanced@1 replay, reproducing the e
 All selected R6 and FP64. Metrics are the existing repeated measurements, not new benchmark executions. Tail-sensitive is the first named profile in this study to select U4 rather than T4: its mean is approximately 1.15% higher and worst-run search p95 approximately 0.99% lower than T4 at C200. The observed differences are small and not established as statistically robust. Unlike the earlier grid (p95 preference disabled), this replay demonstrates a structural layout/kernel change in response to a tail preference. A physical layout change would require reorganization, unlike a change of candidate count. Memory-constrained cannot reduce payload among these admissible points, since all have identical R6 payload; a hard 80 MiB limit would exclude all previously observed feasible points at .98 recall. Soft preferences never relax hard constraints.
 
 The successful console runs verify profile loading and selection for the supplied profiles. Parser negative tests, CLI override precedence, runner snapshot integration, and raw JSON reports have not been independently verified in this entry. Independent recall acceptance of C200 remains outstanding. The earlier C100 failure is preserved. These profiles remain illustrative, workload-specific preferences rather than production recommendations.
+
+
+### Query-level statistical instrumentation and first replay (2026-12-25)
+
+Commit 34bf31c adds opt-in `--query-stats path` to the graph-free probe; commit 3b27af8 adds standard-library `tools/hare_query_stats.py`. The diagnostic CSV records one row per query and operating point, integer match counts, coarse matches where applicable, search stage timings and study/configuration identity. It buffers outcomes outside timed sections, checks aggregate counts and C=N per-query match equivalence, and leaves existing aggregate CSV schemas unchanged. Query encoding remains separately timed in aggregate. Diagnostic bookkeeping may incidentally affect cache behavior.
+
+Operator successfully compiled and ran the instrumented native R6 T4/LUT8-B4 FP64 probe on the original Shakespeare 100k base and 50 tuning queries, D=1024, k=10, normalized L2, pool=200. Analysis used 10000 query-level percentile bootstrap draws, seed 20261225, paired C100/C200. Reported console values:
+
+| Operating point | Recall@10 | Bootstrap 95% interval | Perfect queries / 50 | Mean search ms | Search p95 ms |
+|---|---:|---|---:|---:|---:|
+| R6 exhaustive | .986 | [.976,.994] | 43 | 134.35354 | 134.87100 |
+| R6 C10 | .690 | [.658,.722] | 0 | 4.16261 | 4.29225 |
+| R6 C50 | .970 | [.954,.984] | 37 | 4.22608 | 4.34700 |
+| R6 C100 | .982 | [.970,.992] | 41 | 4.30975 | 4.44037 |
+| R6 C200 | .986 | [.976,.994] | 43 | 4.48691 | 4.59229 |
+| R6 C500 | .986 | [.976,.994] | 43 | 5.00474 | 5.14679 |
+| R6 C1000 | .986 | [.976,.994] | 43 | 5.85142 | 5.97254 |
+| R6 C=N | .986 | [.976,.994] | 43 | 169.33056 | 169.85650 |
+| Schmate Q4 exhaustive | .904 | [.884,.924] | 14 | 126.47846 | 126.68033 |
+| Schmate Q8 exhaustive | .998 | [.994,1.000] | 49 | 90.55036 | 90.96683 |
+
+R6 native payload 920 B/vector (92,000,000 bytes, 87.73804 MiB), coarse 14,400,000 bytes, residual 77,600,000 bytes. R6 query encode 2.51584 us/query; Q4/Q8 .24832/.23168 us. R6 corpus encode 1.02108 s. C200 mean coarse/select/fine 3.94528/.25102/.29061 ms. C100 mean coarse/select/fine 3.94528/.21791/.14656 ms. Search times exclude query encoding; single-run p95 is not the previous maximum across three repetitions.
+
+C100 has 491/500 hits, 41 perfect queries and nine queries with exactly nine matches. C200 has 493/500 hits, 43 perfect queries and seven queries with exactly nine matches. These integer histograms follow from the reported totals and perfect-query counts. No query had fewer than nine matches at either point on this sample. C100 coarse capture .994 implies three coarse misses and six additional rerank misses; C200 capture 1 implies zero coarse misses and seven rerank misses. Increasing C can introduce competing approximate distances; aggregate coarse and refinement miss counts alone do not identify individual neighbor transitions. Paired C100->C200: recall delta .004, percentile bootstrap 95% interval [0,.01], improved/unchanged/worsened queries 2/48/0. C200 and exhaustive match counts agree in aggregate; only C=N is explicitly checked per query by the probe. Do not infer identity of retrieved neighbors from match counts.
+
+The lower bootstrap bounds for both C100 and C200 lie below .98. This reinforces the uncertainty associated with the small tuning sample, not a proof of failure or success on fresh queries. Bootstrap resamples whole queries (not 500 independent neighbor slots); validity depends on representative exchangeable queries. These are descriptive pointwise percentile intervals on reused tuning data, not selection-adjusted or guaranteed acceptance bounds. Paired interval includes zero; no statistically decisive improvement claim. Repeated query sets do not add independent recall observations. The prior 500-query C100 failure remains recorded; new provenance-controlled queries are needed for C200 acceptance. Raw CSV and JSON were not independently inspected; results are from operator console output.
+
+Reproduce from build directory:
+
+```sh
+./rabitq_extended_probe 100000 50 10 200 \
+  bench/shakespeare-100k/base.fvecs bench/shakespeare-100k/queries.fvecs \
+  --hare-only --hare-bits 6 --coarse-lut 8 --native-split \
+  --coarse-block 4 --coarse-transpose \
+  --csv bench/hare6-statistical.csv --query-stats bench/hare6-per-query.csv
+python3 ../tools/hare_query_stats.py bench/hare6-per-query.csv \
+  --out bench/hare6-statistical-report.json --draws 10000 --compare-c 100 200
+```
+
+Future: expand representative query sets, preserve per-query pairing and dataset provenance, investigate statistical acceptance policies separately from existing deterministic utility. Avoid treating the bootstrap lower bound as a calibrated universal guarantee, particularly near perfect recall or after selection.
