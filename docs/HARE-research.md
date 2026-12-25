@@ -228,3 +228,26 @@ The selector prints component scores for all feasible Pareto points and exports 
 ```
 
 These budgets are examples, not requirements. On the four previously reported repeated Pareto points the illustrative policy favors R6 T4 C200 over C100, based on the recorded rounded measurements, not a fresh run or independent acceptance. The policy may be varied to study decision robustness; no new performance evidence or validation is implied. The additional 500 queries previously examined remain development evidence. New provenance-controlled evaluation queries are required for acceptance. No optimizer library, SIMD changes, persistent format changes or production HIX activation.
+
+
+### Policy replay and sensitivity (2026-12-25)
+
+The operator successfully replayed the 28 measured points with utility, min recall .98, preferred mean 4 ms and payload 80 MiB. Console results (rounded):
+
+| Point | C | Recall reward | Mean penalty | Payload penalty | p95 penalty | Total |
+|---|---:|---:|---:|---:|---:|---:|
+| R6 T4 | 200 | .03494 | .00421 | .00234 | 0 | .02839 |
+| R6 U4 | 200 | .03494 | .00510 | .00234 | 0 | .02750 |
+| R6 T4 | 100 | .01648 | .00161 | .00234 | 0 | .01253 |
+| R6 U4 | 100 | .01648 | .00252 | .00234 | 0 | .01163 |
+
+R6 T4 C200 selected. This verifies selector execution on existing evidence, not independent recall acceptance.
+
+The standard-library replay driver `tools/hare_policy_sweep.py` invokes the native selector for every policy cell, rather than duplicating utility mathematics in Python. Its default illustrative grid spans preferred mean {3,3.5,4,4.5,5} ms, latency weights {.25,.5,1,2}, recall bonuses {.025,.05,.1}; fixed acceptance .98, margin zero, saturation .005, preferred payload 80 MiB, p95 preference disabled. It saves each report/log, a flat sweep CSV, and a manifest with selector/CSV SHA-256 fingerprints, axes, constraints, completion and selection counts. It refuses existing output directories and checks fingerprints again at completion. No benchmark execution or held-out claim. Grid frequencies are descriptive of chosen samples, not probabilities or evidence of hardware portability.
+
+```sh
+python3 ../tools/hare_policy_sweep.py --out bench/hare-policy-sweep \
+  bench/hare-auto-100k/*.two_stage.csv
+```
+
+Future direction: versioned named administrative KV profiles, separate from codec configuration and hard constraints; community evidence with hardware, workload, compiler, policy and validation provenance. M1 Pro is an intentional accessible development baseline rather than a hardware availability constraint. Cross-platform measurements remain future work.
