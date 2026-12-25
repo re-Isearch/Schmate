@@ -361,3 +361,20 @@ python3 ../tools/hare_query_stats.py bench/hare6-per-query.csv \
 ```
 
 Future: expand representative query sets, preserve per-query pairing and dataset provenance, investigate statistical acceptance policies separately from existing deterministic utility. Avoid treating the bootstrap lower bound as a calibrated universal guarantee, particularly near perfect recall or after selection.
+
+
+### MS MARCO comparative dataset preparation (2026-12-25)
+
+The operator downloaded the BEIR MS MARCO archive from the TU Darmstadt distribution and reported MD5 `444067daf65d982533ea17ebd59501e4`, matching the expected archive checksum. Extracted corpus.jsonl is 3,568,655,380 bytes; queries.jsonl is 40,420,611 bytes. Operator inspection confirmed BEIR JSONL identifiers (`_id`), corpus title/text and query text, plus TSV qrels headers `query-id\tcorpus-id\tscore`. Development/test/train files have 7438/9261/532752 lines including headers. These are judgment-row counts, not unique query counts. Test includes score 0, so positive relevance is explicitly score > 0. No claim about the full dataset's actual distinct query counts until the preparation program runs.
+
+Commit 59c5fc7 adds the standard-library `tools/prepare_msmarco.py`. It selects 1000 tuning and 1000 acceptance queries by default from development qrels, with seeded hash ordering and deduplication by normalized casefolded query text. Official test IDs and identical normalized test texts are reserved; training qrels are not used. All positively judged passages for eligible development queries (not only the chosen 2000) form the mandatory corpus prefix, then seeded hash-ordered distractors complete the chosen size. Test relevance scores do not influence passage selection. This is a deliberately development-relevance-enriched subset, not an unbiased random sample or official full-corpus BEIR score. Acceptance queries are disjoint by ID and normalized text, not guaranteed semantically independent. Their development relevance labels contribute to corpus construction, so acceptance is conditional on this frozen enriched corpus. Do not select or adjust policy using acceptance retrieval results. Official test queries remain reserved for subsequent work, and their positive coverage in this subset is not guaranteed.
+
+The bounded heap stores passage offsets rather than full text; preparation scans the source corpus and seeks to selected offsets. On identical source files, seed and eligible development set, 100k is a prefix of 500k and 1M outputs. Original passage IDs are preserved even when texts duplicate; title and text are joined and whitespace collapsed to one nonblank line for the native exporter. Output includes base.txt, base.ids.tsv, queries.txt (tuning prefix followed by acceptance), queries.ids.tsv, per-partition subset qrels (including retained score-zero entries), reserved-test.ids.tsv and manifest.json with source/output SHA-256, counts, coverage and preparation status. A synthetic self-test checks nesting, partition stability, reservation and positive coverage. Embedding generation is a separate step, with model and exporter fingerprints and explicit role prefixes to be recorded before benchmarking. No MS MARCO embeddings or performance results yet.
+
+```sh
+python3 ../tools/prepare_msmarco.py --self-test
+python3 ../tools/prepare_msmarco.py --source ../data/msmarco \
+  --out bench/msmarco-100k-text --n 100000 --tuning 1000 --acceptance 1000
+```
+
+Source path is relative to the build directory and should be adjusted if the extracted dataset is elsewhere. Preparation and self-test not yet executed by the operator. Existing Shakespeare results remain a regression reference; MS MARCO is planned as the shared HARE/Schmate/FAISS comparative workload. Numerical oracle recall and judged relevance metrics remain separate evaluation targets.
