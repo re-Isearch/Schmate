@@ -540,3 +540,39 @@ python3 ../tools/hare_relevance.py \
 ```
 
 These are descriptive pointwise uncertainty intervals conditional on the enriched corpus, sampled queries and observed sparse relevance judgments, assuming exchangeable queries; no correction for multiple comparisons, clustering or prior selection. Intervals containing zero do not establish equivalence or noninferiority. A zero-width interval for identical observed scores likewise does not prove equivalence in the population. No noninferiority margin or formal acceptance criterion for judged relevance is set. Do not adjust the frozen configuration using these acceptance results. Before a FAISS comparison, preserve the resulting reports and separate performance measurements from rank diagnostics; use equivalent datasets, normalization, query partitions and search-quality targets.
+
+
+#### Paired relevance results on tuning and held-out acceptance (2026-12-26)
+
+Operator reports successful completion of both relevance-bootstrap analyses (10000 paired query draws, seed 20261226). Frozen R6 native split LUT8-U4 FP64 C200, same 100k enriched MS MARCO corpus, disjoint 1000-query tuning and 1000-query acceptance partitions. No changes to selection. Results on the acceptance partition:
+
+| Method | MRR@10 | nDCG@10 | Judged Recall@100 | Numerical Recall@10 | Numerical Recall@100 |
+|---|---:|---:|---:|---:|---:|
+| FP32 exact | .87100 | .89612 | .99500 | 1 | 1 |
+| R6 exhaustive | .86998 | .89534 | .99500 | .98980 | .99020 |
+| Q4 exhaustive | .86957 | .89568 | .99450 | .91540 | .91031 |
+| Q8 exhaustive | .87144 | .89643 | .99450 | .99390 | .99216 |
+| R6 U4 C200 | .86998 | .89534 | .99517 | .98940 | .89234 |
+
+Paired differences (candidate minus reference, absolute score units), with pointwise percentile 95% intervals and counts improved/unchanged/worsened:
+
+| Partition | Contrast | Metric | Mean delta | CI95 | Improved/unchanged/worsened |
+|---|---|---|---:|---|---|
+| Tuning | C200 vs FP32 | MRR@10 | -.0005655 | [-.0018810,+.0002857] | 1/994/5 |
+| Tuning | C200 vs FP32 | nDCG@10 | -.0004139 | [-.0013960,+.0002349] | 2/993/5 |
+| Tuning | C200 vs FP32 | Judged R@100 | -.0010000 | [-.0030000,0] | 0/999/1 |
+| Tuning | C200 vs Q8 | MRR@10 | -.0001393 | [-.0006810,+.0004095] | 2/992/6 |
+| Tuning | C200 vs Q8 | nDCG@10 | -.0001115 | [-.0005508,+.0003338] | 3/991/6 |
+| Tuning | C200 vs Q8 | Judged R@100 | -.0010000 | [-.0030000,0] | 0/999/1 |
+| Acceptance | C200 vs FP32 | MRR@10 | -.0010250 | [-.0031111,+.0009028] | 2/991/7 |
+| Acceptance | C200 vs FP32 | nDCG@10 | -.0007785 | [-.0023263,+.0006348] | 2/990/8 |
+| Acceptance | C200 vs FP32 | Judged R@100 | +.0001667 | [-.0018333,+.0026667] | 1/997/2 |
+| Acceptance | C200 vs Q8 | MRR@10 | -.0014639 | [-.0034583,+.0000222] | 1/994/5 |
+| Acceptance | C200 vs Q8 | nDCG@10 | -.0010918 | [-.0025592,+.0000072] | 1/993/6 |
+| Acceptance | C200 vs Q8 | Judged R@100 | +.0006667 | [-.0010000,+.0030000] | 1/998/1 |
+
+Crucially, C200 versus exhaustive R6 had exactly zero per-query MRR@10 and nDCG@10 differences (0/1000/0, delta=0, CI [0,0]) on each partition, not just equal rounded averages. Across both partitions, every one of 2000 observed queries retained these two relevance scores despite evaluating only 200 rather than 100000 full residual distances in the two-stage operating point. This does not imply identical rankings, population equivalence, or that the rank-export run itself skipped exhaustive controls. At depth 100, judged recall differences versus exhaustive R6 equal those versus FP32 (exhaustive R6 and FP32 have identical observed per-query judged R@100 on both partitions). Numerical Recall@100 remains substantially reduced for C200: .89267 tuning and .89234 acceptance, versus exhaustive R6 .99010 and .99020. Do not extrapolate top-10 latency or top-10 fidelity to deep retrieval.
+
+Q4's apparent tuning MRR advantage over FP32 (+.0022623, interval [-.0017988,+.0064413]) reverses on acceptance (-.0014341, interval [-.0050385,+.0020258]), reinforcing that numerical similarity and judged relevance differ, and that small point differences are not evidence of superior relevance. On acceptance, Q8 has slightly higher point MRR/nDCG than HARE; paired intervals against Q8 narrowly include zero and are mostly negative. The observed loss is small, not proven zero. No formal equivalence/noninferiority claim or judged-relevance acceptance threshold was predeclared. Intervals are pointwise, conditional on enriched corpus and sparse judgments, not multiplicity- or cluster-adjusted. Unjudged passages count as nonrelevant. Official full-corpus MS MARCO results and cross-dataset generalization remain unestablished.
+
+Keep prior frozen top-10 timing reference (4.799376418 ms mean including query encoding, 5.075792 ms worst run search p95, 98.94% numerical recall, 87.738037 MiB encoded payload). Do not combine the sleep-affected diagnostic timings with comparative latency claims or describe this as measured top-100 latency. All new statistics are from operator console output, not independently inspected raw CSV/JSON; no new native builds or self-test results asserted here. Preserve the frozen configuration and rank reports. Next: fair FAISS comparison on identical corpus and query partitions, numerical and judged quality, matched operating points, separately measured search latency/payload/RSS. Use fresh acceptance queries for any newly tuned graph or comparison policies.
