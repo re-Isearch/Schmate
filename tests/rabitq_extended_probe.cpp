@@ -5,7 +5,7 @@
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
 //                           [--base-seed 1337] [--sweep] [--dense]
-//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv results.csv] [--query-stats queries.csv]
+//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv results.csv] [--query-stats queries.csv] [--rank-output ranks.csv] [--rank-depth K]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -67,7 +68,8 @@ struct Options {
     bool dense = false;  // manual low-bit, all-dimension correction control
     bool hadamard = false; // compare opt-in fast seeded Walsh-Hadamard
     bool two_stage = false; // sign-only shortlist + full residual rerank
-    std::string base_file, query_file, csv_file, query_stats_file;
+    std::string base_file, query_file, csv_file, query_stats_file, rank_output;
+    size_t rank_depth = 0; // diagnostic export; independent of oracle k
     bool hare_only = false;
     unsigned hare_bits = 0; // 0 selects all residual depths
     unsigned coarse_lut = 0;
@@ -129,6 +131,7 @@ struct Results {
     double encode_data_s = 0.0, encode_query_s = 0.0, scan_s = 0.0;
     std::vector<double> scan_ms;
     std::vector<QueryOutcome> outcomes;
+    std::vector<uint32_t> rank_ids;
 };
 
 struct Variant {
@@ -153,6 +156,7 @@ struct TwoStageResult {
     double coarse_scan_s = 0, coarse_select_s = 0, fine_rerank_s = 0;
     std::vector<double> total_ms;
     std::vector<QueryOutcome> outcomes;
+    std::vector<uint32_t> rank_ids;
 };
 
 // Probe-only query-local tables for the existing RBD2/RDH2 layout.
@@ -420,6 +424,20 @@ static Options parse(int argc, char** argv) {
             if (++i == argc || !*argv[i] || !cfg.query_stats_file.empty())
                 throw std::invalid_argument("--query-stats needs one new output path");
             cfg.query_stats_file = argv[i];
+        } else if (std::string(argv[i]) == "--rank-output") {
+            if (++i == argc || !*argv[i] || !cfg.rank_output.empty())
+                throw std::invalid_argument("--rank-output needs one new file");
+            cfg.rank_output = argv[i];
+        } else if (std::string(argv[i]) == "--rank-depth") {
+            if (++i == argc || !*argv[i] || cfg.rank_depth)
+                throw std::invalid_argument("--rank-depth needs one positive integer");
+            const std::string value = argv[i];
+            if (value.find_first_not_of("0123456789") != std::string::npos)
+                throw std::invalid_argument("invalid --rank-depth");
+            const auto depth = std::stoull(value);
+            if (!depth || depth > std::numeric_limits<size_t>::max())
+                throw std::invalid_argument("invalid --rank-depth");
+            cfg.rank_depth = static_cast<size_t>(depth);
         } else if (std::string(argv[i]) == "--base-seed") {
             if (++i == argc) throw std::invalid_argument("--base-seed needs a value");
             const auto v = std::stoull(argv[i]);
@@ -475,7 +493,7 @@ static Options parse(int argc, char** argv) {
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv output.csv] [--query-stats queries.csv]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv output.csv] [--query-stats queries.csv] [--rank-output ranks.csv] [--rank-depth K]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -487,6 +505,21 @@ static Options parse(int argc, char** argv) {
     if (!cfg.n || !cfg.nq || !cfg.k || cfg.k > cfg.pool ||
         cfg.pool > cfg.n || cfg.n > std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("require 1<=k<=pool<=N<=2^32-1 and Q>=1");
+    if (!cfg.rank_output.empty()) {
+        // Diagnostic ranking is intentionally separate from published timing CSVs.
+        if (!cfg.csv_file.empty() || !cfg.query_stats_file.empty())
+            throw std::invalid_argument("--rank-output excludes timing CSV and query-stats output");
+        if (!cfg.rank_depth)
+            cfg.rank_depth = std::min(cfg.pool, std::max(cfg.k, size_t(100)));
+        if (cfg.rank_depth < cfg.k || cfg.rank_depth > cfg.pool ||
+            cfg.nq > std::numeric_limits<size_t>::max() / cfg.rank_depth)
+            throw std::invalid_argument("rank export requires k<=depth<=pool and nonoverflowing row count");
+        if (std::filesystem::exists(cfg.rank_output) ||
+            std::filesystem::is_symlink(cfg.rank_output))
+            throw std::invalid_argument("--rank-output requires a new file");
+    } else if (cfg.rank_depth) {
+        throw std::invalid_argument("--rank-depth requires --rank-output");
+    }
     if (cfg.hare_only) {
         if (cfg.dense || cfg.sweep)
             throw std::invalid_argument("--hare-only excludes --dense and --sweep");
@@ -593,10 +626,18 @@ static void prepare_coarse_copy(Variant& v, const Dataset& data, const Options& 
     v.coarse_copy_s = seconds(start, Clock::now());
 }
 
+// Only called outside timed regions, and only in opt-in diagnostic runs.
+template <typename Ranked>
+static void retain_rank_ids(const Ranked& ranked, size_t depth,
+                            std::vector<uint32_t>& ids) {
+    for (size_t j = 0; j < depth; ++j)
+        ids.push_back(static_cast<uint32_t>(ranked[j].second));
+}
+
 static void scan(const Options& cfg, const Dataset& data,
                  std::vector<Variant>& variants,
                  std::vector<TwoStageResult>& two_stage,
-                 double& exact_seconds) {
+                 double& exact_seconds, std::vector<uint32_t>& exact_ids) {
     const size_t n = data.base.count;
     const size_t dim = data.base.dim;
     const size_t depth10 = std::min(cfg.pool, cfg.k > cfg.pool / 10
@@ -622,6 +663,12 @@ static void scan(const Options& cfg, const Dataset& data,
             is_truth[fp32_topk[i]] = true;
         }
         exact_seconds += seconds(start, Clock::now());
+        if (cfg.rank_depth) {
+            // Preserve the already selected oracle top-k; extend its sorted tail.
+            std::partial_sort(exact_rank.begin() + cfg.k,
+                              exact_rank.begin() + cfg.rank_depth, exact_rank.end());
+            retain_rank_ids(exact_rank, cfg.rank_depth, exact_ids);
+        }
 
         for (Variant& v : variants) {
             const uint8_t* encoded_query =
@@ -655,6 +702,8 @@ static void scan(const Options& cfg, const Dataset& data,
             const double elapsed = seconds(start, Clock::now());
             v.result.scan_s += elapsed;
             v.result.scan_ms.push_back(1000.0 * elapsed);
+            if (cfg.rank_depth)
+                retain_rank_ids(ranked, cfg.rank_depth, v.result.rank_ids);
 
             // Diagnostic error accumulation is excluded from timed scans.
             // Every pair survives partial_sort with its original corpus ID.
@@ -760,6 +809,14 @@ static void scan(const Options& cfg, const Dataset& data,
                             if (is_truth[shortlist[j].second])
                                 ++t.final_correct;
 
+                        // Export only the explicitly requested pool operating
+                        // point, not the diagnostic candidate sweep.
+                        if (cfg.rank_depth && t.candidates == cfg.pool) {
+                            std::partial_sort(shortlist.begin() + cfg.k,
+                                shortlist.begin() + cfg.rank_depth,
+                                shortlist.begin() + t.candidates);
+                            retain_rank_ids(shortlist, cfg.rank_depth, t.rank_ids);
+                        }
                         t.coarse_scan_s += coarse_elapsed;
                         t.coarse_select_s += select_elapsed;
                         t.fine_rerank_s += fine_elapsed;
@@ -934,6 +991,63 @@ static void write_query_stats(const Options& cfg, const Dataset& data,
     }
     out.close();
     if (!out) throw std::runtime_error("query stats write failed");
+}
+
+static void write_ranks(const Options& cfg, const Dataset& data,
+                        const std::vector<Variant>& variants,
+                        const std::vector<TwoStageResult>& stages,
+                        const std::vector<uint32_t>& exact_ids) {
+    if (!cfg.rank_depth) return;
+    if (std::filesystem::exists(cfg.rank_output) ||
+        std::filesystem::is_symlink(cfg.rank_output))
+        throw std::runtime_error("rank output already exists");
+    // Check full-pool control before opening output.
+    for (const auto& t : stages)
+        if (t.candidates == cfg.pool && t.candidates == data.base.count &&
+            t.rank_ids != variants[t.variant_index].result.rank_ids)
+            throw std::logic_error("C=N ranked IDs disagree with exhaustive");
+    std::ofstream out(cfg.rank_output);
+    if (!out) throw std::runtime_error("cannot open rank output");
+    out << "dataset,base_file,query_file,N,Q,D,metric,normalized,k,depth,mode,search,"
+           "layout,kernel,precision,native_storage,candidates,query_index,rank,base_index\n";
+    const auto config = cfg.hare_config();
+    const auto write = [&](const std::string& mode, const char* search,
+                           const char* layout, const char* kernel,
+                           const char* precision, bool native, size_t candidates,
+                           const std::vector<uint32_t>& ids) {
+        if (ids.size() != data.queries.count * cfg.rank_depth)
+            throw std::logic_error("incomplete ranked IDs");
+        for (size_t q = 0; q < data.queries.count; ++q)
+            for (size_t j = 0; j < cfg.rank_depth; ++j) {
+                const auto id = ids[q * cfg.rank_depth + j];
+                if (id >= data.base.count)
+                    throw std::logic_error("ranked ID outside corpus");
+                out << (data.real_embeddings ? "fvecs" : "synthetic-base-" +
+                            std::to_string(cfg.synthetic_base_seed)) << ','
+                    << csv_quote(cfg.base_file) << ',' << csv_quote(cfg.query_file) << ','
+                    << data.base.count << ',' << data.queries.count << ','
+                    << data.base.dim << ",L2,true," << cfg.k << ',' << cfg.rank_depth << ','
+                    << mode << ',' << search << ',' << layout << ',' << kernel << ','
+                    << precision << ',' << (native ? "true" : "false") << ','
+                    << candidates << ',' << q << ',' << j + 1 << ',' << id << '\n';
+            }
+    };
+    write("FP32", "exact", "none", "full-distance", "FP64", false,
+          data.base.count, exact_ids);
+    for (const auto& v : variants)
+        write(v.name, "exhaustive",
+              v.native_split ? hnswlib::hare_layout_name(config.layout) : "interleaved",
+              "full-distance", "none", v.native_split, data.base.count, v.result.rank_ids);
+    for (const auto& t : stages) {
+        if (t.candidates != cfg.pool) continue;
+        const auto& v = variants[t.variant_index];
+        write(v.name, "two-stage", hnswlib::hare_layout_name(config.layout),
+              hnswlib::hare_kernel_name(config.kernel),
+              cfg.coarse_lut ? (cfg.coarse_lut_f32 ? "FP32" : "FP64") : "none",
+              v.native_split, t.candidates, t.rank_ids);
+    }
+    out.close();
+    if (!out) throw std::runtime_error("rank output write failed");
 }
 
 int main(int argc, char** argv) {
@@ -1114,7 +1228,8 @@ int main(int argc, char** argv) {
             }
         }
         double exact_seconds = 0.0;
-        scan(cfg, data, variants, two_stage, exact_seconds);
+        std::vector<uint32_t> exact_ids;
+        scan(cfg, data, variants, two_stage, exact_seconds, exact_ids);
         for (const TwoStageResult& t : two_stage)
             if (t.candidates == cfg.n &&
                 t.final_correct != variants[t.variant_index].result.topk_correct)
@@ -1198,6 +1313,9 @@ int main(int argc, char** argv) {
         append_csv(cfg, data, variants);
         append_two_stage_csv(cfg, data, variants, two_stage);
         write_query_stats(cfg, data, variants, two_stage);
+        write_ranks(cfg, data, variants, two_stage, exact_ids);
+        if (cfg.rank_depth)
+            std::cout << "Rank export: diagnostic run; do not compare timings to non-export runs.\n";
         std::cout << "NOTE: exhaustive CODEC ranking only. This is not HNSW "
                      "latency, HNSW recall, BEIR relevance, or compressed "
                      "process RSS. Both original FP32 matrices and all "
@@ -1208,7 +1326,7 @@ int main(int argc, char** argv) {
         std::cerr << "rabitq_extended_probe: " << e.what() << '\n'
                   << "Usage: rabitq_extended_probe [N] [Q] [k] [pool] "
                      "[base.fvecs query.fvecs] [--base-seed value] "
-                     "[--sweep] [--dense] [--csv output.csv] [--query-stats queries.csv]\n";
+                     "[--sweep] [--dense] [--csv output.csv] [--query-stats queries.csv] [--rank-output ranks.csv] [--rank-depth K]\n";
         return 1;
     }
 }
