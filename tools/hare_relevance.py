@@ -6,16 +6,19 @@ query partition; calculate relevance separately from FP32-neighbor overlap.
 Run from the same directory as the probe (or set --rank-cwd).
 """
 import argparse
+import collections
 import csv
 import hashlib
 import json
 import math
 import pathlib
+import random
 import sys
 import struct
 import tempfile
 
 from hare_run import digest
+from hare_query_stats import quantile
 
 HEADER = ("dataset base_file query_file N Q D metric normalized k depth mode search "
           "layout kernel precision native_storage candidates query_index rank base_index").split()
@@ -134,7 +137,67 @@ def slice_hash(path, offset, count, dim):
     return h.hexdigest()
 
 
-def evaluate(emb, ranks, partition, cwd):
+def paired_relevance_bootstrap(per_query, oracle_key, draws, seed):
+    """Pointwise percentile intervals for paired macro-relevance differences.
+
+    Resample entire queries, using one common set of resampling weights per
+    draw for all contrasts and metrics. Keep only nonzero differences when
+    accumulating a draw; most queries have identical sparse-judgment scores.
+    """
+    if draws <= 0:
+        raise ValueError("bootstrap draws must be positive")
+    n = len(per_query[oracle_key])
+    if not n or any(len(rows) != n for rows in per_query.values()):
+        raise ValueError("incomplete paired query observations")
+    keys = sorted(per_query)
+    pairs = [(key, oracle_key) for key in keys if key != oracle_key]
+    for key in keys:
+        if key[1] != "two-stage":
+            continue
+        for ref in keys:
+            if ((ref[0:2] == ("SchmateQ8", "exhaustive")) or
+                    (ref[0:2] == (key[0], "exhaustive") and
+                     ref[2] == key[2] and ref[5] == key[5])):
+                pairs.append((key, ref))
+    comparisons = []
+    work = []
+    for key, ref in pairs:
+        metrics = {}
+        for metric in METRICS[:3]:
+            delta = [a[metric]-b[metric] for a, b in zip(per_query[key], per_query[ref])]
+            nonzero = [(i, v) for i, v in enumerate(delta) if v != 0.0]
+            entry = {"mean_delta": math.fsum(delta)/n,
+                     "improved_queries": sum(v > 0 for v in delta),
+                     "unchanged_queries": n-len(nonzero),
+                     "worsened_queries": sum(v < 0 for v in delta)}
+            metrics[metric] = entry
+            if nonzero:
+                work.append((nonzero, [], entry))
+            else:
+                entry["delta_ci95"] = [0.0, 0.0]
+        comparisons.append({"candidate": dict(zip(CONFIG, key)),
+                            "reference": dict(zip(CONFIG, ref)),
+                            "paired_queries": n, "metrics": metrics})
+    rng = random.Random(seed)
+    if work:
+        for _ in range(draws):
+            counts = collections.Counter(rng.randrange(n) for _ in range(n))
+            for nonzero, samples, _ in work:
+                samples.append(math.fsum(v*counts.get(i, 0) for i, v in nonzero)/n)
+        for _, samples, entry in work:
+            entry["delta_ci95"] = [quantile(samples, .025), quantile(samples, .975)]
+    return {"draws": draws, "seed": seed, "confidence_level": 0.95,
+            "method": "paired query-level percentile bootstrap; shared query draws",
+            "difference_direction": "candidate minus reference; higher is better",
+            "pointwise_intervals": True, "multiplicity_adjusted": False,
+            "equivalence_or_noninferiority_test": False,
+            "limitations": ("Conditional on the enriched corpus, sampled queries and observed judgments. "
+                            "Assumes exchangeable query observations; no clustering or selection correction. "
+                            "Zero-width intervals for identical observed scores do not prove equivalence."),
+            "comparisons": comparisons}
+
+
+def evaluate(emb, ranks, partition, cwd, bootstrap_draws=0, bootstrap_seed=20261226):
     manifest_path = emb/"embedding-manifest.json"
     manifest_hash = digest(manifest_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -204,7 +267,7 @@ def evaluate(emb, ranks, partition, cwd):
                         "paired_mean_delta_vs_fp32": deltas})
     if digest(ranks) != rank_hash or digest(manifest_path) != manifest_hash:
         raise ValueError("rank or manifest changed while evaluating")
-    return {"schema_version": 1, "dataset": "BEIR/msmarco", "partition": partition,
+    report = {"schema_version": 1, "dataset": "BEIR/msmarco", "partition": partition,
             "query_offset": offset, "N": n, "Q": q, "D": d, "depth": int(identity["depth"]),
             "official_full_corpus_score": False, "relevance_enriched_subset": True,
             "relevance_rule": "score>0; unjudged treated as nonrelevant; linear graded nDCG gains",
@@ -216,6 +279,10 @@ def evaluate(emb, ranks, partition, cwd):
             "rank_inputs_verified_at_evaluation": True,
             "rank_producer_binary_verified": False,
             "timing_comparable": False}
+    if bootstrap_draws:
+        report["paired_relevance_bootstrap"] = paired_relevance_bootstrap(
+            per_query, oracle_keys[0], bootstrap_draws, bootstrap_seed)
+    return report
 
 
 def self_test():
@@ -298,7 +365,28 @@ def self_test():
         (root/"heldout.fvecs").write_bytes(second)
         put("acceptance.qrels.tsv", "tampered\n")
         must_reject("acceptance")
-    print("MS MARCO relevance metric and partition self-test passed")
+    # Synthetic paired score changes, including ties and exact-zero contrasts.
+    oracle = ("FP32", "exact", "none", "full-distance", "FP64", "false", "100")
+    candidate = ("RaBitQHd6", "two-stage", "split", "lut8-u4", "FP64", "true", "200")
+    q8 = ("SchmateQ8", "exhaustive", "interleaved", "full-distance", "none", "false", "100")
+    def scores(a):
+        return [{metric: v for metric in METRICS[:3]} for v in a]
+    rows = {oracle: scores([.5, .5, .5, .5]),
+            q8: scores([.5, .5, .5, .5]),
+            candidate: scores([1., .25, .5, .5])}
+    stats = paired_relevance_bootstrap(rows, oracle, 1000, 7)
+    if stats != paired_relevance_bootstrap(rows, oracle, 1000, 7):
+        raise RuntimeError("paired bootstrap determinism self-test failed")
+    by_mode = {(c["candidate"]["mode"], c["reference"]["mode"]): c["metrics"]["mrr_at_10"]
+               for c in stats["comparisons"]}
+    paired = by_mode[("RaBitQHd6", "FP32")]
+    if (paired["mean_delta"] != .0625 or
+            (paired["improved_queries"], paired["unchanged_queries"], paired["worsened_queries"]) != (1, 2, 1)
+            or not paired["delta_ci95"][0] <= .0625 <= paired["delta_ci95"][1]
+            or paired != by_mode[("RaBitQHd6", "SchmateQ8")]
+            or by_mode[("SchmateQ8", "FP32")]["delta_ci95"] != [0., 0.]):
+        raise RuntimeError("paired bootstrap calculation self-test failed")
+    print("MS MARCO relevance metric, partition and paired bootstrap self-test passed")
 
 
 def main():
@@ -308,16 +396,22 @@ def main():
     parser.add_argument("--partition", choices=("tuning", "acceptance"), default="tuning")
     parser.add_argument("--rank-cwd", type=pathlib.Path, default=pathlib.Path.cwd())
     parser.add_argument("--out", type=pathlib.Path)
+    parser.add_argument("--bootstrap-draws", type=int, default=0,
+                        help="paired query bootstrap replicates; 0 disables")
+    parser.add_argument("--bootstrap-seed", type=int, default=20261226)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
+    if args.bootstrap_draws < 0:
+        parser.error("--bootstrap-draws must be nonnegative")
     if not all((args.embeddings, args.ranks, args.out)):
         parser.error("--embeddings, --ranks and --out are required")
     if args.out.exists() or args.out.is_symlink():
         raise ValueError("choose a new report path")
-    report = evaluate(args.embeddings.resolve(), args.ranks.resolve(), args.partition, args.rank_cwd.resolve())
+    report = evaluate(args.embeddings.resolve(), args.ranks.resolve(), args.partition,
+                      args.rank_cwd.resolve(), args.bootstrap_draws, args.bootstrap_seed)
     with args.out.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
@@ -327,6 +421,18 @@ def main():
         cfg = result["configuration"]
         print(",".join([cfg[x] for x in ("mode","search","kernel","candidates")]
                        + [f"{result['metrics'][m]:.5f}" for m in METRICS]))
+    if "paired_relevance_bootstrap" in report:
+        def label(cfg):
+            return "/".join(cfg[k] for k in ("mode", "search", "kernel", "candidates"))
+        print("Paired relevance differences (candidate minus reference; pointwise CI95):")
+        print("candidate,reference,metric,mean_delta,ci95_low,ci95_high,improved,unchanged,worsened")
+        for comparison in report["paired_relevance_bootstrap"]["comparisons"]:
+            for name, metric in comparison["metrics"].items():
+                lo, hi = metric["delta_ci95"]
+                print(",".join([label(comparison["candidate"]), label(comparison["reference"]), name,
+                                f"{metric['mean_delta']:+.7f}", f"{lo:+.7f}", f"{hi:+.7f}",
+                                str(metric["improved_queries"]), str(metric["unchanged_queries"]),
+                                str(metric["worsened_queries"])]))
     print(f"Report: {args.out}")
     return 0
 
