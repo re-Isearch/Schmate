@@ -515,3 +515,28 @@ Against FP32, R6 C200 loses .00056 MRR and .00042 nDCG (absolute score differenc
 The diagnostic run reported C200 recall .98800, coarse capture .99930, search mean 4.79045 ms and p95 4.97183 ms (query encoding 3.37279 us). These are rank-export diagnostics, not comparable performance measurements; use the prior frozen latency experiment as the latency reference. No new latency claim for returning top 100. The actual held-out relevance experiment remains outstanding, and the earlier acceptance result pertains only to top-10 numerical recall. No acceptance tuning or new policy selection.
 
 The raw rank CSV, relevance report JSON and explicit self-test output have not been independently inspected; all results above are operator console reports. The dataset remains a relevance-enriched subset, not an official full-corpus MS MARCO/BEIR score. Next: repeat rank export on the already frozen acceptance query slice, retain the same configuration, then examine paired query-level relevance uncertainty and proceed toward comparable FAISS measurements.
+
+
+#### Paired relevance uncertainty protocol (2026-12-26)
+
+Operator reports successful completion of the rank-only diagnostic on the frozen acceptance partition (R6 U4 C200). The reported numerical top-10 recall is .98940, reproducing the earlier frozen acceptance result; exhaustive R6 .98980, Q4 .91540, Q8 .99390, C200 coarse capture .99960. Four of 10000 exact-neighbor positions are absent from the coarse shortlist; 102 further positions are lost in refinement. Operator confirms the laptop entered sleep during this diagnostic, consistent with the very large exhaustive mean/p95 discrepancy. Do not use any of its timings for comparative performance claims. The rank-only run completed and its numerical recall agrees with the prior acceptance result. The judged relevance evaluation of these acceptance ranks has not yet been reported. Future macOS performance runs should prevent idle system sleep (e.g. `caffeinate -i` with lid open) and preserve timing provenance.
+
+Commit 1a8cf1f adds optional `--bootstrap-draws` and `--bootstrap-seed` to `tools/hare_relevance.py`. No changes to native kernels, rank generation, frozen selection or the default evaluation path. With 10000 draws and seed 20261226, compute paired candidate-minus-reference mean differences for MRR@10, nDCG@10 and judged Recall@100, using shared query-level bootstrap resampling and pointwise 95% percentile intervals. Compare each method against FP32 and each two-stage method against Q8 and the corresponding exhaustive codec when present. Report improved/unchanged/worsened query counts per metric. The implementation uses sparse nonzero differences and the existing nearest-rank quantile convention. Synthetic self-tests cover deterministic draws, ties, known paired mean differences and zero-difference intervals. The change is committed but not yet executed by the operator.
+
+From build, reuse the existing rank CSVs, writing new reports:
+
+```sh
+python3 ../tools/hare_relevance.py --self-test
+python3 ../tools/hare_relevance.py \
+  --embeddings ../data/bench/msmarco-100k \
+  --ranks bench/hare-msmarco-tuning-ranks.csv --partition tuning \
+  --bootstrap-draws 10000 --bootstrap-seed 20261226 \
+  --out bench/hare-msmarco-tuning-relevance-bootstrap.json
+python3 ../tools/hare_relevance.py \
+  --embeddings ../data/bench/msmarco-100k \
+  --ranks bench/hare-msmarco-acceptance-ranks.csv --partition acceptance \
+  --bootstrap-draws 10000 --bootstrap-seed 20261226 \
+  --out bench/hare-msmarco-acceptance-relevance-bootstrap.json
+```
+
+These are descriptive pointwise uncertainty intervals conditional on the enriched corpus, sampled queries and observed sparse relevance judgments, assuming exchangeable queries; no correction for multiple comparisons, clustering or prior selection. Intervals containing zero do not establish equivalence or noninferiority. A zero-width interval for identical observed scores likewise does not prove equivalence in the population. No noninferiority margin or formal acceptance criterion for judged relevance is set. Do not adjust the frozen configuration using these acceptance results. Before a FAISS comparison, preserve the resulting reports and separate performance measurements from rank diagnostics; use equivalent datasets, normalization, query partitions and search-quality targets.
