@@ -6,6 +6,7 @@
 //#include "unified_hnsw.hpp"
 #include "IO.hpp"
 #include "hnswlib/quantized.h"
+#include "hnswlib/hare_config.h"
 #include "Logger.hpp"
 
 enum class InsertionPolicy { Immediate, Deferred, Adaptive };
@@ -121,6 +122,8 @@ struct HnswConfig {
     // with the fitted CRP2 codebook in HIX.
     size_t rabitq_centroid_k = 10;
     size_t rabitq_training_sample = 4096;
+    // Research preferences only: do not activate a production HIX codec.
+    HareConfig hare;
     size_t M = 16;
     size_t ef_construction = 200;
 
@@ -158,6 +161,7 @@ struct HnswConfig {
     void set_mode(OptBinMode val)         {
 	specification.mode_ = val;
         if (val == OptBinMode::RABITQ ||
+            val == OptBinMode::RABITQ_EXTENDED ||
             val == OptBinMode::RABITQ_CENTROID ||
             val == OptBinMode::RESIDUAL_BIN ||
             val == OptBinMode::RESIDUAL_BIN_EXTENDED) {
@@ -318,6 +322,8 @@ struct HnswConfig {
         return {
             "model", "insertion_policy", "cache_size",
             "rabitq_centroid_k", "rabitq_training_sample",
+            "hare_residual_bits", "hare_layout", "hare_kernel", "hare_precision",
+            "hare_search", "hare_candidates", "hare_seed",
             "max_elements", "M", "ef_construction", "ef_search", "metric",
             "bert_n_threads", "max_tokens_per_chunk", "overlap_percent",
             "debug", "default_k", "default_radius", "default_alpha",

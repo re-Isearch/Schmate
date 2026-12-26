@@ -319,6 +319,7 @@ inline bool has_neon_runtime() {
 #include "space_quantized.h"
 #include "space_quantized_ip.h"
 #include "space_rabitq.h"
+#include "space_rabitq_extended.h" // experimental RXP1 codec, distinct from legacy residual modes
 #include "space_rabitq_centroid.h"  // experimental CRP2; RBQ1 unchanged
 #include "stop_condition.h"
 #include "bruteforce.h"

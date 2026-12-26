@@ -1,0 +1,656 @@
+# HARE — Hadamard-Accelerated Residual Estimation
+
+Research notebook | 22–24 December 2026 | draft PR [#15](https://github.com/re-Isearch/Schmate/pull/15)
+
+**Status:** experimental, graph-free codec research; not a production HIX mode. HARE is the Hadamard family of our RaBitQ-inspired dense residual estimator. HARE-Tune (internal nickname Harebrain) is a proposed empirical configuration harness, not a delivered utility.
+
+## 1. Motivation and method
+
+We began by investigating sparse residual refinement (RDX1/RXP1) of RaBitQ. Sparse correction did not provide the desired synthetic-data quality relative to Q8, motivating dense low-bit residuals. The research implementation retains the original sign-only coefficient for coarse retrieval and a separately calibrated coefficient for refined retrieval. Dense matrix rotation remains a reference, while HARE uses a seeded normalized Walsh–Hadamard transform.
+
+For dimension D (power of two for HARE), define R = H diag(s)/sqrt(D), where H is the unnormalized Walsh–Hadamard matrix and s is a deterministic Rademacher sign vector from seed 20261223. Apply the signs and butterfly in O(D log D), instead of storing and multiplying an O(D²) matrix. At D=1024, the matrix reference stores 4 MiB; HARE caches 1024 sign bytes (plus other object state and scratch). Queries retain FP32 rotated coordinates.
+
+Let z=Rx, t=Rq, sigma=sign(z), n=||x||², and L=||z||₁. The original sign coefficient a=n/L (zero if L=0). Set e=z-a sigma. For b residual bits, m=2^(b-1)-1, step h=max(|e|)/m, and c=clip(round(e/h),-m,m), with c=0 when h=0. Store c in a little-endian packed two's-complement stream. Recalibrate a'= (n-h sum(c_i z_i))/L, or zero when L=0. This preserves the self-dot identity up to floating-point rounding; it is not a claim of general statistical unbiasedness for the refined estimator.
+
+Coarse dot estimate: a sum(sigma_i t_i).
+Refined dot estimate: a' sum(sigma_i t_i)+h sum(c_i t_i).
+Squared L2 estimate: n+||q||²-2 estimated_dot; inner-product distance: 1-estimated_dot.
+
+The dense decoder computes both dots in one pass, with compile-time residual bit depth dispatch. Data/data graph proxy still uses the original sign-only symmetric score. Graph quality has not been evaluated here.
+
+## 2. Record layout and configuration
+
+At D=1024, the coarse prefix is 144 bytes: two 32-bit markers, 128 sign bytes, FP32 squared norm and original alpha. The suffix contains FP32 step, adjusted alpha and ceil(D*b/8) packed bytes. General payload = 24+ceil(D/8)+ceil(D*b/8) bytes. Query width = 8+4D bytes. RBD2/RDH2 and RDP2/RHP2 distinguish the research transform families; the native arrays do not define a new persisted format.
+
+| Residual bits (excluding sign) | B/vector at 1024D |
+|---:|---:|
+| 2 | 408 |
+| 3 | 536 |
+| 4 | 664 |
+| 5 | 792 |
+| 6 | 920 |
+
+Two-stage search scans every coarse code, selects C candidates and decodes only those residuals, returning top k. CoarseCap is the fraction of oracle top-k contained in that shortlist; it bounds final recall. C=N is the exhaustive refined ranking control.
+
+LUT4/LUT8 precompute signed query sums for 4/8 coordinates per lookup. For each group, all 2^g sign patterns are represented; table construction uses double arithmetic. FP32 optionally rounds table entries once, but both variants accumulate in FP64. At D=1024 the FP64 tables occupy 32/256 KiB. Table construction is timed. U4/U8 use independent accumulation chains across groups of one record; B4/B8/B16 traverse groups across multiple records. T4/T8/T16 physically transpose full coarse blocks into group-major sign bytes followed by lane-major norm/alpha pairs and markers. Incomplete blocks remain vector-major, without padding. Native refinement gathers a prefix into reusable scratch (144 B at D=1024), then reads the residual directly. No handwritten SIMD intrinsics or assembly.
+
+The initial split experiment duplicated the prefix; native split allocates only the coarse array and residual array, encoding through one temporary record. At 100k vectors this removes 14.4 MB (13.73 MiB) of duplication. Native transposed storage has the same payload. See [hare_config.h](../include/hnswlib/hare_config.h), [hare_storage.h](../include/hnswlib/hare_storage.h), [space_rabitq_dense.h](../include/hnswlib/space_rabitq_dense.h), and [probe](../tests/rabitq_extended_probe.cpp).
+
+Typed axes: HareResidual, HareLayout, HareKernel, HarePrecision, HareSearch. Enumerations are research configuration identifiers, not disk ABI. Transposed layout must match block kernel; FP32 table requires LUT; exhaustive research configuration uses scalar interleaved. The legacy CLI maps to this configuration (not yet a sole internal source of truth). The current Split layout enum does not by itself distinguish duplicate versus native allocation; the probe flag does.
+
+## 3. Experimental history
+
+The following historical figures are **conversation-reported**, not independently re-extracted from archived raw logs for this document. Treat them as a research trail, not publication-ready measurements. Archive the original logs and exact revisions before formal reporting. Times in this table are illustrative across different sessions; no confidence intervals or matched-recall comparisons.
+
+| Experiment | Observation |
+|---|---|
+| Sparse residual | Insufficient synthetic quality versus Q8; moved to dense residuals. |
+| Dense matrix, 5k Shakespeare, 50 queries | R5 recall 97%, Q8 99.2%, Q4 87.4%. |
+| Seeded Hadamard, 5k | R5 97.6%, R6 98.6%; reported query encoding ~2.29 us vs matrix ~925 us. |
+| Scalar two-stage, 100k | R5 97.4%, R6 98.6%; C=200 CoarseCap 100%; R5 ~93.47 ms. |
+| LUT4 then LUT8 | R5 ~24.91 then ~15.43 ms, no reported recall loss. |
+| Duplicate split prefix | ~9 ms total, substantially improved locality. |
+| FP32 table | No demonstrated improvement on M1 Pro; retain FP64 reference. |
+| U4/U8 | U4 ~4 ms coarse; U8 did not improve it. |
+| Original B4/B8/B16 | Coarse 4.126/4.473/5.561 ms, U4 control 4.124 ms. Larger blocks negative. |
+| Duplicate transposition | T4 modest improvement; T8/T16 not preferred. |
+| Native split | Removed duplicate prefix, reported similar timings and aggregate accuracy. |
+| Native transpose | Latest raw-log results below. |
+
+Important implementation checkpoints: [dense test fix](https://github.com/re-Isearch/Schmate/commit/1b9f1cd3bca9ea84b27930d794808fa9b7d73f4b), [LUT](https://github.com/re-Isearch/Schmate/commit/6288eaef9462768ed8dea896f9435edb1061da75), [focused probe](https://github.com/re-Isearch/Schmate/commit/53c10a9f56efd2d3cd3e84db20d1a6f20a37937d), [duplicate split](https://github.com/re-Isearch/Schmate/commit/c6f9e3679de931f1cbc595c33aeacef8af68ffeb), [FP32 LUT](https://github.com/re-Isearch/Schmate/commit/e562e62cb3635c17f774cf5550886bf9a7361350), [unroll](https://github.com/re-Isearch/Schmate/commit/a8d0df20337db19462d3de236c39da9dcf6184af), [BlockScan](https://github.com/re-Isearch/Schmate/commit/2fda86c759f5567aedf3affc9a4c79ed3a5ea5b2), [transpose](https://github.com/re-Isearch/Schmate/commit/581570ccf918ce4d7225306243417520b43dedfb), [configuration](https://github.com/re-Isearch/Schmate/commit/613a9dcd743be5a37d848ea36b41a60a3bf67c7d), [native split](https://github.com/re-Isearch/Schmate/commit/63c30f3fca0e3f37638b08ef1d5237d5c1129d1e), [native transpose](https://github.com/re-Isearch/Schmate/commit/1036ffc6fd15d6bb5a9c3ee4fd685fecb1e123e7).
+
+## 4. Latest directly inspected benchmark (24 December 2026)
+
+Source: operator-uploaded terminal log 11(20261224-172017), four complete runs; raw text is not currently archived in this repository. Hardware reported by operator: Apple M1 Pro. N=100000, Q=50, D=1024, k=10, pool=200, unit-normalized Shakespeare fvecs, squared L2, exact FP32 oracle with double accumulation, graph-free. Q4/Q8 use the same 4096 corpus-only calibration sample and quantized queries; HARE uses asymmetric FP32 queries. Actual compiler version/build flags, clock/thermal state and dataset hashes not recorded in this log.
+
+### C=200, native storage, FP64 LUT8
+
+| Variant | B/vector | Recall@10 | Coarse ms | Select ms | Fine ms | Total ms | p95 ms | Query encode us | Corpus encode s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| R5 U4 | 792 | .974 | 4.04649 | .22314 | .29010 | 4.55974 | 4.73496 | 2.73750 | 1.00757 |
+| R5 T4 | 792 | .974 | 3.90596 | .22038 | .31042 | 4.43676 | 4.58912 | 2.73250 | 1.02435 |
+| R6 U4 | 920 | .986 | 4.04307 | .21899 | .28725 | 4.54931 | 4.73325 | 3.14582 | 1.01205 |
+| R6 T4 | 920 | .986 | 3.95910 | .22324 | .29696 | 4.47930 | 4.86792 | 2.55918 | 1.05407 |
+
+All CoarseCap=1.0 at C=200. T4 reduces mean search by 2.70% (R5) and 1.54% (R6), but R6 p95 increases by 2.85%; fine scoring is slower for both. One run per configuration cannot establish a robust winner. Exhaustive R5 U4/T4 scans: 127.06213/132.46461 ms; R6 U4/T4: 127.98632/133.17417 ms. T4 gathering has a cost, particularly for C=N. R5 MAE/RMSE .00199/.00251; R6 .00096/.00122, unchanged across layouts at printed precision.
+
+### Candidate sweep
+
+| C | CoarseCap | R5 recall | R6 recall | R5 U4 ms | R5 T4 ms | R6 U4 ms | R6 T4 ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | .690 | .690 | .690 | 4.38323 | 4.25851 | 4.35395 | 4.23481 |
+| 50 | .978 | .956 | .970 | 4.29784 | 4.16524 | 4.29795 | 4.22024 |
+| 100 | .994 | .970 | .982 | 4.38190 | 4.25038 | 4.37703 | 4.30444 |
+| 200 | 1.000 | .974 | .986 | 4.55974 | 4.43676 | 4.54931 | 4.47930 |
+| 500 | 1.000 | .974 | .986 | 5.07675 | 4.97905 | 5.06909 | 5.00923 |
+| 1000 | 1.000 | .974 | .986 | 5.87347 | 5.78693 | 5.86457 | 5.85116 |
+| 100000 | 1.000 | .974 | .986 | 151.12028 | 162.83881 | 152.35576 | 167.01105 |
+
+Total includes LUT prep, coarse scan, selection and fine ranking, excludes query encoding, oracle and diagnostic work. C=200 avoids 99.8% of full residual evaluations but still scans all coarse codes. Selection at C=10 is unexpectedly slower than C=50 in these measurements; do not assume monotonically increasing latency.
+
+### Controls and memory
+
+Q4 recall .904, MAE .03225, RMSE .03556, scan 124.03–128.12 ms. Q8 recall .998, MAE .00278, RMSE .00370, scan 89.29–90.48 ms. These are native Schmate implementations as measured, not optimized external baselines. R5 T4 is ~20.1x faster than its own Q8 scan including query encoding on this workload, **at lower recall**. Q8 is much faster to encode: ~.028–.060 s per corpus versus ~1.01–1.05 s for HARE.
+
+| Variant | Coarse bytes | Residual bytes | Total bytes | MiB |
+|---|---:|---:|---:|---:|
+| Native R5 | 14400000 | 64800000 | 79200000 | 75.53101 |
+| Native R6 | 14400000 | 77600000 | 92000000 | 87.73804 |
+| Q4 | — | — | 51200000 | 48.82812 |
+| Q8 | — | — | 102400000 | 97.65625 |
+
+R5/R6 save 22.66%/10.16% of Q8 vector payload. These are array lengths, not RSS. Original FP32 matrices and all selected encoded corpora coexist; allocator, graph, Q8 calibration table, query state, LUT and scratch are not included in payload totals.
+
+## 5. Reproduction and correctness
+
+From build/ on the experimental branch:
+
+```sh
+git pull --ff-only origin experiment/rabitq-extended-20261222
+cmake -S .. -B .
+cmake --build . --target rabitq_extended_probe rabitq_dense_test hare_config_test -j 4
+ctest -R '^(hare_config|rabitq_v1|rabitq_extended|rabitq_dense)$' --output-on-failure
+
+for b in 4 8 16; do
+  ./rabitq_extended_probe 5003 10 10 200 \
+    bench/shakespeare-100k/base.fvecs bench/shakespeare-100k/queries.fvecs \
+    --hare-only --hare-bits 5 --coarse-lut 8 --native-split \
+    --coarse-block "$b" --coarse-transpose --verify-coarse
+done
+
+for r in 5 6; do
+  ./rabitq_extended_probe 100000 50 10 200 \
+    bench/shakespeare-100k/base.fvecs bench/shakespeare-100k/queries.fvecs \
+    --hare-only --hare-bits "$r" --coarse-lut 8 --native-split \
+    --coarse-unroll 4 --csv "bench/hare${r}-native-u4-100k.csv"
+  ./rabitq_extended_probe 100000 50 10 200 \
+    bench/shakespeare-100k/base.fvecs bench/shakespeare-100k/queries.fvecs \
+    --hare-only --hare-bits "$r" --coarse-lut 8 --native-split \
+    --coarse-block 4 --coarse-transpose --csv "bench/hare${r}-native-t4-100k.csv"
+done
+```
+
+The operator previously reported all four CTests passing (13.91 s) after configuration tests were added, and subsequently reported passing split-equivalence tests. The configuration matrix checks 800 combinations, with expected 185 valid and 615 invalid. Split equivalence checks 6120 vector/query pairs (12240 bitwise coarse/refined comparisons) across metrics, residual depths and rotations. Native transpose tests ([4f3fbd6](https://github.com/re-Isearch/Schmate/commit/4f3fbd6d3be1f4448de24f8947c90c23b21a29db)) check physical bytes and bitwise scores for block sizes 1/4/8/16 and all tails. The latest uploaded log confirms native T4 runs, but contains neither these CTest results nor the 5003-vector verification output; those remain to be explicitly recorded. LUT verification uses tolerance 1e-6*(1+abs(reference)), rather than bitwise equality, because summation order differs.
+
+## 6. Compiler-first optimization policy
+
+On the Apple M1 Pro, our portable C++ LUT kernels benefited substantially from exposing independent accumulation chains to the compiler. The U4 experiment roughly halved coarse scan latency relative to U1; increasing to U8 did not improve it. Inspection of generated machine code during the investigation and the observed timings gave us no compelling motivation to handcraft SIMD or assembly for this hot path. The current kernels deliberately use ordinary C++, compile-time specialization and straightforward data layouts.
+
+In particular, LUT8 involves data-dependent indexed loads, not simply contiguous arithmetic that can be assumed to benefit from wider vector instructions. The useful optimization was exposing independent work and reducing memory-access costs. This does not establish that the compiler auto-vectorized the entire loop or that a carefully engineered SIMD implementation cannot outperform it.
+
+**Guidance for contributors:** please do not treat the absence of NEON, AVX or other intrinsics as an outstanding optimization task in itself. Begin with profiling, optimized compiler output and a portable baseline on the target architecture. Prefer compiler-friendly transformations and measure end-to-end effects, including LUT construction, candidate selection, refinement, numerical accuracy and memory overhead. Consider architecture-specific intrinsics only when a repeatable, material bottleneck and a measured improvement justify their maintenance and dispatch costs. Preserve a portable fallback; handwritten assembly is a last resort.
+
+This conclusion is specific to the measured workload and machine, not a prohibition on SIMD for future kernels or other architectures. No controlled handwritten-SIMD-versus-portable benchmark was performed, and the original disassembly and compiler metadata should be archived before making more specific instruction-level claims.
+
+## 7. Open work and publication discipline
+
+- Archive raw logs, revision, compiler/flags, dataset hashes, hardware and thread configuration. Repeat with randomized run order and report distributions, not just best runs.
+- Tune residual depth, candidate count and native layout independently. HARE-Tune should select a measured Pareto point given recall, latency and memory constraints, and report infeasibility when no candidate qualifies. Use separate tuning and held-out evaluation queries.
+- Benchmark optimized native Q4/Q8 and FAISS RaBitQ/multi-bit/FastScan where available; verify actual ARM kernels and bit-count conventions (HARE residual bits exclude the sign). Compare at matched recall and comparable memory, including build, query prep, RSS and serialized size.
+- Scale beyond 100k, test other corpora/dimensions/seeds, metrics and concurrency. Measure non-power-of-two support separately if padding is introduced.
+- Decide persistent layout identifiers, seed/version semantics, validation, graph proxy and HIX/HNSW integration only after evidence supports them. No production claims yet.
+
+The results establish a promising portable graph-free estimator on one workload, not superiority over FAISS or production ANN systems. Preserve negative results and account for every material overhead.
+
+
+## 8. HARE-Tune and configuration exchange (2026-12-24)
+
+The standalone C++ selector `hare_tune` consumes native two-stage benchmark CSVs, validates workload identity, groups repeated operating points, applies hard constraints and computes a Pareto frontier over minimum observed recall, mean of run means (including query encoding), worst run search-only p95 and encoded corpus payload. These aggregates are descriptive, not confidence bounds. The user can minimize mean, p95 or payload, or maximize recall. No feasible point returns exit 2, without relaxing constraints.
+
+Native configuration exchange is flat key/value text (`--config selected.conf`); optional JSON reporting (`--json report.json`) is retained for external consumers. The existing editor imports KV transactionally, validates the staged configuration and persists HARE preferences in HnswConfig v5. No JSON parsing dependency in the editor or codec. The operator confirmed all seven fields round-trip, successful KV import and rejection/rollback of an incompatible scalar kernel with transpose4 (including rollback of a preceding valid depth change). These preferences do not activate a production HIX codec.
+
+The standard-library Python driver `tools/hare_run.py` runs the existing C++ probe sequentially in seeded shuffled order. It retains separate CSVs/logs, records file/executable SHA-256 fingerprints, and invokes the C++ selector only after all jobs complete. It currently explores FP64 native U4/T4, residual depths 2..6.
+
+### Repeated selection on the established tuning workload
+
+Operator-supplied selection log and manifest summary: M1 Pro, Shakespeare, N=100000, Q=50, D=1024, k=10, normalized L2, 2 residual depths (5/6), 2 layouts (U4/T4), 3 repetitions, 12/12 completed, 28 distinct operating points, selector exit 0. Minimum recall requirement .98, minimize mean.
+
+| Variant | C | Runs | Minimum recall | Mean incl. query encode (ms) | Worst run search p95 (ms) | Payload MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| R6 T4 | 100 | 3 | .982 | 4.32104 | 4.65283 | 87.73804 |
+| R6 U4 | 100 | 3 | .982 | 4.40157 | 4.60704 | 87.73804 |
+| R6 T4 | 200 | 3 | .986 | 4.51901 | 4.84087 | 87.73804 |
+| R6 U4 | 200 | 3 | .986 | 4.57114 | 4.79288 | 87.73804 |
+
+Selected R6 T4 C100; earlier single-run mean including encoding 4.30700 ms (difference +0.33%). T4 has lower mean but higher worst run p95 at both candidate counts. This reproduces the observed trade-off on the same queries, not generalization. Raw individual runs and full manifest were not independently inspected for this notebook entry.
+
+### Frozen held-out evaluation
+
+`tools/hare_eval.py` ([eb3314c](https://github.com/re-Isearch/Schmate/commit/eb3314c5bdf0d58c76d24d66d025077460ef63b9)) checks the completed tuning study, original base/query/probe fingerprints and agreement between KV and optional report. It freezes the selected parameters, uses the next unused records of the original query file or a separate query source, rejects exact normalized duplicates against the tuning prefix and within evaluation, and measures only the selected C for acceptance. The probe still emits diagnostic sweep rows; do not use them to reselect on held-out data. Exact normalized duplicate checks use double precision, not a semantic/near-duplicate detector. The unused records must genuinely have been unseen in prior tuning; the program cannot establish that historical fact. The first additional-query evaluation is recorded below.
+
+From build/:
+
+```sh
+python3 ../tools/hare_eval.py --study bench/hare-auto-100k \
+  --out bench/hare-heldout-100k --queries 50 --repeats 3
+```
+
+If the query source has fewer than 100 records, supply a separate genuinely unseen fvecs file with `--query`. Exit 0 means measured constraints passed; exit 2 means measured constraints failed; exit 1 indicates an execution/input error. Do not silently relax the threshold or tune again on the evaluation set.
+
+
+### Additional-query evaluation: frozen R6 T4 C100 (2026-12-24)
+
+The original source `shakespeare-passages.txt` has 107776 lines. Original corpus and tuning fvecs contain exactly 100000 and 50 records respectively (1024 dimensions). The operator identified the original model as `bge-large-en-v1.5-q8_0.gguf` (358235712 bytes) and the exporter as likely `schmate_fvecs`. Historical command, partitioning and prefix settings could not be recovered. The new export used the last 2000 nonblank lines, the same identified model, default automatic role prefixes and L2 normalization in the native exporter. A byte-identical record filter against the original base, tuning and candidate records retained 1995 candidates and rejected 5; the first 500 eligible records were selected before evaluation. The evaluation driver additionally checked exact normalized query overlap with tuning.
+
+Operator-supplied console result, same base/probe fingerprints checked by the driver, three repetitions, original minimum recall .98:
+
+| Metric | Tuning (50 queries) | Additional evaluation (500 queries) |
+|---|---:|---:|
+| Minimum recall@10 | .982 | .9764 |
+| Mean including query encoding (ms) | 4.32104 | 4.2692481473 |
+| Worst run search-only p95 (ms) | 4.65283 | 4.472917 |
+| Payload MiB | 87.73804 | 87.738037109375 |
+| Constraint outcome | selected | failed_constraints |
+
+The frozen point missed the recall requirement by .0036 (0.36 percentage points), equivalent to 18 of 5000 reference neighbor positions in the minimum-recall run. Mean and p95 were lower, not evidence of a controlled speed improvement. Repetitions reuse the same queries and are not independent recall samples. No threshold relaxation or reselection was performed. Raw evaluation CSVs and full report were not independently inspected.
+
+Because historical text partitioning and role prefixes are unknown, exact vector filtering does not guarantee text-level or semantic independence from the corpus or earlier queries. Describe this as additional-query evaluation with duplicate filtering, not fully provenance-verified held-out validation. The result nevertheless demonstrates that the tuning-set observed recall did not transfer to this larger query sample at the required threshold. Keep the failed result; any further tuning using these queries makes them development data and requires a fresh evaluation set for subsequent acceptance.
+
+
+### Recall safety margin (2026-12-25)
+
+The failed additional-query acceptance experiment motivates a separate, optional tuning margin. `hare_tune --min-recall 0.98 --recall-margin 0.005` requires observed minimum tuning recall of 0.985 while preserving 0.98 as the frozen evaluation threshold. Default margin zero preserves the prior selection policy. Invalid sums above one are rejected. The JSON report records the acceptance constraints separately from the tuning policy; KV comments record both thresholds without adding persistent configuration fields. The Python experiment driver forwards the optional margin. The evaluator continues to use the original acceptance constraints.
+
+The margin is a heuristic engineering policy, not a confidence interval or a guarantee of out-of-sample recall. On the earlier 50-query measurements, C100 (.982) would be excluded and C200 (.986) would qualify; this is a retrospective illustration, not a new independent validation. The 500 additional queries are now observed development evidence and must not serve as a fresh acceptance sample for a policy chosen in response to their outcome. A new, provenance-controlled query set is needed. No new runtime measurements are claimed.
+
+
+### Continuous utility policy (2026-12-25)
+
+Inspired by Schmate Display Evidence's configurable bonus and convex overage policy, HARE-Tune now offers an opt-in `--objective utility`. The independent research header `include/hnswlib/hare_utility.h` defines a deterministic decision policy, not persistent codec parameters. Hard constraints (including an optional fixed tuning margin) are applied before Pareto filtering. Utility ranks the remaining points by recall reward minus mean latency, payload and search-only p95 overage penalties. Recall reward is bonus * (1 - exp(-max(0, recall - acceptance_target)/saturation)). Each resource penalty is weight * max(0, measured/preferred - 1)^exponent; zero preferred budget disables that term, and at least one positive preferred budget is required. Defaults: bonus .05, saturation .005 (recall fraction), each weight .25 and exponent 2. These are illustrative policy defaults, not calibrated constants. Exponents >=1, finite nonnegative weights/budgets, positive saturation. No benefit for reducing a resource below its preferred budget in the utility itself; existing deterministic mean/p95/bytes/recall/name/C tie-break applies. Scores are independent of candidate population. The optional fixed margin remains available, default zero. No acceptance threshold is relaxed.
+
+The selector prints component scores for all feasible Pareto points and exports the selected score and policy in optional JSON; the seven KV settings remain unchanged. The Python runner forwards policy options. The evaluator still uses the original hard constraints, not utility scores. Replay existing CSVs without generating new embeddings or timing runs:
+
+```sh
+./hare_tune --min-recall 0.98 --objective utility \
+  --preferred-mean-ms 4 --preferred-payload-mib 80 \
+  --config bench/hare-utility.conf --json bench/hare-utility.json \
+  bench/hare-auto-100k/*.two_stage.csv
+```
+
+These budgets are examples, not requirements. On the four previously reported repeated Pareto points the illustrative policy favors R6 T4 C200 over C100, based on the recorded rounded measurements, not a fresh run or independent acceptance. The policy may be varied to study decision robustness; no new performance evidence or validation is implied. The additional 500 queries previously examined remain development evidence. New provenance-controlled evaluation queries are required for acceptance. No optimizer library, SIMD changes, persistent format changes or production HIX activation.
+
+
+### Policy replay and sensitivity (2026-12-25)
+
+The operator successfully replayed the 28 measured points with utility, min recall .98, preferred mean 4 ms and payload 80 MiB. Console results (rounded):
+
+| Point | C | Recall reward | Mean penalty | Payload penalty | p95 penalty | Total |
+|---|---:|---:|---:|---:|---:|---:|
+| R6 T4 | 200 | .03494 | .00421 | .00234 | 0 | .02839 |
+| R6 U4 | 200 | .03494 | .00510 | .00234 | 0 | .02750 |
+| R6 T4 | 100 | .01648 | .00161 | .00234 | 0 | .01253 |
+| R6 U4 | 100 | .01648 | .00252 | .00234 | 0 | .01163 |
+
+R6 T4 C200 selected. This verifies selector execution on existing evidence, not independent recall acceptance.
+
+The standard-library replay driver `tools/hare_policy_sweep.py` invokes the native selector for every policy cell, rather than duplicating utility mathematics in Python. Its default illustrative grid spans preferred mean {3,3.5,4,4.5,5} ms, latency weights {.25,.5,1,2}, recall bonuses {.025,.05,.1}; fixed acceptance .98, margin zero, saturation .005, preferred payload 80 MiB, p95 preference disabled. It saves each report/log, a flat sweep CSV, and a manifest with selector/CSV SHA-256 fingerprints, axes, constraints, completion and selection counts. It refuses existing output directories and checks fingerprints again at completion. No benchmark execution or held-out claim. Grid frequencies are descriptive of chosen samples, not probabilities or evidence of hardware portability.
+
+```sh
+python3 ../tools/hare_policy_sweep.py --out bench/hare-policy-sweep \
+  bench/hare-auto-100k/*.two_stage.csv
+```
+
+Future direction: versioned named administrative KV profiles, separate from codec configuration and hard constraints; community evidence with hardware, workload, compiler, policy and validation provenance. M1 Pro is an intentional accessible development baseline rather than a hardware availability constraint. Cross-platform measurements remain future work.
+
+
+#### Completed policy sensitivity grid: operator results (2026-12-25)
+
+The operator reported manifest status `complete`, 60 policy combinations and 60 completed cells for the default grid above. Selection counts:
+
+| Residual depth | Layout | Kernel | LUT precision | Candidates | Selected cells | Grid share |
+|---|---|---|---|---:|---:|---:|
+| R6 | transpose4 | LUT8-B4 | FP64 | 100 | 18/60 | 30% |
+| R6 | transpose4 | LUT8-B4 | FP64 | 200 | 42/60 | 70% |
+
+All 60 cells selected an admissible measured point. R6, transpose4 and LUT8-B4 were invariant across this sampled policy grid; the candidate count changed. No U4 point was selected. This is a useful distinction between representation/layout choices and operational search effort. On this fixed representation, C can be changed without re-encoding the stored corpus in the research implementation. A future production interface could expose operational profiles without forcing an index rebuild, subject to independently validated bounds and concurrency/lifetime semantics. A kernel change need not itself imply a storage change if the physical layout is compatible.
+
+The underlying repeated measurements for the two selected points remain:
+
+| C | Minimum tuning recall | Mean incl. query encoding (ms) | Worst run search p95 (ms) | Payload MiB |
+|---:|---:|---:|---:|---:|
+| 100 | .982 | 4.32104 | 4.65283 | 87.73804 |
+| 200 | .986 | 4.51901 | 4.84087 | 87.73804 |
+
+C200 buys 0.40 percentage points of measured tuning recall for approximately 4.58% additional mean latency and unchanged payload. The earlier C100 additional-query acceptance failure (.9764 against .98) remains recorded; C200 has not passed independent acceptance.
+
+Interpretation and scope:
+
+- The 18/42 counts describe the deliberately chosen finite policy grid, not probabilities, confidence levels or a population of actual administrators.
+- The grid varies mean latency preference, latency penalty weight and recall bonus only. Payload preference is fixed at 80 MiB and the search p95 penalty is disabled. The .98 acceptance floor and zero fixed tuning margin remain unchanged.
+- The study reuses the same 28 measured operating points, N=100000, Q=50, D=1024, k=10, normalized L2, M1 Pro. It is not 60 new benchmark runs. R5/R6 and U4/T4 were measured; FP64 was fixed, so its invariance cannot establish a precision preference. No conclusion about other workloads, hardware, kernels or depths follows from these counts.
+- Results are based on the operator's pasted manifest summary, not independently inspected raw sweep CSVs, logs or hashes. Exact cell-by-cell transition boundaries remain to be inspected.
+- Policy sensitivity characterizes decision robustness within the measured evidence and selected preference range, not out-of-sample algorithm robustness.
+
+#### Administrative policy profiles and community evidence (design direction)
+
+Introduce versioned named KV policy profiles (e.g. balanced, latency-sensitive, memory-constrained, quality-oriented, tail-sensitive), with explicit parameters and reproducible provenance. Keep three independent domains: codec configuration (how), hard constraints (what is admissible), and utility policy (what is worthwhile). Existing CLI control suffices for external programs today; profile-file support and its validation remain future implementation work. Profiles should be illustrative until justified by empirical evidence, not universal hardware recommendations.
+
+Community contributions should preserve hardware and power/clock configuration, compiler/flags, software revision, workload and dataset provenance, raw measurements, policy/version, selected point and independent evaluation, including negative outcomes. Policies can be transferred and replayed; measurements are contextual and selections should be locally determined. The M1 Pro reference is intentionally accessible commodity hardware, not the limit of available hardware. Other platforms and energy measurements remain research directions, not established results.
+
+Guiding principle: constraints define what is acceptable; utility defines what is worthwhile; evidence determines what is achievable. Local-first operation and portable, efficient implementations are broader Schmate design motivations.
+
+
+### Administrative KV profiles (2026-12-25)
+
+Implemented `hare_tune --objective utility --policy path` in commit c4af27f. A complete schema-1 profile requires `policy_schema=1`, `profile_name`, `profile_revision` and all eleven utility parameters. Blank lines, surrounding whitespace, CRLF and full-line hash comments are supported. Unknown, duplicate, missing and invalid fields are rejected, including attempts to set hard constraints in a profile. Explicit CLI utility overrides are applied after loading the profile regardless of argument order; duplicate utility overrides are rejected. Optional JSON records profile name, revision, source, overrides and effective numerical policy. No changes to the seven codec KV fields or binary configuration. Example profiles under `tools/hare_profiles/`: balanced, latency-sensitive, quality-oriented, memory-constrained and tail-sensitive, all illustrative revision 1 for the 100k M1 Pro study, not calibrated or production defaults. Revise profile identifiers when changing shared policies.
+
+The Python runner snapshots the policy bytes in its new study directory, fingerprints the snapshot and uses that copy for selection. It checks the snapshot before invoking the selector. Direct selector replay does not hash the profile file but records its effective numerical parameters and metadata. No new benchmarks or independent validation are implied. The new parser self-tests and integration have not yet been executed by the operator.
+
+```sh
+./hare_tune --min-recall 0.98 --objective utility \
+  --policy ../tools/hare_profiles/balanced.conf \
+  --json bench/hare-balanced-report.json \
+  bench/hare-auto-100k/*.two_stage.csv
+```
+
+The balanced example is intended to reproduce the earlier utility selection exactly on unchanged CSV inputs. The other profiles allow preference comparisons on those same measurements. In particular, the memory-constrained profile cannot distinguish the two previously selected R6 points by payload because their payloads are identical; a stricter hard memory ceiling may make the study infeasible rather than justify relaxing recall.
+
+
+#### Administrative profile replay results (2026-12-25)
+
+Operator console output confirms successful balanced@1 replay, reproducing the earlier explicit-CLI utility ranking and rounded component scores (selected R6 T4 C200, total .02839). All five revision-1 profile files were then successfully replayed with zero CLI overrides on the same 28 measured operating points and .98 hard recall floor:
+
+| Profile | Layout/kernel | C | Minimum tuning recall | Mean incl. encoding ms | Worst run search p95 ms | Payload MiB |
+|---|---|---:|---:|---:|---:|---:|
+| balanced | T4/LUT8-B4 | 200 | .986 | 4.51901 | 4.84087 | 87.73804 |
+| latency-sensitive | T4/LUT8-B4 | 100 | .982 | 4.32104 | 4.65283 | 87.73804 |
+| memory-constrained | T4/LUT8-B4 | 200 | .986 | 4.51901 | 4.84087 | 87.73804 |
+| quality-oriented | T4/LUT8-B4 | 200 | .986 | 4.51901 | 4.84087 | 87.73804 |
+| tail-sensitive | split/LUT8-U4 | 200 | .986 | 4.57114 | 4.79288 | 87.73804 |
+
+All selected R6 and FP64. Metrics are the existing repeated measurements, not new benchmark executions. Tail-sensitive is the first named profile in this study to select U4 rather than T4: its mean is approximately 1.15% higher and worst-run search p95 approximately 0.99% lower than T4 at C200. The observed differences are small and not established as statistically robust. Unlike the earlier grid (p95 preference disabled), this replay demonstrates a structural layout/kernel change in response to a tail preference. A physical layout change would require reorganization, unlike a change of candidate count. Memory-constrained cannot reduce payload among these admissible points, since all have identical R6 payload; a hard 80 MiB limit would exclude all previously observed feasible points at .98 recall. Soft preferences never relax hard constraints.
+
+The successful console runs verify profile loading and selection for the supplied profiles. Parser negative tests, CLI override precedence, runner snapshot integration, and raw JSON reports have not been independently verified in this entry. Independent recall acceptance of C200 remains outstanding. The earlier C100 failure is preserved. These profiles remain illustrative, workload-specific preferences rather than production recommendations.
+
+
+### Query-level statistical instrumentation and first replay (2026-12-25)
+
+Commit 34bf31c adds opt-in `--query-stats path` to the graph-free probe; commit 3b27af8 adds standard-library `tools/hare_query_stats.py`. The diagnostic CSV records one row per query and operating point, integer match counts, coarse matches where applicable, search stage timings and study/configuration identity. It buffers outcomes outside timed sections, checks aggregate counts and C=N per-query match equivalence, and leaves existing aggregate CSV schemas unchanged. Query encoding remains separately timed in aggregate. Diagnostic bookkeeping may incidentally affect cache behavior.
+
+Operator successfully compiled and ran the instrumented native R6 T4/LUT8-B4 FP64 probe on the original Shakespeare 100k base and 50 tuning queries, D=1024, k=10, normalized L2, pool=200. Analysis used 10000 query-level percentile bootstrap draws, seed 20261225, paired C100/C200. Reported console values:
+
+| Operating point | Recall@10 | Bootstrap 95% interval | Perfect queries / 50 | Mean search ms | Search p95 ms |
+|---|---:|---|---:|---:|---:|
+| R6 exhaustive | .986 | [.976,.994] | 43 | 134.35354 | 134.87100 |
+| R6 C10 | .690 | [.658,.722] | 0 | 4.16261 | 4.29225 |
+| R6 C50 | .970 | [.954,.984] | 37 | 4.22608 | 4.34700 |
+| R6 C100 | .982 | [.970,.992] | 41 | 4.30975 | 4.44037 |
+| R6 C200 | .986 | [.976,.994] | 43 | 4.48691 | 4.59229 |
+| R6 C500 | .986 | [.976,.994] | 43 | 5.00474 | 5.14679 |
+| R6 C1000 | .986 | [.976,.994] | 43 | 5.85142 | 5.97254 |
+| R6 C=N | .986 | [.976,.994] | 43 | 169.33056 | 169.85650 |
+| Schmate Q4 exhaustive | .904 | [.884,.924] | 14 | 126.47846 | 126.68033 |
+| Schmate Q8 exhaustive | .998 | [.994,1.000] | 49 | 90.55036 | 90.96683 |
+
+R6 native payload 920 B/vector (92,000,000 bytes, 87.73804 MiB), coarse 14,400,000 bytes, residual 77,600,000 bytes. R6 query encode 2.51584 us/query; Q4/Q8 .24832/.23168 us. R6 corpus encode 1.02108 s. C200 mean coarse/select/fine 3.94528/.25102/.29061 ms. C100 mean coarse/select/fine 3.94528/.21791/.14656 ms. Search times exclude query encoding; single-run p95 is not the previous maximum across three repetitions.
+
+C100 has 491/500 hits, 41 perfect queries and nine queries with exactly nine matches. C200 has 493/500 hits, 43 perfect queries and seven queries with exactly nine matches. These integer histograms follow from the reported totals and perfect-query counts. No query had fewer than nine matches at either point on this sample. C100 coarse capture .994 implies three coarse misses and six additional rerank misses; C200 capture 1 implies zero coarse misses and seven rerank misses. Increasing C can introduce competing approximate distances; aggregate coarse and refinement miss counts alone do not identify individual neighbor transitions. Paired C100->C200: recall delta .004, percentile bootstrap 95% interval [0,.01], improved/unchanged/worsened queries 2/48/0. C200 and exhaustive match counts agree in aggregate; only C=N is explicitly checked per query by the probe. Do not infer identity of retrieved neighbors from match counts.
+
+The lower bootstrap bounds for both C100 and C200 lie below .98. This reinforces the uncertainty associated with the small tuning sample, not a proof of failure or success on fresh queries. Bootstrap resamples whole queries (not 500 independent neighbor slots); validity depends on representative exchangeable queries. These are descriptive pointwise percentile intervals on reused tuning data, not selection-adjusted or guaranteed acceptance bounds. Paired interval includes zero; no statistically decisive improvement claim. Repeated query sets do not add independent recall observations. The prior 500-query C100 failure remains recorded; new provenance-controlled queries are needed for C200 acceptance. Raw CSV and JSON were not independently inspected; results are from operator console output.
+
+Reproduce from build directory:
+
+```sh
+./rabitq_extended_probe 100000 50 10 200 \
+  bench/shakespeare-100k/base.fvecs bench/shakespeare-100k/queries.fvecs \
+  --hare-only --hare-bits 6 --coarse-lut 8 --native-split \
+  --coarse-block 4 --coarse-transpose \
+  --csv bench/hare6-statistical.csv --query-stats bench/hare6-per-query.csv
+python3 ../tools/hare_query_stats.py bench/hare6-per-query.csv \
+  --out bench/hare6-statistical-report.json --draws 10000 --compare-c 100 200
+```
+
+Future: expand representative query sets, preserve per-query pairing and dataset provenance, investigate statistical acceptance policies separately from existing deterministic utility. Avoid treating the bootstrap lower bound as a calibrated universal guarantee, particularly near perfect recall or after selection.
+
+
+### MS MARCO comparative dataset preparation (2026-12-25)
+
+The operator downloaded the BEIR MS MARCO archive from the TU Darmstadt distribution and reported MD5 `444067daf65d982533ea17ebd59501e4`, matching the expected archive checksum. Extracted corpus.jsonl is 3,568,655,380 bytes; queries.jsonl is 40,420,611 bytes. Operator inspection confirmed BEIR JSONL identifiers (`_id`), corpus title/text and query text, plus TSV qrels headers `query-id\tcorpus-id\tscore`. Development/test/train files have 7438/9261/532752 lines including headers. These are judgment-row counts, not unique query counts. Test includes score 0, so positive relevance is explicitly score > 0. No claim about the full dataset's actual distinct query counts until the preparation program runs.
+
+Commit 59c5fc7 adds the standard-library `tools/prepare_msmarco.py`. It selects 1000 tuning and 1000 acceptance queries by default from development qrels, with seeded hash ordering and deduplication by normalized casefolded query text. Official test IDs and identical normalized test texts are reserved; training qrels are not used. All positively judged passages for eligible development queries (not only the chosen 2000) form the mandatory corpus prefix, then seeded hash-ordered distractors complete the chosen size. Test relevance scores do not influence passage selection. This is a deliberately development-relevance-enriched subset, not an unbiased random sample or official full-corpus BEIR score. Acceptance queries are disjoint by ID and normalized text, not guaranteed semantically independent. Their development relevance labels contribute to corpus construction, so acceptance is conditional on this frozen enriched corpus. Do not select or adjust policy using acceptance retrieval results. Official test queries remain reserved for subsequent work, and their positive coverage in this subset is not guaranteed.
+
+The bounded heap stores passage offsets rather than full text; preparation scans the source corpus and seeks to selected offsets. On identical source files, seed and eligible development set, 100k is a prefix of 500k and 1M outputs. Original passage IDs are preserved even when texts duplicate; title and text are joined and whitespace collapsed to one nonblank line for the native exporter. Output includes base.txt, base.ids.tsv, queries.txt (tuning prefix followed by acceptance), queries.ids.tsv, per-partition subset qrels (including retained score-zero entries), reserved-test.ids.tsv and manifest.json with source/output SHA-256, counts, coverage and preparation status. A synthetic self-test checks nesting, partition stability, reservation and positive coverage. Embedding generation is a separate step, with model and exporter fingerprints and explicit role prefixes to be recorded before benchmarking. No MS MARCO embeddings or performance results yet.
+
+```sh
+python3 ../tools/prepare_msmarco.py --self-test
+python3 ../tools/prepare_msmarco.py --source ../data/msmarco \
+  --out bench/msmarco-100k-text --n 100000 --tuning 1000 --acceptance 1000
+```
+
+Source path is relative to the build directory and should be adjusted if the extracted dataset is elsewhere. Preparation and self-test not yet executed by the operator. Existing Shakespeare results remain a regression reference; MS MARCO is planned as the shared HARE/Schmate/FAISS comparative workload. Numerical oracle recall and judged relevance metrics remain separate evaluation targets.
+
+
+#### Completed MS MARCO text preparation and native embedding export protocol
+
+The operator reported the synthetic preparation self-test passed. The subsequently uploaded preparation manifest was inspected directly and reports status complete, seed 20261225, N=100000, 8,841,823 source passages, zero blank passages, 6,980 eligible development queries, 43 reserved test queries, 7,433 mandatory positive-development passages and 92,567 sampled distractors. Both 1,000-query partitions retain all positive judgments (tuning 1,061/1,061; acceptance 1,069/1,069). Source corpus SHA-256: `bb51d9f60a8c7e3fd2749040a217f316d5c0a9e2a72bc0b939234d628da67795`. Prepared base text SHA-256: `cb90c4aa6f3281597c3767045bd731bbc4fbe49494ef8e6f2dd2044f13fe6abe`. Prepared combined query text SHA-256: `3aeb996873e705975f33e3260930e3e762b8a689622b2b2788e65030227d450c`. These hashes were read from the manifest, not independently recomputed against the full source/text files.
+
+Commit 424809e adds `tools/embed_msmarco.py`, a standard-library wrapper around the existing `schmate_fvecs` executable. It verifies prepared artifact hashes, nonblank text counts and sequential ID mappings, snapshots the preparation manifest and copies ID maps/qrels, records the model and exporter fingerprints and explicit role prefixes, captures exporter diagnostics, checks fvecs sizes and each record's dimension, and rechecks input hashes after export. Vector normalization is delegated to the native exporter. It refuses to overwrite an existing output directory. Output manifest status is complete only after validation. Defaults correspond to BGE-large-en-v1.5 (empty passage prefix; query prefix `Represent this sentence for searching relevant passages: `, including trailing space). The wrapper is committed but not yet executed; no new embeddings or recall evidence are claimed.
+
+From the build directory (adjust model path if necessary):
+
+```sh
+python3 ../tools/embed_msmarco.py --prepared bench/msmarco-100k-text \
+  --model ../models/bge-large-en-v1.5-q8_0.gguf \
+  --out bench/msmarco-100k
+```
+
+The same query fvecs file contains tuning rows 0..999 and acceptance rows 1000..1999. Subsequent tuning must read only its first 1000 records. The separate frozen evaluation driver will extract the next 1000, checking overlap and fingerprints. MS MARCO subset relevance metrics still require a dedicated rank/ID evaluation step; the existing HARE probe's oracle recall does not measure judged relevance. No official full-corpus MS MARCO score or independent acceptance result is implied.
+
+
+#### Native MS MARCO export completed and first 1000-query tuning experiment (2026-12-25)
+
+Operator console output confirms successful `embed_msmarco.py` export to `../data/bench/msmarco-100k` (relative to build), using BGE-large-en-v1.5 Q8_0 GGUF, bert architecture, D=1024, explicit empty document prefix and query prefix `Represent this sentence for searching relevant passages: `. Exported 100000 base and 2000 query records, L2 normalized, zero blank lines skipped, embedding-manifest.json produced. This verifies reported wrapper execution, including its validation path, not independent recomputation of the full vector/model hashes. Tuning uses only the first 1000 query records; the remaining 1000 are reserved.
+
+First single-run instrumented native R6 T4/LUT8-B4 FP64 graph-free experiment: N=100000, Q=1000, D=1024, k=10, pool=200, normalized L2, same M1 Pro reference. Operator ran the query-statistics analyzer with 10000 query-level bootstrap draws and default seed 20261225. Console measurements:
+
+| Operating point | Coarse capture | Recall@10 | Bootstrap 95% interval | Perfect queries / 1000 | Mean search ms | Search p95 ms |
+|---|---:|---:|---|---:|---:|---:|
+| R6 exhaustive | — | .98860 | [.98660,.99050] | 886 | 135.16432 | 139.32063 |
+| R6 C10 | .71930 | .71930 | [.71070,.72770] | 25 | 4.63206 | 4.78787 |
+| R6 C50 | .98160 | .97280 | [.96950,.97600] | 766 | 4.69870 | 4.84679 |
+| R6 C100 | .99590 | .98520 | [.98290,.98740] | 854 | 4.78380 | 4.93679 |
+| R6 C200 | .99930 | .98800 | [.98590,.99000] | 880 | 4.96218 | 5.11829 |
+| R6 C500 | 1 | .98860 | [.98660,.99050] | 886 | 5.49089 | 5.66317 |
+| R6 C1000 | 1 | .98860 | [.98660,.99050] | 886 | 6.34164 | 6.55188 |
+| R6 C=N | 1 | .98860 | [.98660,.99050] | 886 | 169.28096 | 175.93967 |
+| Q4 exhaustive | — | .91240 | [.90780,.91700] | 326 | 126.46401 | 130.54021 |
+| Q8 exhaustive | — | .99200 | [.99030,.99360] | 921 | 90.93204 | 93.94712 |
+
+R6 native payload 920 B/vector (87.73804 MiB), coarse 14,400,000 bytes, residual 77,600,000 bytes, zero rotation matrix bytes, 1024 cached sign bytes; Q4/Q8 512/1024 B/vector. R6/Q4/Q8 query encode 2.93596/.24338/.25979 us; corpus encode 1.02864/.02817/.02893 s. R6 exhaustive MAE/RMSE .00098/.00124, Q4 .03457/.03804, Q8 .00177/.00261. FP32 oracle 89.61440 s for all 1000 queries. C100 coarse/select/fine 4.41389/.22283/.14708 ms; C200 4.41389/.25528/.29301 ms; C500 4.41389/.34222/.73477 ms. Search times exclude query encoding. C200 observed mean ratio vs exhaustive Q8 approximately 18.32x, 10.15625% lower encoded payload, but not matched recall or production ANN; memory is payload, not RSS. Single-run p95, not worst across repeated runs.
+
+Paired C100->C200 delta .00280, bootstrap interval [.00170,.00400], 27 improved, 972 unchanged, 1 worsened by match count. Unlike the prior 50-query result, the paired pointwise percentile interval excludes zero on this tuning sample. The increase costs .17838 ms/query (approximately 3.73%) and gains 28 net neighbor positions out of 10000. Candidate expansion is not monotone per query. C100 misses 148 positions (41 coarse, 107 refinement); C200 misses 120 (7 coarse, 113 refinement); C500 misses 114 (0 coarse, 114 refinement). C200 has 880 perfect queries and 120 queries with exactly nine matches; exhaustive has 886 perfect and 114 queries with exactly nine matches, inferred from totals. C100 has 146 imperfect queries and 148 missing positions; exact histogram requires raw stats. C500 matches exhaustive aggregate recall, not necessarily retrieved IDs. The last six net positions gained from C200 to C500 cost .52871 ms/query (~10.65%).
+
+Both C100 and C200 pointwise bootstrap lower bounds exceed the .98 target on this tuning sample. Compared with Shakespeare (50 queries), C200 interval width fell from 1.80 to .41 percentage points, and the Q8-to-C200 recall gap from 1.20 to .40 points; different datasets prevent attributing the width change solely to sample size. R6 does not show perfect coarse capture at C200 on MS MARCO. This is stronger tuning evidence, not an independent acceptance pass or a calibrated guarantee. Query-level intervals assume representative exchangeable queries; selection-adjustment and semantic clustering remain unresolved. Relevance against qrels has not yet been measured. No official full-corpus MS MARCO/BEIR score, matched-recall FAISS comparison or general superiority claim.
+
+Reproduce from build:
+
+```sh
+./rabitq_extended_probe 100000 1000 10 200 \
+  ../data/bench/msmarco-100k/base.fvecs ../data/bench/msmarco-100k/queries.fvecs \
+  --hare-only --hare-bits 6 --coarse-lut 8 --native-split \
+  --coarse-block 4 --coarse-transpose \
+  --csv bench/hare6-msmarco.csv --query-stats bench/hare6-msmarco-per-query.csv
+python3 ../tools/hare_query_stats.py bench/hare6-msmarco-per-query.csv \
+  --out bench/hare6-msmarco-statistics.json --draws 10000 --compare-c 100 200
+```
+
+All new measurements are operator-provided console output. Raw per-query CSV, JSON report, and embedding manifest have not been independently inspected in this entry. No acceptance-query retrieval results observed. Next: repeated R5/R6 and U4/T4 tuning with a predeclared selection policy, then frozen evaluation on the reserved 1000 queries; relevance-rank export and matched-recall FAISS comparisons on identical vectors remain outstanding.
+
+
+#### Repeated MS MARCO tuning and frozen held-out acceptance (2026-12-26)
+
+Operator reports successful completion of the planned 12-run R5/R6 × U4/T4 × three repetitions tuning experiment and frozen three-repetition acceptance test. Same prepared 100k MS MARCO subset and BGE-large-en-v1.5 Q8_0 embedding export; 1000 tuning queries followed by 1000 reserved acceptance queries in the same fvecs file. Runner randomized run order with its default seed. Selection policy specified before the repeated matrix: balanced@1, no CLI utility overrides, acceptance floor .98, tuning safety margin .005 (required tuning recall .985), preferred mean 4 ms and payload 80 MiB (soft preferences), p95 penalty disabled. The selector reports 28 measured operating points. Reported feasible Pareto frontier consists exclusively of R6 native split LUT8-U4 FP64:
+
+| C | Repetitions | Min recall | Mean incl query encode (ms) | Max run search p95 (ms) | Payload MiB | Utility |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 3 | .98520 | 4.73107 | 4.86492 | 87.73804 | .02164 |
+| 200 | 3 | .98800 | 4.90243 | 5.03925 | 87.73804 | .02484 |
+| 500 | 3 | .98860 | 5.40782 | 5.55300 | 87.73804 | .00774 |
+
+Utility reward / mean penalty / payload penalty / p95 penalty respectively: C100 .03233/.00835/.00234/.00000; C200 .03991/.01272/.00234/.00000; C500 .04105/.03097/.00234/.00000 (displayed values rounded). C200 selected by utility, not merely fastest mean. C100 would be preferred by a mean-only objective within the displayed frontier. C200 gains .28 percentage points over C100 at .17136 ms additional mean, ~3.62%; C500 gains only .06 points over C200 at .50539 ms additional mean, ~10.31%. U4 displaced T4 on the displayed frontier, unlike the earlier Shakespeare balanced selection. This supports measuring hardware/workload-specific operating points, not declaring one universally superior layout; the reported frontier does not expose all per-layout/per-depth measurements or their variance. No R5 point appears on the displayed feasible frontier; do not infer every R5 point was infeasible without the full CSVs.
+
+Frozen recommendation: R6, native split, LUT8_U4, FP64, C200, two-stage. Probe flags `--hare-only --hare-bits 6 --native-split --coarse-lut 8 --coarse-unroll 4`. Operator ran hare_eval.py on the reserved 1000 queries for three repetitions; all held-out constraints passed. Reported min recall .9894, mean including query encode 4.7993764180000005 ms, worst run search p95 5.075792 ms, payload 87.738037109375 MiB. Acceptance exceeds .98 floor by .94 percentage points (106 misses per 10000 reference positions in worst run; 94 fewer than allowed). Tuning .98800 versus acceptance .98940, difference +.14 points; acceptance mean approximately 2.10% lower, worst search p95 approximately .73% higher. Same 920 B/vector payload, 10.15625% below Q8 encoded payload. Three repetitions reuse the same queries and are timing repetitions, not 3000 independent query observations. No held-out query-bootstrap interval or judged relevance score is reported. The acceptance partition is query-held-out conditional on the development-relevance-enriched corpus; no official test/full-corpus result or independent semantic generalization guarantee. Earlier Shakespeare acceptance failure remains recorded. Do not compare this acceptance recall directly to Q8 tuning recall as a matched-query comparison. No graph, process RSS, concurrent throughput, embedding latency or matched-recall FAISS results are established.
+
+Reproduction from build:
+
+```sh
+python3 ../tools/hare_run.py \
+  --base ../data/bench/msmarco-100k/base.fvecs \
+  --query ../data/bench/msmarco-100k/queries.fvecs \
+  --out bench/hare-auto-msmarco-100k --n 100000 --queries 1000 \
+  --bits 5 6 --layouts u4 t4 --repeats 3 \
+  --min-recall 0.98 --recall-margin 0.005 --objective utility \
+  --policy ../tools/hare_profiles/balanced.conf
+python3 ../tools/hare_eval.py --study bench/hare-auto-msmarco-100k \
+  --out bench/hare-acceptance-msmarco-100k --queries 1000 --repeats 3
+```
+
+Evidence here is operator console output; raw tuning CSVs, selection report, run manifest and evaluation.json not independently inspected. Preserve the frozen result as the graph-free reference. Next research: export ranked IDs and calculate judged relevance separately from numerical recall, then matched-query/matched-recall graph-free comparisons and HNSW navigation experiments. Future graph-specific parameter selection needs a newly reserved acceptance partition rather than recycling this acceptance result for independent validation.
+
+
+#### Ranked-ID export and judged relevance protocol (2026-12-26)
+
+Commits fd70c37, af56745 and 6173828 add a diagnostic rank export to the graph-free probe and `tools/hare_relevance.py`. The rank CSV retains zero-based original vector row indices, one-based ranks, study identity and configuration metadata for the exact double-accumulated FP32 oracle, exhaustive codec controls, and the two-stage operating point C=pool (not the whole candidate sweep). Oracle k remains 10; rank depth defaults to min(pool,max(k,100)) and is explicitly set to 100 for MS MARCO. The sorted top-k is retained; additional tail sorting for exact and two-stage ranks is outside timed intervals. Exhaustive code ranking already sorts the pool. Rank mode excludes timing CSV and query-statistics export; it is a separate quality experiment, not evidence for top-100 retrieval latency or a repeat of the frozen latency benchmark. If C=pool=N, full rank IDs are checked against exhaustive ranking. Retained IDs are buffered and written after scanning.
+
+The evaluator verifies completed embedding/preparation manifests, hashes of vectors/mappings/qrels, and complete, unique ranked IDs with consistent metadata. It requires the complete chosen query partition, k=10 and depth>=100. Tuning may use the original combined query file (first 1000 records) or its byte-identical tuning slice; acceptance must use a byte-identical slice beginning after the tuning prefix. Existing `bench/hare-acceptance-msmarco-100k/heldout.fvecs` is suitable. The evaluator maps row indices to original corpus/query IDs and computes macro-averaged MRR@10 (first score>0), nDCG@10 (linear graded gains, discounted by log2(rank+1), ideal from subset qrels), relevance Recall@100 (fraction of positive judgments), and numerical Recall@10 and @100 (FP32 set overlap). Unjudged passages count as nonrelevant for the relevance metrics. It reports paired mean differences in relevance against FP32, not confidence intervals. FP32 is a numerical oracle, not a relevance oracle. The synthetic self-test exercises metric arithmetic, query partition mapping, duplicate ranking rejection, incorrect slice rejection and modified qrels rejection. These changes have not yet been built/run by the operator.
+
+Rebuild the diagnostic probe; do not rerun or overwrite the earlier accepted tuning/evaluation study with this new binary (the earlier evaluator deliberately verifies the original probe's fingerprint). Measure the already frozen R6 U4 C200 on the tuning partition, then optionally repeat on the reserved acceptance partition without altering configuration:
+
+```sh
+cmake --build . --target rabitq_extended_probe -j 4
+python3 ../tools/hare_relevance.py --self-test
+./rabitq_extended_probe 100000 1000 10 200 \
+  ../data/bench/msmarco-100k/base.fvecs ../data/bench/msmarco-100k/queries.fvecs \
+  --hare-only --hare-bits 6 --native-split --coarse-lut 8 --coarse-unroll 4 \
+  --rank-output bench/hare-msmarco-tuning-ranks.csv --rank-depth 100
+python3 ../tools/hare_relevance.py --embeddings ../data/bench/msmarco-100k \
+  --ranks bench/hare-msmarco-tuning-ranks.csv --partition tuning \
+  --out bench/hare-msmarco-tuning-relevance.json
+./rabitq_extended_probe 100000 1000 10 200 \
+  ../data/bench/msmarco-100k/base.fvecs bench/hare-acceptance-msmarco-100k/heldout.fvecs \
+  --hare-only --hare-bits 6 --native-split --coarse-lut 8 --coarse-unroll 4 \
+  --rank-output bench/hare-msmarco-acceptance-ranks.csv --rank-depth 100
+python3 ../tools/hare_relevance.py --embeddings ../data/bench/msmarco-100k \
+  --ranks bench/hare-msmarco-acceptance-ranks.csv --partition acceptance \
+  --out bench/hare-msmarco-acceptance-relevance.json
+```
+
+Evaluate from the same directory as the probe or supply --rank-cwd. The evaluator checks the current input fingerprints and rank-file identity; the CSV itself does not attest which executable generated it or prove input immutability during rank generation. No new recall or relevance measurement claimed yet. This remains a development-relevance-enriched subset, not an official BEIR full-corpus run. The acceptance partition is not to be used to adjust the frozen configuration; future graph tuning requires fresh held-out queries.
+
+
+#### First judged relevance results: MS MARCO tuning partition (2026-12-26)
+
+Operator reports successful rank-only probe and relevance evaluator execution on the 1000 tuning queries of the existing 100k development-relevance-enriched corpus. Frozen R6 U4 C200, normalized L2, D=1024, oracle k=10, rank depth=100. Evaluator accepted the embedding artifacts, original ID mappings, qrels and tuning query partition checks. Reported aggregate numerical top-10 recall is unchanged from the prior tuning runs. Results from console:
+
+| Method | MRR@10 | nDCG@10 | Relevance Recall@100 | Numerical Recall@10 | Numerical Recall@100 |
+|---|---:|---:|---:|---:|---:|
+| FP32 exact | .85396 | .87952 | .99800 | 1 | 1 |
+| R6 exhaustive | .85340 | .87910 | .99800 | .98860 | .99010 |
+| Q4 exhaustive | .85623 | .88096 | .99700 | .91240 | .91286 |
+| Q8 exhaustive | .85354 | .87922 | .99800 | .99200 | .99211 |
+| R6 U4 C200 | .85340 | .87910 | .99700 | .98800 | .89267 |
+
+Against FP32, R6 C200 loses .00056 MRR and .00042 nDCG (absolute score differences, equivalent to .056 and .042 percentage points respectively), and .001 relevance recall@100. Against Q8, the corresponding differences are -.00014, -.00012 and -.001. Exhaustive R6 and two-stage R6 have identical reported MRR/nDCG to five decimals despite 99.8% fewer full residual evaluations in the two-stage operating point; this does not establish identical query-level scores or rank lists. The substantial numerical Recall@100 reduction from .99010 exhaustive to .89267 two-stage (9.743 percentage points) is an important limitation if an application needs faithful deep nearest-neighbor retrieval. C200 was selected for top-10 numerical fidelity, not top-100 fidelity. Relevance Recall@100 remains .99700 on this enriched subset despite that deeper numerical loss; sparse judgments and enriched corpus limit interpretation. Q4 has the highest observed MRR and nDCG despite lower numerical recall; this is evidence that numerical overlap and judged relevance differ, not evidence that Q4 is statistically superior. Paired per-query relevance uncertainty not yet quantified.
+
+The diagnostic run reported C200 recall .98800, coarse capture .99930, search mean 4.79045 ms and p95 4.97183 ms (query encoding 3.37279 us). These are rank-export diagnostics, not comparable performance measurements; use the prior frozen latency experiment as the latency reference. No new latency claim for returning top 100. The actual held-out relevance experiment remains outstanding, and the earlier acceptance result pertains only to top-10 numerical recall. No acceptance tuning or new policy selection.
+
+The raw rank CSV, relevance report JSON and explicit self-test output have not been independently inspected; all results above are operator console reports. The dataset remains a relevance-enriched subset, not an official full-corpus MS MARCO/BEIR score. Next: repeat rank export on the already frozen acceptance query slice, retain the same configuration, then examine paired query-level relevance uncertainty and proceed toward comparable FAISS measurements.
+
+
+#### Paired relevance uncertainty protocol (2026-12-26)
+
+Operator reports successful completion of the rank-only diagnostic on the frozen acceptance partition (R6 U4 C200). The reported numerical top-10 recall is .98940, reproducing the earlier frozen acceptance result; exhaustive R6 .98980, Q4 .91540, Q8 .99390, C200 coarse capture .99960. Four of 10000 exact-neighbor positions are absent from the coarse shortlist; 102 further positions are lost in refinement. Operator confirms the laptop entered sleep during this diagnostic, consistent with the very large exhaustive mean/p95 discrepancy. Do not use any of its timings for comparative performance claims. The rank-only run completed and its numerical recall agrees with the prior acceptance result. The judged relevance evaluation of these acceptance ranks has not yet been reported. Future macOS performance runs should prevent idle system sleep (e.g. `caffeinate -i` with lid open) and preserve timing provenance.
+
+Commit 1a8cf1f adds optional `--bootstrap-draws` and `--bootstrap-seed` to `tools/hare_relevance.py`. No changes to native kernels, rank generation, frozen selection or the default evaluation path. With 10000 draws and seed 20261226, compute paired candidate-minus-reference mean differences for MRR@10, nDCG@10 and judged Recall@100, using shared query-level bootstrap resampling and pointwise 95% percentile intervals. Compare each method against FP32 and each two-stage method against Q8 and the corresponding exhaustive codec when present. Report improved/unchanged/worsened query counts per metric. The implementation uses sparse nonzero differences and the existing nearest-rank quantile convention. Synthetic self-tests cover deterministic draws, ties, known paired mean differences and zero-difference intervals. The change is committed but not yet executed by the operator.
+
+From build, reuse the existing rank CSVs, writing new reports:
+
+```sh
+python3 ../tools/hare_relevance.py --self-test
+python3 ../tools/hare_relevance.py \
+  --embeddings ../data/bench/msmarco-100k \
+  --ranks bench/hare-msmarco-tuning-ranks.csv --partition tuning \
+  --bootstrap-draws 10000 --bootstrap-seed 20261226 \
+  --out bench/hare-msmarco-tuning-relevance-bootstrap.json
+python3 ../tools/hare_relevance.py \
+  --embeddings ../data/bench/msmarco-100k \
+  --ranks bench/hare-msmarco-acceptance-ranks.csv --partition acceptance \
+  --bootstrap-draws 10000 --bootstrap-seed 20261226 \
+  --out bench/hare-msmarco-acceptance-relevance-bootstrap.json
+```
+
+These are descriptive pointwise uncertainty intervals conditional on the enriched corpus, sampled queries and observed sparse relevance judgments, assuming exchangeable queries; no correction for multiple comparisons, clustering or prior selection. Intervals containing zero do not establish equivalence or noninferiority. A zero-width interval for identical observed scores likewise does not prove equivalence in the population. No noninferiority margin or formal acceptance criterion for judged relevance is set. Do not adjust the frozen configuration using these acceptance results. Before a FAISS comparison, preserve the resulting reports and separate performance measurements from rank diagnostics; use equivalent datasets, normalization, query partitions and search-quality targets.
+
+
+#### Paired relevance results on tuning and held-out acceptance (2026-12-26)
+
+Operator reports successful completion of both relevance-bootstrap analyses (10000 paired query draws, seed 20261226). Frozen R6 native split LUT8-U4 FP64 C200, same 100k enriched MS MARCO corpus, disjoint 1000-query tuning and 1000-query acceptance partitions. No changes to selection. Results on the acceptance partition:
+
+| Method | MRR@10 | nDCG@10 | Judged Recall@100 | Numerical Recall@10 | Numerical Recall@100 |
+|---|---:|---:|---:|---:|---:|
+| FP32 exact | .87100 | .89612 | .99500 | 1 | 1 |
+| R6 exhaustive | .86998 | .89534 | .99500 | .98980 | .99020 |
+| Q4 exhaustive | .86957 | .89568 | .99450 | .91540 | .91031 |
+| Q8 exhaustive | .87144 | .89643 | .99450 | .99390 | .99216 |
+| R6 U4 C200 | .86998 | .89534 | .99517 | .98940 | .89234 |
+
+Paired differences (candidate minus reference, absolute score units), with pointwise percentile 95% intervals and counts improved/unchanged/worsened:
+
+| Partition | Contrast | Metric | Mean delta | CI95 | Improved/unchanged/worsened |
+|---|---|---|---:|---|---|
+| Tuning | C200 vs FP32 | MRR@10 | -.0005655 | [-.0018810,+.0002857] | 1/994/5 |
+| Tuning | C200 vs FP32 | nDCG@10 | -.0004139 | [-.0013960,+.0002349] | 2/993/5 |
+| Tuning | C200 vs FP32 | Judged R@100 | -.0010000 | [-.0030000,0] | 0/999/1 |
+| Tuning | C200 vs Q8 | MRR@10 | -.0001393 | [-.0006810,+.0004095] | 2/992/6 |
+| Tuning | C200 vs Q8 | nDCG@10 | -.0001115 | [-.0005508,+.0003338] | 3/991/6 |
+| Tuning | C200 vs Q8 | Judged R@100 | -.0010000 | [-.0030000,0] | 0/999/1 |
+| Acceptance | C200 vs FP32 | MRR@10 | -.0010250 | [-.0031111,+.0009028] | 2/991/7 |
+| Acceptance | C200 vs FP32 | nDCG@10 | -.0007785 | [-.0023263,+.0006348] | 2/990/8 |
+| Acceptance | C200 vs FP32 | Judged R@100 | +.0001667 | [-.0018333,+.0026667] | 1/997/2 |
+| Acceptance | C200 vs Q8 | MRR@10 | -.0014639 | [-.0034583,+.0000222] | 1/994/5 |
+| Acceptance | C200 vs Q8 | nDCG@10 | -.0010918 | [-.0025592,+.0000072] | 1/993/6 |
+| Acceptance | C200 vs Q8 | Judged R@100 | +.0006667 | [-.0010000,+.0030000] | 1/998/1 |
+
+Crucially, C200 versus exhaustive R6 had exactly zero per-query MRR@10 and nDCG@10 differences (0/1000/0, delta=0, CI [0,0]) on each partition, not just equal rounded averages. Across both partitions, every one of 2000 observed queries retained these two relevance scores despite evaluating only 200 rather than 100000 full residual distances in the two-stage operating point. This does not imply identical rankings, population equivalence, or that the rank-export run itself skipped exhaustive controls. At depth 100, judged recall differences versus exhaustive R6 equal those versus FP32 (exhaustive R6 and FP32 have identical observed per-query judged R@100 on both partitions). Numerical Recall@100 remains substantially reduced for C200: .89267 tuning and .89234 acceptance, versus exhaustive R6 .99010 and .99020. Do not extrapolate top-10 latency or top-10 fidelity to deep retrieval.
+
+Q4's apparent tuning MRR advantage over FP32 (+.0022623, interval [-.0017988,+.0064413]) reverses on acceptance (-.0014341, interval [-.0050385,+.0020258]), reinforcing that numerical similarity and judged relevance differ, and that small point differences are not evidence of superior relevance. On acceptance, Q8 has slightly higher point MRR/nDCG than HARE; paired intervals against Q8 narrowly include zero and are mostly negative. The observed loss is small, not proven zero. No formal equivalence/noninferiority claim or judged-relevance acceptance threshold was predeclared. Intervals are pointwise, conditional on enriched corpus and sparse judgments, not multiplicity- or cluster-adjusted. Unjudged passages count as nonrelevant. Official full-corpus MS MARCO results and cross-dataset generalization remain unestablished.
+
+Keep prior frozen top-10 timing reference (4.799376418 ms mean including query encoding, 5.075792 ms worst run search p95, 98.94% numerical recall, 87.738037 MiB encoded payload). Do not combine the sleep-affected diagnostic timings with comparative latency claims or describe this as measured top-100 latency. All new statistics are from operator console output, not independently inspected raw CSV/JSON; no new native builds or self-test results asserted here. Preserve the frozen configuration and rank reports. Next: fair FAISS comparison on identical corpus and query partitions, numerical and judged quality, matched operating points, separately measured search latency/payload/RSS. Use fresh acceptance queries for any newly tuned graph or comparison policies.
+
+
+#### External graph-free FAISS comparison protocol (2026-12-26)
+
+Commits 00e6a35 and 2e7243a add the optional `tools/hare_faiss.py` benchmark. It is not a Schmate build/runtime dependency. Pin faiss-cpu 1.16.1 in a separate Python environment (release dated 2026-12-04; upstream PyPI lists a macOS 15+ ARM64 wheel for CPython 3.10+). Actual M1 Pro package compatibility and optimized kernel availability have not yet been tested. Upstream documentation and current factory parser support multi-bit RaBitQ, RaBitQ FastScan and Hadamard preprocessing; the installed build is checked by a small train/add/search/serialization smoke test rather than assuming support. References: https://pypi.org/project/faiss-cpu/1.16.1/ ; https://github.com/facebookresearch/faiss/wiki/The-index-factory ; https://github.com/facebookresearch/faiss/blob/main/faiss/index_factory.cpp . Current factory parser uses HR with optional seed; use bare HR (native default seed, recorded when exposed) rather than interpreting HR1024 as an output dimension. FAISS seven total bits is a useful near-width comparison to HARE's six residual bits plus one sign bit, not identical quantization.
+
+Initial fixed configuration list: Flat, SQ4, SQ8, HR,RaBitQ7, HR,RaBitQfs6, HR,RaBitQfs7, HR,RaBitQfs8. No graph, no IVF, no GPU; not an exhaustive comparison of all FAISS methods or best achievable FAISS operating points. Product quantization/refinement, additional search parameters, native C++ API and ANN comparisons are subsequent work. FAISS defaults are retained; record exposed codec/query-bit/rotation settings and compile options. Training uses a deterministic corpus-only sample of min(N,32768) rows, seed 20261226; it is not the identical 4096-row Schmate calibration sample. The comparison reuses the existing FP32 oracle from the corresponding HARE rank CSV and verifies the embedding and relevance artifact hashes and partition mapping via hare_relevance. Normalization repeats the probe's dimension-order double sum and FP32 cast using NumPy; normalized-array hashes are recorded, but cross-language bit equality has not yet been independently verified. FAISS Flat overlap with the oracle is a useful numerical control (ties/accumulation may differ).
+
+Three repetitions of individual k=10 Python FAISS calls, with explicit single-thread OpenMP setting, common BLAS thread environment limits, seeded randomized index and query order, 32 warmup queries per run. Timed region includes Python binding and FAISS internal query preprocessing, excludes vector loading, training, add, serialization, warmup and diagnostics. FAISS native kernels are allowed; no forced scalar mode. This is a practical API-level comparison; small latency differences may require a native C++ harness to remove Python call overhead and verify kernel/thread behavior. Top-100 ranks are obtained via a separate untimed k=100 search, and the number of matching top-10 prefixes is reported (k-dependent results possible). No claim of top-100 latency. All index search repetitions require identical ranked IDs. Per-query latency CSV, top10/top100 rank NPZ, train/add seconds, actual serialized index bytes, nominal code size when exposed, index fingerprints and manifest with environment/quality are retained. Actual serialized size is not directly interchangeable with HARE's encoded payload; RSS and matched persistent total memory remain outstanding. Run with caffeinate -i, lid open, no concurrent benchmarks. Compare recall/latency/space Pareto tradeoffs rather than declare a winner from unmatched recall.
+
+Both tuning and acceptance search persisted and reloaded FAISS indices. Tuning saves each index. Acceptance requires a completed tuning manifest, same corpus fingerprint, matching recorded FAISS/NumPy version/build options and architecture, and explicitly chosen factories from tuning; saved indices are hash checked before and after search, never retrained. No automatic parameter selection. The acceptance partition has already been used for frozen HARE evaluation; do not adapt HARE or FAISS policies to acceptance results. For future graph/other tuned policies reserve new queries.
+
+From build (use compatible native ARM64 Python 3.10+ and macOS 15+ for the pinned wheel):
+
+```sh
+python3 -m venv .faiss-venv
+.faiss-venv/bin/python -m pip install 'faiss-cpu==1.16.1'
+.faiss-venv/bin/python ../tools/hare_faiss.py --inspect
+caffeinate -i .faiss-venv/bin/python ../tools/hare_faiss.py \
+  --embeddings ../data/bench/msmarco-100k \
+  --reference-ranks bench/hare-msmarco-tuning-ranks.csv \
+  --partition tuning --repeats 3 --out bench/faiss-msmarco-tuning
+```
+
+If capability inspection fails, record exact failure and use explicit supported factory list (do not silently substitute a different implementation). Do not run acceptance until the comparison operating points are frozen from tuning. Subsequent acceptance uses `--study bench/faiss-msmarco-tuning --partition acceptance --reference-ranks bench/hare-msmarco-acceptance-ranks.csv --factory <frozen choices>` and a new output directory. External harness committed but not executed; local FAISS installation absent in assistant environment. No comparative results, speed claims or statistical equivalence established.
+
+
+#### FAISS graph-free tuning results: FastScan leads HARE (2026-12-26)
+
+Operator reports successful capability inspection and completion of all seven external configurations on the same M1 Pro. Native arm64 macOS 15.6.1, Python 3.15.2 (Clang 17), FAISS 1.16.1, NumPy 2.5.5, compile options `OPTIMIZE DD ARM_NEON MAC_METAL`, OpenMP maximum threads 1 and all six thread environment settings 1. All seven synthetic train/add/search/serialization checks passed. RaBitQ7 reports code size 916 B and qb=4; FastScan6/7/8 report 788/916/1044 B, qb=8, bbs=32, implem=0. All four use HadamardRotation D=1024, seed=12345. Build advertises ARM_NEON and MAC_METAL; the harness constructs CPU index classes without requesting GPU conversion. Compile flags alone do not prove which runtime kernels executed or explain performance differences.
+
+Same 100k enriched MS MARCO corpus, 1000 tuning queries, normalized L2, exact FP32 oracle reused, three repetitions per index. Operator console aggregates:
+
+| Factory | Min numerical R@10 | Mean ms | Worst run p95 ms | Serialized MiB | MRR@10 | nDCG@10 | Judged R@100 | Numerical R@100 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Flat | 1 | 7.97441 | 8.18446 | 390.62504 | .85396 | .87952 | .99800 | 1 |
+| SQ4 | .93600 | 40.30632 | 40.92892 | 48.83601 | .85420 | .87965 | .99800 | .94029 |
+| SQ8 | .99490 | 9.25640 | 9.45288 | 97.66414 | .85343 | .87912 | .99800 | .99558 |
+| HR,RaBitQ7 | .99270 | 5.25424 | 5.48121 | 87.36061 | .85350 | .87918 | .99700 | .99409 |
+| HR,RaBitQfs6 | .98850 | 2.70094 | 3.06117 | 75.15360 | .85343 | .87933 | .99800 | .98942 |
+| HR,RaBitQfs7 | .99290 | 2.59431 | 2.66346 | 87.36063 | .85350 | .87918 | .99700 | .99365 |
+| HR,RaBitQfs8 | .99500 | 2.54369 | 3.18042 | 99.56767 | .85388 | .87945 | .99800 | .99634 |
+
+All reported repeated numerical recalls are consistent. Flat agrees perfectly with the exact top-10 and top-100 oracle on this sample, confirming reference compatibility at the observed ranking level. Compare to the already frozen HARE R6 U4 C200 tuning reference: .98800 numerical R@10, 4.90243 ms mean including query encoding, 5.03925 ms worst search p95, 920 B/vector or 87.73804 MiB encoded payload, MRR .85340, nDCG .87910, judged R@100 .99700, numerical R@100 .89267. FastScan6, 7 and 8 have observed mean latency ratios (HARE / FAISS) approximately 1.82x, 1.89x, 1.93x, all with slightly higher numerical R@10. FastScan6 is the closest observed quality match (+.05 percentage points numerical R@10), nominal code size 14.35% smaller than HARE, and substantially higher numerical R@100 (+9.675 points). FastScan7 is a particularly useful near-width comparison (916 versus 920 B/vector), +.49 points numerical R@10 and 1.89x speed ratio. FastScan8 is fastest by mean but has higher serialized size, and FastScan7 has the best reported worst-run p95. These are strong measured tuning advantages for FastScan, not an exact matched-recall interpolation, not a fully identical timing protocol or general superiority claim. FAISS timings include Python bindings, internal preprocessing, warmup and randomized query order as specified by harness (warmup excluded from timed intervals); HARE native probe uses different diagnostic/control interleaving and query order. HARE's p95 excludes query encoding, unlike FAISS. FAISS serialized size is not HARE payload/RSS. Separate top-100 FAISS searches and HARE's extended top-10 shortlist ranks differ in output protocol; no top-100 latency comparison.
+
+Optimized FAISS Flat is also a much stronger exact baseline than the probe's double-accumulated diagnostic oracle; do not compare HARE speed against that oracle as though it were a competitive FP32 implementation. FAISS RaBitQ7 without FastScan is close to HARE in mean latency and has higher numerical fidelity, but does not represent the strongest FAISS competitor. Do not attribute FastScan speed to NEON alone: packing, scoring, query quantization (qb=8 versus ordinary RaBitQ qb=4), selection, implementation and timing protocol all differ. Treat FastScan as the new research target, retain negative findings, and profile rather than reflexively add intrinsics. No changes to the previously accepted HARE configuration.
+
+Recommend freezing all three FastScan depths plus ordinary RaBitQ7, Flat, SQ4 and SQ8 as already declared comparison controls, before running acceptance with their saved indexes. No further tuning on acceptance queries. The initial benchmark is from operator-provided console, without independent inspection of the manifest or per-query rank and timing artifacts. Next: frozen FAISS acceptance, fair standalone/native kernel timing (including scope and thread verification), matched-quality comparisons, actual memory measurement, then separate HARE bottleneck profiling on development data. No claim that HARE beats state-of-the-art FAISS.
+
+
+#### Strict CPU-only external comparison (2026-12-26)
+
+The operator requires an unambiguous CPU-versus-CPU study. The initial FAISS wheel advertises MAC_METAL, which means the Metal backend is present, not proof that any search ran on GPU. Inspection of the exact v1.16.1 source shows IndexRaBitQFastScan::search invoking the CPU SIMD search dispatcher, and the Metal backend exposing separate Metal index classes and explicit CPU-to-Metal conversion functions. The external harness used CPU factory classes and never requested conversion. Thus GPU use has not been demonstrated, and the initial FastScan advantage may be entirely genuine CPU performance. Nevertheless, preserve the wheel run as preliminary, Metal-enabled-build evidence and exclude it from the strict GPU-free comparison until reproduced.
+
+Source references (v1.16.1): https://github.com/facebookresearch/faiss/blob/v1.16.1/CMakeLists.txt ; https://github.com/facebookresearch/faiss/blob/v1.16.1/pyproject.toml ; https://github.com/facebookresearch/faiss/blob/v1.16.1/faiss/IndexRaBitQFastScan.cpp ; https://github.com/facebookresearch/faiss/blob/v1.16.1/faiss/gpu_metal/MetalCloner.h ; https://github.com/facebookresearch/faiss/blob/v1.16.1/faiss/impl/fast_scan/impl-neon.cpp .
+
+Commit fe1e342 requires a GPU-free FAISS build before any inspection or benchmark, rejects known GPU/Metal/CUDA/ROCm/cuVS build markers and exposed GPU index/resource classes, records the strict CPU build admission check in the manifest, and requires the same check in the frozen tuning study for acceptance. This is a conservative admission gate, not a runtime hardware profiler. CPU NEON and CPU BLAS remain allowed. Do not disable NEON for the principal CPU comparison. A scalar-only control would answer a separate question.
+
+From build, use a separate virtual environment and the same v1.16.1 source release. The upstream pyproject uses scikit-build-core, DD, Release, macOS LTO and Homebrew libomp; override GPU and Metal explicitly (the Apple Silicon Metal default is ON). Install Homebrew cmake/libomp if missing. Preserve existing wheel environment, raw index/rank/timing files and manifest.
+
+```sh
+python3 -m venv .faiss-cpu-venv
+.faiss-cpu-venv/bin/python -m pip install 'numpy==2.5.5' packaging
+git clone --depth 1 --branch v1.16.1 \
+  https://github.com/facebookresearch/faiss.git bench/faiss-src-1.16.1
+CMAKE_BUILD_PARALLEL_LEVEL=4 MACOSX_DEPLOYMENT_TARGET=15.0 \
+  caffeinate -i .faiss-cpu-venv/bin/python -m pip install --no-deps --no-cache-dir \
+  -C cmake.define.FAISS_ENABLE_GPU=OFF \
+  -C cmake.define.FAISS_ENABLE_METAL=OFF \
+  ./bench/faiss-src-1.16.1
+.faiss-cpu-venv/bin/python ../tools/hare_faiss.py --inspect
+caffeinate -i .faiss-cpu-venv/bin/python ../tools/hare_faiss.py \
+  --embeddings ../data/bench/msmarco-100k \
+  --reference-ranks bench/hare-msmarco-tuning-ranks.csv \
+  --partition tuning --repeats 3 --out bench/faiss-cpu-msmarco-tuning
+```
+
+The proposed build and admission gate have not been executed on the operator's Mac. Verify the actual compile options and capability test; expect no MAC_METAL/GPU markers, retain ARM_NEON if available. Use a new CPU tuning output directory and do not reuse indexes from the preliminary wheel study for strict acceptance. The source-built library may differ from the wheel in toolchain/linker/BLAS packaging, so a change in timing would not by itself establish previous GPU execution. No new CPU-only speed claims until measured.

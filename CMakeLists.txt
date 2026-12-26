@@ -95,7 +95,7 @@ target_link_libraries(sbert_core
 if(SCHMATE_BUILD_ENERGY_TESTS)
     enable_testing()
     find_package(Threads REQUIRED)
-    foreach(test_name vector_energy vector_persistence search_energy ef_search header_layout test_lowbit_pass rotational_quantization rabitq_v1 rabitq_centroid_space rabitq_centroid_hix packed_transfer)
+    foreach(test_name vector_energy vector_persistence search_energy ef_search header_layout test_lowbit_pass rotational_quantization rabitq_v1 rabitq_extended rabitq_dense hare_config rabitq_centroid_space rabitq_centroid_hix packed_transfer)
         add_executable(${test_name}_test tests/${test_name}.cpp)
         target_link_libraries(${test_name}_test PRIVATE sbert_core Threads::Threads)
         add_test(NAME ${test_name} COMMAND ${test_name}_test)
@@ -152,6 +152,14 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # No HNSW graph; report exhaustive FP32-neighbor candidate coverage.
     add_executable(rabitq_centroid_probe tests/rabitq_centroid_probe.cpp)
     target_link_libraries(rabitq_centroid_probe PRIVATE sbert_core Threads::Threads)
+    # Manual graph-free FP32 oracle: base RaBitQ, extended RaBitQ, native Q8.
+    # Empirical quality only; do not gate CTest on expected recall.
+    add_executable(rabitq_extended_probe tests/rabitq_extended_probe.cpp)
+    target_link_libraries(rabitq_extended_probe PRIVATE sbert_core Threads::Threads)
+    # Standalone measured configuration selector; no model/codec dependencies.
+    add_executable(hare_tune tools/hare_tune.cpp)
+    target_include_directories(hare_tune PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME hare_tune_selection COMMAND hare_tune --self-test)
     # Manual two-shard PASS compaction benchmark; excludes model inference.
     # Deliberately not registered with CTest.
     add_executable(packed_merge_bench tests/packed_merge_bench.cpp)

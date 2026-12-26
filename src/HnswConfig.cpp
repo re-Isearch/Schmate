@@ -3,6 +3,7 @@
 #include "IO.hpp"
 #include "Logger.hpp"
 #include <thread>
+#include <limits>
 
 
 #ifndef WINDOWS
@@ -11,7 +12,7 @@ extern "C" {
 }
 #endif
 
-static const uint16_t config_version = 4;
+static const uint16_t config_version = 5;
 
 
 namespace hnswlib {
@@ -95,6 +96,8 @@ std::optional<OptBinMode>  string_to_bin_mode(const std::string& s) {
    if (s == "Centroid")   return OptBinMode::CENTROID;
    if (s == "Rotational") return OptBinMode::ROTATIONAL;
    if (s == "RaBitQ")                    return OptBinMode::RABITQ;
+   if (s == "RaBitQ-Extended" || s == "RaBitQEx")
+       return OptBinMode::RABITQ_EXTENDED;
     if (s == "RaBitQCentroid")            return OptBinMode::RABITQ_CENTROID;
    if (s == "ResidualBin")               return OptBinMode::RESIDUAL_BIN;
    if (s == "ResidualBinEx")                  return OptBinMode::RESIDUAL_BIN_EXTENDED;
@@ -111,6 +114,7 @@ std::string bin_mode_to_string(OptBinMode mode)
       case OptBinMode::CENTROID:        return "Centroid";
       case OptBinMode::ROTATIONAL:      return "Rotational";
       case OptBinMode::RABITQ:                       return "RaBitQ";
+      case OptBinMode::RABITQ_EXTENDED:              return "RaBitQEx";
        case OptBinMode::RABITQ_CENTROID:             return "RaBitQCentroid";
       case OptBinMode::RESIDUAL_BIN:          return "ResidualBin";
       case OptBinMode::RESIDUAL_BIN_EXTENDED: return "ResidualBinEx";
@@ -244,6 +248,13 @@ StorageType string_to_storage_type(const std::string& s)
 
     // Validation
     bool HnswConfig::validate() const {
+        try {
+            // Research preferences are independent of the active HIX codec.
+            validate_hare_config(hare);
+        } catch (const std::invalid_argument& e) {
+            LOG_ERROR_S() << "Invalid HARE preferences: " << e.what();
+            return false;
+        }
         if (max_elements == 0) {
             LOG_ERROR_S() << "max_elements must be > 0";
             return false;
@@ -400,6 +411,14 @@ StorageType string_to_storage_type(const std::string& s)
         // Config v4: appended fields; older v1/v2/v3 .hyp files keep defaults.
         write_value(rabitq_centroid_k);
         write_value(rabitq_training_sample);
+        // Config v5: explicit fields, never serialize struct padding.
+        write_value(static_cast<uint8_t>(hare.residual));
+        write_value(static_cast<uint8_t>(hare.layout));
+        write_value(static_cast<uint8_t>(hare.kernel));
+        write_value(static_cast<uint8_t>(hare.precision));
+        write_value(static_cast<uint8_t>(hare.search));
+        write_value(static_cast<uint64_t>(hare.candidates));
+        write_value(hare.seed);
     }
 
     void HnswConfig::load(std::ifstream& is) {
@@ -408,9 +427,9 @@ StorageType string_to_storage_type(const std::string& s)
         };
 
         // Read version
-        uint16_t version;
+        uint16_t version = 0;
         read_value(version);
-        if (version != 1 && version != 2 && version != 3 && version != config_version) {
+        if (!is || version != config_version) {
             throw std::runtime_error("Unsupported config version");
         }
         std::string serialized_spec = read_string(is);
@@ -484,6 +503,16 @@ StorageType string_to_storage_type(const std::string& s)
             if (!is) throw std::runtime_error("Truncated RaBitQ centroid configuration");
         }
 
+        uint8_t residual=0, layout=0, kernel=0, precision=0, search=0;
+        uint64_t candidates=0;
+        uint32_t seed=0;
+        read_value(residual); read_value(layout); read_value(kernel);
+        read_value(precision); read_value(search); read_value(candidates); read_value(seed);
+        if (!is || candidates > std::numeric_limits<size_t>::max())
+            throw std::runtime_error("Invalid or truncated HARE preferences");
+        hare = HareConfig{static_cast<HareResidual>(residual), static_cast<HareLayout>(layout),
+            static_cast<HareKernel>(kernel), static_cast<HarePrecision>(precision),
+            static_cast<HareSearch>(search), static_cast<size_t>(candidates), seed};
         if (!validate()) {
             throw std::runtime_error("Loaded invalid configuration");
         }
@@ -538,7 +567,16 @@ StorageType string_to_storage_type(const std::string& s)
         OVERRIDE_IF_DIFFERENT(insertion_policy);
         OVERRIDE_IF_DIFFERENT(cache_size);
         OVERRIDE_IF_DIFFERENT(rabitq_centroid_k);
-        OVERRIDE_IF_DIFFERENT(rabitq_training_sample); 
+        OVERRIDE_IF_DIFFERENT(rabitq_training_sample);
+        // Apply the HARE preference bundle atomically to avoid mixing incompatible layouts/kernels.
+        if (override.hare.residual != defaults.hare.residual ||
+            override.hare.layout != defaults.hare.layout ||
+            override.hare.kernel != defaults.hare.kernel ||
+            override.hare.precision != defaults.hare.precision ||
+            override.hare.search != defaults.hare.search ||
+            override.hare.candidates != defaults.hare.candidates ||
+            override.hare.seed != defaults.hare.seed)
+            hare = override.hare;
         OVERRIDE_IF_DIFFERENT(default_search_mode);
         OVERRIDE_IF_DIFFERENT(max_elements);
         OVERRIDE_IF_DIFFERENT(M);
@@ -636,6 +674,9 @@ StorageType string_to_storage_type(const std::string& s)
         os << "  auto_tune_ef: " << (auto_tune_ef ? "yes" : "no") << "\n";
         os << "  auto_tune_eps: " << (auto_tune_eps ? "yes" : "no") << "\n"; 
         
+        os << "\nHARE research preferences (not an active HIX codec):\n";
+        for (const auto& key : get_all_keys())
+            if (key.rfind("hare_",0)==0) os << "  " << key << ": " << get(key) << "\n";
         os << "\nDebug: " << (debug ? "enabled" : "disabled") << "\n";
         os << "Model: " << (model_name.empty() ? "<Undefined>" : model_name ) << "\n";
 	if (matryoshka_dim)
@@ -670,6 +711,50 @@ StorageType string_to_storage_type(const std::string& s)
     // Dynamic setter by string key
     bool HnswConfig::set(const std::string& key, const std::string& value) {
         try {
+            // Individual fields may be staged in the editor; validate the
+            // complete configuration before saving or using it.
+            if (key.rfind("hare_",0)==0) {
+                auto number = [&]() -> unsigned long long {
+                    if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                        throw std::invalid_argument("expected unsigned integer");
+                    return std::stoull(value);
+                };
+                if (key=="hare_residual_bits") {
+                    auto v=number(); if(v<2 || v>6) return false;
+                    hare.residual=static_cast<HareResidual>(v); return true;
+                }
+                if (key=="hare_layout") {
+                    for(auto l:{HareLayout::Interleaved,HareLayout::Split,HareLayout::Transposed4,HareLayout::Transposed8,HareLayout::Transposed16})
+                        if(value==hare_layout_name(l)) { hare.layout=l; return true; }
+                    return false;
+                }
+                if (key=="hare_kernel") {
+                    for(auto k:{HareKernel::Scalar,HareKernel::LUT4,HareKernel::LUT8,HareKernel::LUT8_U4,HareKernel::LUT8_U8,HareKernel::LUT8_B4,HareKernel::LUT8_B8,HareKernel::LUT8_B16})
+                        if(value==hare_kernel_name(k)) { hare.kernel=k; return true; }
+                    return false;
+                }
+                if (key=="hare_precision") {
+                    if(value=="FP64") hare.precision=HarePrecision::FP64;
+                    else if(value=="FP32") hare.precision=HarePrecision::FP32;
+                    else return false;
+                    return true;
+                }
+                if (key=="hare_search") {
+                    if(value=="two-stage") hare.search=HareSearch::TwoStage;
+                    else if(value=="exhaustive") hare.search=HareSearch::Exhaustive;
+                    else return false;
+                    return true;
+                }
+                if (key=="hare_candidates") {
+                    auto v=number(); if(v>std::numeric_limits<size_t>::max()) return false;
+                    hare.candidates=static_cast<size_t>(v); return true;
+                }
+                if (key=="hare_seed") {
+                    auto v=number(); if(v>std::numeric_limits<uint32_t>::max()) return false;
+                    hare.seed=static_cast<uint32_t>(v); return true;
+                }
+                return false;
+            }
             // size_t fields
             if (key == "insertion_policy") {
                 if (value == "Immediate" || value == "immediate") insertion_policy = InsertionPolicy::Immediate;
@@ -768,6 +853,13 @@ StorageType string_to_storage_type(const std::string& s)
 
     // Dynamic getter by string key
     std::string HnswConfig::get(const std::string& key) const {
+        if (key=="hare_residual_bits") return std::to_string(static_cast<unsigned>(hare.residual));
+        if (key=="hare_layout") return hare_layout_name(hare.layout);
+        if (key=="hare_kernel") return hare_kernel_name(hare.kernel);
+        if (key=="hare_precision") return hare.precision==HarePrecision::FP64?"FP64":"FP32";
+        if (key=="hare_search") return hare.search==HareSearch::TwoStage?"two-stage":"exhaustive";
+        if (key=="hare_candidates") return std::to_string(hare.candidates);
+        if (key=="hare_seed") return std::to_string(hare.seed);
         // size_t fields
         if (key == "insertion_policy") {
             switch (insertion_policy) {
@@ -900,8 +992,17 @@ bool SpecificationString::parse(const std::string& s) {
       if (metric) metric_ = *metric;
     }
 
+    // The serializer emits Metric-NONE-FP32 for unquantized vectors.
+    // FP32 is a storage type, not an OptBinMode.
+    if ((tokens[1] == "NONE" || tokens[1] == "None") && tokens[2] == "FP32") {
+        quantization_ = QuantMode::NONE;
+        mode_ = OptBinMode::PASS;
+        storage_type_ = StorageType::FLOAT32;
+        use_storage_ = false;
+        rescore_ = false;
+    }
     // If quant == PASS, interpret the last token as StorageType
-    if (tokens[1] == "PASS" || tokens[1] == "pass") {
+    else if (tokens[1] == "PASS" || tokens[1] == "pass") {
         rescore_ = false;
         storage_type_ = string_to_storage_type(tokens[2]);
         auto q = hnswlib::toQuantMode(storage_type_);
@@ -918,7 +1019,8 @@ bool SpecificationString::parse(const std::string& s) {
         }
         auto mode = string_to_bin_mode(tokens[2]);
         if (mode) mode_ = *mode;
-	if (mode_ == OptBinMode::RABITQ || mode_ == OptBinMode::RABITQ_CENTROID ||
+	if (mode_ == OptBinMode::RABITQ || mode_ == OptBinMode::RABITQ_EXTENDED ||
+            mode_ == OptBinMode::RABITQ_CENTROID ||
             mode_ == OptBinMode::RESIDUAL_BIN ||
             mode_ == OptBinMode::RESIDUAL_BIN_EXTENDED) {
 	  quantization_ = QuantMode::BIN1;
