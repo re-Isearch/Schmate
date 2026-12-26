@@ -496,3 +496,22 @@ python3 ../tools/hare_relevance.py --embeddings ../data/bench/msmarco-100k \
 ```
 
 Evaluate from the same directory as the probe or supply --rank-cwd. The evaluator checks the current input fingerprints and rank-file identity; the CSV itself does not attest which executable generated it or prove input immutability during rank generation. No new recall or relevance measurement claimed yet. This remains a development-relevance-enriched subset, not an official BEIR full-corpus run. The acceptance partition is not to be used to adjust the frozen configuration; future graph tuning requires fresh held-out queries.
+
+
+#### First judged relevance results: MS MARCO tuning partition (2026-12-26)
+
+Operator reports successful rank-only probe and relevance evaluator execution on the 1000 tuning queries of the existing 100k development-relevance-enriched corpus. Frozen R6 U4 C200, normalized L2, D=1024, oracle k=10, rank depth=100. Evaluator accepted the embedding artifacts, original ID mappings, qrels and tuning query partition checks. Reported aggregate numerical top-10 recall is unchanged from the prior tuning runs. Results from console:
+
+| Method | MRR@10 | nDCG@10 | Relevance Recall@100 | Numerical Recall@10 | Numerical Recall@100 |
+|---|---:|---:|---:|---:|---:|
+| FP32 exact | .85396 | .87952 | .99800 | 1 | 1 |
+| R6 exhaustive | .85340 | .87910 | .99800 | .98860 | .99010 |
+| Q4 exhaustive | .85623 | .88096 | .99700 | .91240 | .91286 |
+| Q8 exhaustive | .85354 | .87922 | .99800 | .99200 | .99211 |
+| R6 U4 C200 | .85340 | .87910 | .99700 | .98800 | .89267 |
+
+Against FP32, R6 C200 loses .00056 MRR and .00042 nDCG (absolute score differences, equivalent to .056 and .042 percentage points respectively), and .001 relevance recall@100. Against Q8, the corresponding differences are -.00014, -.00012 and -.001. Exhaustive R6 and two-stage R6 have identical reported MRR/nDCG to five decimals despite 99.8% fewer full residual evaluations in the two-stage operating point; this does not establish identical query-level scores or rank lists. The substantial numerical Recall@100 reduction from .99010 exhaustive to .89267 two-stage (9.743 percentage points) is an important limitation if an application needs faithful deep nearest-neighbor retrieval. C200 was selected for top-10 numerical fidelity, not top-100 fidelity. Relevance Recall@100 remains .99700 on this enriched subset despite that deeper numerical loss; sparse judgments and enriched corpus limit interpretation. Q4 has the highest observed MRR and nDCG despite lower numerical recall; this is evidence that numerical overlap and judged relevance differ, not evidence that Q4 is statistically superior. Paired per-query relevance uncertainty not yet quantified.
+
+The diagnostic run reported C200 recall .98800, coarse capture .99930, search mean 4.79045 ms and p95 4.97183 ms (query encoding 3.37279 us). These are rank-export diagnostics, not comparable performance measurements; use the prior frozen latency experiment as the latency reference. No new latency claim for returning top 100. The actual held-out relevance experiment remains outstanding, and the earlier acceptance result pertains only to top-10 numerical recall. No acceptance tuning or new policy selection.
+
+The raw rank CSV, relevance report JSON and explicit self-test output have not been independently inspected; all results above are operator console reports. The dataset remains a relevance-enriched subset, not an official full-corpus MS MARCO/BEIR score. Next: repeat rank export on the already frozen acceptance query slice, retain the same configuration, then examine paired query-level relevance uncertainty and proceed toward comparable FAISS measurements.
