@@ -736,3 +736,29 @@ done
 ```
 
 These initial measurements are exploratory single runs, not a repeated randomized acceptance study. Compare coarse scan, C100/C200/C500 capture and final recall, total/p95, unchanged exhaustive R6 control, query encoding and payload. The earlier FP64 U4 frozen results remain the archival control. If promising, add a matched paired-nibble FP64 loop control, repeat randomized runs, investigate block layout, and test fresh held-out queries after selection. Do not feed prototype results into the old selector by renaming files; no retuning or acceptance claims on the previously observed acceptance queries. No speed or recall claim for QU8 before measurements.
+
+
+#### LUT4-QU8 development results: accuracy retained, scalar scan slower
+
+Operator reports successful real-vector verification on ten development queries (N=100000, D=1024, R6 native split), with 1000000 coarse score comparisons against the original scalar sign estimator and no error allowance violations. Coarse MAE 4.86417740e-4, RMSE 6.10557907e-4, max absolute error 2.98678875e-3, maximum allowed error 1.80759955e-2. The maximum allowance and maximum observed error need not occur on the same pair. C100/C200 capture and recall both 1 on this small prefix (100 oracle positions); not a population accuracy estimate. Verification timing is diagnostic and excluded from performance comparisons.
+
+Full 1000-query development prefix, new single runs, same frozen corpus, codec, rotation, native split, pool=200 and k=10. Reported C200 stages and controls:
+
+| Kernel | Table bytes | CoarseCap | R@10 | Total ms | Coarse ms | Select ms | Fine ms | p95 ms | Query encode us |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| LUT8-F64-U4 | 262144 | .99930 | .98800 | 4.86055 | 4.34518 | .23562 | .27976 | 5.09458 | 2.75358 |
+| LUT4-QU8-U1 | 4096 | .99920 | .98800 | 6.51574 | 5.98518 | .24950 | .28106 | 6.73721 | 2.54738 |
+
+| C | U4 cap | U4 R@10 | U4 total ms | QU8 cap | QU8 R@10 | QU8 total ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10 | .71930 | .71930 | 4.58196 | .71990 | .71990 | 6.21330 |
+| 50 | .98160 | .97280 | 4.60517 | .98160 | .97280 | 6.26151 |
+| 100 | .99590 | .98520 | 4.69064 | .99590 | .98520 | 6.34436 |
+| 200 | .99930 | .98800 | 4.86055 | .99920 | .98800 | 6.51574 |
+| 500 | 1 | .98860 | 5.36610 | 1 | .98860 | 7.02734 |
+| 1000 | 1 | .98860 | 6.17872 | 1 | .98860 | 7.84303 |
+| 100000 | 1 | .98860 | 154.28176 | 1 | .98860 | 157.01052 |
+
+Exhaustive R6 recall .98860, Q4 .91240, Q8 .99200 in both runs; R6 MAE/RMSE .00098/.00124, Q4 .03457/.03804, Q8 .00177/.00261 at displayed precision. Both R6 payloads 920 B/vector = 87.73804 MiB, native coarse 14.4 MB, residual 77.6 MB. QU8 preserves reported aggregate final recall at C50 and above, but this does not establish per-query or ranked-ID equality. At C200, 8 vs 7 of 10000 exact positions missed by coarse filtering and 120 final misses in either case. C10 QU8 recovers six additional net positions. QU8 coarse scan 37.74% slower and total C200 latency 34.05% slower than rerun U4; coarse difference 1.64000 ms accounts for most of the total difference 1.65519 ms. Negative performance result despite 64x smaller table payload. No change to frozen HARE. One run per kernel; no repeated or interleaved timing evidence.
+
+The planned LUT4-F64 intermediate control has not yet been supplied in the operator console. Retrieve its existing .lut4.split.native.two_stage.csv before attributing the slowdown specifically to quantization. LUT4 doubles the number of indexed lookups relative to LUT8 (256 vs 128 per 1024D vector); the prototype also changes accumulator scheduling. Table footprint alone does not establish the bottleneck. A matched FP64 paired-nibble loop and block-oriented coarse evaluation are potential next experiments, on development data, with identical score/error checks and unchanged residuals. Use a fast isolated coarse-kernel microbenchmark to reduce repeated full-oracle/exhaustive diagnostic cost before validating selected points in the existing end-to-end probe. No assumption of compiler vectorization or SIMD speedup. Current evidence is operator console output, not independently inspected CSVs or rank artifacts. No fresh acceptance evaluation of QU8.
