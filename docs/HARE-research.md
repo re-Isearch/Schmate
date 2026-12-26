@@ -466,3 +466,33 @@ python3 ../tools/hare_eval.py --study bench/hare-auto-msmarco-100k \
 ```
 
 Evidence here is operator console output; raw tuning CSVs, selection report, run manifest and evaluation.json not independently inspected. Preserve the frozen result as the graph-free reference. Next research: export ranked IDs and calculate judged relevance separately from numerical recall, then matched-query/matched-recall graph-free comparisons and HNSW navigation experiments. Future graph-specific parameter selection needs a newly reserved acceptance partition rather than recycling this acceptance result for independent validation.
+
+
+#### Ranked-ID export and judged relevance protocol (2026-12-26)
+
+Commits fd70c37, af56745 and 6173828 add a diagnostic rank export to the graph-free probe and `tools/hare_relevance.py`. The rank CSV retains zero-based original vector row indices, one-based ranks, study identity and configuration metadata for the exact double-accumulated FP32 oracle, exhaustive codec controls, and the two-stage operating point C=pool (not the whole candidate sweep). Oracle k remains 10; rank depth defaults to min(pool,max(k,100)) and is explicitly set to 100 for MS MARCO. The sorted top-k is retained; additional tail sorting for exact and two-stage ranks is outside timed intervals. Exhaustive code ranking already sorts the pool. Rank mode excludes timing CSV and query-statistics export; it is a separate quality experiment, not evidence for top-100 retrieval latency or a repeat of the frozen latency benchmark. If C=pool=N, full rank IDs are checked against exhaustive ranking. Retained IDs are buffered and written after scanning.
+
+The evaluator verifies completed embedding/preparation manifests, hashes of vectors/mappings/qrels, and complete, unique ranked IDs with consistent metadata. It requires the complete chosen query partition, k=10 and depth>=100. Tuning may use the original combined query file (first 1000 records) or its byte-identical tuning slice; acceptance must use a byte-identical slice beginning after the tuning prefix. Existing `bench/hare-acceptance-msmarco-100k/heldout.fvecs` is suitable. The evaluator maps row indices to original corpus/query IDs and computes macro-averaged MRR@10 (first score>0), nDCG@10 (linear graded gains, discounted by log2(rank+1), ideal from subset qrels), relevance Recall@100 (fraction of positive judgments), and numerical Recall@10 and @100 (FP32 set overlap). Unjudged passages count as nonrelevant for the relevance metrics. It reports paired mean differences in relevance against FP32, not confidence intervals. FP32 is a numerical oracle, not a relevance oracle. The synthetic self-test exercises metric arithmetic, query partition mapping, duplicate ranking rejection, incorrect slice rejection and modified qrels rejection. These changes have not yet been built/run by the operator.
+
+Rebuild the diagnostic probe; do not rerun or overwrite the earlier accepted tuning/evaluation study with this new binary (the earlier evaluator deliberately verifies the original probe's fingerprint). Measure the already frozen R6 U4 C200 on the tuning partition, then optionally repeat on the reserved acceptance partition without altering configuration:
+
+```sh
+cmake --build . --target rabitq_extended_probe -j 4
+python3 ../tools/hare_relevance.py --self-test
+./rabitq_extended_probe 100000 1000 10 200 \
+  ../data/bench/msmarco-100k/base.fvecs ../data/bench/msmarco-100k/queries.fvecs \
+  --hare-only --hare-bits 6 --native-split --coarse-lut 8 --coarse-unroll 4 \
+  --rank-output bench/hare-msmarco-tuning-ranks.csv --rank-depth 100
+python3 ../tools/hare_relevance.py --embeddings ../data/bench/msmarco-100k \
+  --ranks bench/hare-msmarco-tuning-ranks.csv --partition tuning \
+  --out bench/hare-msmarco-tuning-relevance.json
+./rabitq_extended_probe 100000 1000 10 200 \
+  ../data/bench/msmarco-100k/base.fvecs bench/hare-acceptance-msmarco-100k/heldout.fvecs \
+  --hare-only --hare-bits 6 --native-split --coarse-lut 8 --coarse-unroll 4 \
+  --rank-output bench/hare-msmarco-acceptance-ranks.csv --rank-depth 100
+python3 ../tools/hare_relevance.py --embeddings ../data/bench/msmarco-100k \
+  --ranks bench/hare-msmarco-acceptance-ranks.csv --partition acceptance \
+  --out bench/hare-msmarco-acceptance-relevance.json
+```
+
+Evaluate from the same directory as the probe or supply --rank-cwd. The evaluator checks the current input fingerprints and rank-file identity; the CSV itself does not attest which executable generated it or prove input immutability during rank generation. No new recall or relevance measurement claimed yet. This remains a development-relevance-enriched subset, not an official BEIR full-corpus run. The acceptance partition is not to be used to adjust the frozen configuration; future graph tuning requires fresh held-out queries.
