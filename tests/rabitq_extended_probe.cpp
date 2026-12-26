@@ -5,7 +5,7 @@
 //   ./rabitq_extended_probe [N=5000] [Q=100] [k=10] [pool=200]
 //                           [base.fvecs query.fvecs]
 //                           [--base-seed 1337] [--sweep] [--dense]
-//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv results.csv] [--query-stats queries.csv] [--rank-output ranks.csv] [--rank-depth K]
+//                           [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-lut-u8] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv results.csv] [--query-stats queries.csv] [--rank-output ranks.csv] [--rank-depth K]
 //
 // With no files, use a fixed 384D synthetic 10-cluster corpus with held-out
 // queries. The default corpus RNG seed MUST differ from the RaBitQ rotation's
@@ -52,6 +52,7 @@
 #include "hnswlib/space_rabitq_dense.h"
 #include "hnswlib/hare_config.h"
 #include "hnswlib/hare_storage.h"
+#include "hare_lut4_u8.h"
 
 using Clock = std::chrono::steady_clock;
 using Space = hnswlib::SpaceInterface<float>;
@@ -74,12 +75,17 @@ struct Options {
     unsigned hare_bits = 0; // 0 selects all residual depths
     unsigned coarse_lut = 0;
     bool coarse_lut_f32 = false;
+    bool coarse_lut_u8 = false; // probe-only; not a HareConfig precision
     unsigned coarse_unroll = 1;
     unsigned coarse_block = 1;
     bool coarse_transpose = false;
     bool verify_coarse = false;
     bool coarse_split = false;
     bool native_split = false;
+    const char* coarse_precision_name() const {
+        return !coarse_lut ? "none" : coarse_lut_u8 ? "U8" :
+            coarse_lut_f32 ? "FP32" : "FP64";
+    }
     hnswlib::HareConfig hare_config() const {
         using namespace hnswlib;
         HareConfig c;
@@ -145,6 +151,9 @@ struct Variant {
     size_t coarse_width = 0;
     double coarse_copy_s = 0;
     bool native_split = false;
+    size_t verified_coarse_pairs = 0;
+    double coarse_abs_error = 0.0, coarse_squared_error = 0.0;
+    double coarse_max_error = 0.0, coarse_max_allowed_error = 0.0;
 };
 
 // One row for a real two-stage codec pipeline:
@@ -477,6 +486,8 @@ static Options parse(int argc, char** argv) {
             if (u != "1" && u != "4" && u != "8")
                 throw std::invalid_argument("--coarse-unroll needs 1, 4 or 8");
             cfg.coarse_unroll = static_cast<unsigned>(u[0] - '0');
+        } else if (std::string(argv[i]) == "--coarse-lut-u8") {
+            cfg.coarse_lut_u8 = true;
         } else if (std::string(argv[i]) == "--coarse-lut-f32") {
             cfg.coarse_lut_f32 = true;
         } else if (std::string(argv[i]) == "--native-split") {
@@ -493,7 +504,7 @@ static Options parse(int argc, char** argv) {
         }
     }
     if (positional.size() > 6 || positional.size() == 5)
-        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv output.csv] [--query-stats queries.csv] [--rank-output ranks.csv] [--rank-depth K]");
+        throw std::invalid_argument("usage: [N] [Q] [k] [pool] [base.fvecs query.fvecs] [--base-seed value] [--sweep] [--dense] [--hadamard] [--hare-only] [--hare-bits 2..6] [--two-stage] [--coarse-lut 4|8] [--coarse-lut-f32] [--coarse-lut-u8] [--coarse-unroll 1|4|8] [--coarse-block 1|4|8|16] [--coarse-transpose] [--verify-coarse] [--coarse-split] [--native-split] [--csv output.csv] [--query-stats queries.csv] [--rank-output ranks.csv] [--rank-depth K]");
     if (positional.size() > 0) cfg.n = std::stoull(positional[0]);
     if (positional.size() > 1) cfg.nq = std::stoull(positional[1]);
     if (positional.size() > 2) cfg.k = std::stoull(positional[2]);
@@ -538,6 +549,10 @@ static Options parse(int argc, char** argv) {
         throw std::invalid_argument("--coarse-unroll 4 or 8 requires --coarse-lut 8");
     if (cfg.coarse_lut_f32 && !cfg.coarse_lut)
         throw std::invalid_argument("--coarse-lut-f32 requires --coarse-lut 4 or 8");
+    if (cfg.coarse_lut_u8 && (cfg.coarse_lut != 4 || cfg.coarse_lut_f32 ||
+                            !cfg.native_split || cfg.coarse_block != 1 ||
+                            cfg.coarse_unroll != 1 || cfg.coarse_transpose))
+        throw std::invalid_argument("--coarse-lut-u8 requires LUT4 native split, no FP32, block or unroll option");
     if ((cfg.coarse_lut || cfg.verify_coarse || cfg.coarse_split) && !cfg.two_stage)
         throw std::invalid_argument("coarse options require --two-stage");
     if (cfg.verify_coarse && !cfg.coarse_lut && !cfg.coarse_split)
@@ -740,8 +755,11 @@ static void scan(const Options& cfg, const Dataset& data,
                     const auto coarse_start = Clock::now();
                     std::unique_ptr<CoarseLut<double>> lut;
                     std::unique_ptr<CoarseLut<float>> lut_f32;
+                    std::unique_ptr<hare_probe::CoarseLut4U8> lut_u8;
                     if (cfg.coarse_lut) {
-                        if (cfg.coarse_lut_f32)
+                        if (cfg.coarse_lut_u8)
+                            lut_u8 = std::make_unique<hare_probe::CoarseLut4U8>(encoded_query, dim);
+                        else if (cfg.coarse_lut_f32)
                             lut_f32 = std::make_unique<CoarseLut<float>>(encoded_query, dim, cfg.coarse_lut, cfg.coarse_unroll);
                         else
                             lut = std::make_unique<CoarseLut<double>>(encoded_query, dim, cfg.coarse_lut, cfg.coarse_unroll);
@@ -753,7 +771,8 @@ static void scan(const Options& cfg, const Dataset& data,
                         else lut->scan_blocked(coarse_base, coarse_stride, n, coarse, cfg.coarse_block, cfg.coarse_transpose);
                     } else for (size_t i = 0; i < n; ++i) {
                         const auto* code = coarse_base + i * coarse_stride;
-                        const float value = lut_f32 ? lut_f32->distance(code)
+                        const float value = lut_u8 ? lut_u8->distance(code)
+                            : lut_f32 ? lut_f32->distance(code)
                             : lut ? lut->distance(code)
                             : dense->coarse_query_distance(encoded_query, code);
                         if (!std::isfinite(value))
@@ -768,10 +787,16 @@ static void scan(const Options& cfg, const Dataset& data,
                             const float ref = dense->coarse_query_distance(
                                 encoded_query, v.native_split ? native_coarse(i)
                                     : v.codes.data() + i * v.data_width);
-                            if (!std::isfinite(ref) ||
-                                std::abs(double(ref) - coarse[i].first) >
-                                    1e-6 * (1.0 + std::abs(double(ref))))
-                                throw std::runtime_error(v.name + " coarse score disagrees with interleaved scalar");
+                            const double error = std::abs(double(ref) - coarse[i].first);
+                            const double allowed = 1e-6 * (1.0 + std::abs(double(ref))) +
+                                (lut_u8 ? lut_u8->distance_error_bound(coarse_base + i * coarse_stride) : 0.0);
+                            if (!std::isfinite(ref) || !std::isfinite(allowed) || error > allowed)
+                                throw std::runtime_error(v.name + " coarse score exceeds scalar error allowance");
+                            ++v.verified_coarse_pairs;
+                            v.coarse_abs_error += error;
+                            v.coarse_squared_error += error * error;
+                            v.coarse_max_error = std::max(v.coarse_max_error, error);
+                            v.coarse_max_allowed_error = std::max(v.coarse_max_allowed_error, allowed);
                         }
                     }
 
@@ -892,7 +917,7 @@ static void append_two_stage_csv(const Options& cfg, const Dataset& data,
                                  const std::vector<Variant>& variants,
                                  const std::vector<TwoStageResult>& stages) {
     if (cfg.csv_file.empty() || stages.empty()) return;
-    const std::string file = cfg.csv_file + (cfg.coarse_lut ? ".lut" + std::to_string(cfg.coarse_lut) : "") + (cfg.coarse_block != 1 ? ".b" + std::to_string(cfg.coarse_block) : "") + (cfg.coarse_unroll != 1 ? ".u" + std::to_string(cfg.coarse_unroll) : "") + (cfg.coarse_lut_f32 ? ".f32" : "") + (cfg.coarse_split ? ".split" : "") + (cfg.coarse_transpose ? ".transpose" : "") + (cfg.native_split ? ".native" : "") + ".two_stage.csv";
+    const std::string file = cfg.csv_file + (cfg.coarse_lut ? ".lut" + std::to_string(cfg.coarse_lut) : "") + (cfg.coarse_block != 1 ? ".b" + std::to_string(cfg.coarse_block) : "") + (cfg.coarse_unroll != 1 ? ".u" + std::to_string(cfg.coarse_unroll) : "") + (cfg.coarse_lut_u8 ? ".qu8" : cfg.coarse_lut_f32 ? ".f32" : "") + (cfg.coarse_split ? ".split" : "") + (cfg.coarse_transpose ? ".transpose" : "") + (cfg.native_split ? ".native" : "") + ".two_stage.csv";
     std::ifstream probe(file, std::ios::binary | std::ios::ate);
     const bool header = !probe || probe.tellg() == std::streampos(0);
     std::ofstream out(file, std::ios::app);
@@ -968,7 +993,7 @@ static void write_query_stats(const Options& cfg, const Dataset& data,
                 << (stage ? "two-stage" : "exhaustive") << ','
                 << (v.native_split || stage ? hnswlib::hare_layout_name(config.layout) : "interleaved") << ','
                 << (stage ? hnswlib::hare_kernel_name(config.kernel) : "full-distance") << ','
-                << (stage ? (cfg.coarse_lut ? (cfg.coarse_lut_f32 ? "FP32" : "FP64") : "none") : "none") << ','
+                << (stage ? cfg.coarse_precision_name() : "none") << ','
                 << (v.native_split ? "true" : "false") << ','
                 << (stage ? stage->candidates : data.base.count) << ',' << q << ','
                 << r.matches << ',';
@@ -1043,7 +1068,7 @@ static void write_ranks(const Options& cfg, const Dataset& data,
         const auto& v = variants[t.variant_index];
         write(v.name, "two-stage", hnswlib::hare_layout_name(config.layout),
               hnswlib::hare_kernel_name(config.kernel),
-              cfg.coarse_lut ? (cfg.coarse_lut_f32 ? "FP32" : "FP64") : "none",
+              cfg.coarse_precision_name(),
               v.native_split, t.candidates, t.rank_ids);
     }
     out.close();
@@ -1052,6 +1077,11 @@ static void write_ranks(const Options& cfg, const Dataset& data,
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--self-test-coarse-u8") {
+            const size_t checked = hare_probe::self_test_coarse_u8();
+            std::cout << "LUT4-QU8 self-test passed: " << checked << " scores\n";
+            return 0;
+        }
         const Options cfg = parse(argc, argv);
         if (!cfg.query_stats_file.empty()) {
             std::ifstream existing(cfg.query_stats_file);
@@ -1267,11 +1297,11 @@ int main(int argc, char** argv) {
         if (!two_stage.empty()) {
             const double denom = double(cfg.k) * data.queries.count;
             std::cout << "\nCoarse kernel: " << (cfg.coarse_lut ? "LUT" + std::to_string(cfg.coarse_lut) : "scalar")
-                      << (cfg.coarse_lut ? (cfg.coarse_lut_f32 ? "-F32" : "-F64") : "")
+                      << (cfg.coarse_lut ? (cfg.coarse_lut_u8 ? "-QU8" : cfg.coarse_lut_f32 ? "-F32" : "-F64") : "")
                       << (cfg.coarse_lut ? "-U" + std::to_string(cfg.coarse_unroll) : "")
                       << (cfg.coarse_block != 1 ? "-B" + std::to_string(cfg.coarse_block) : "")
-                      << (cfg.coarse_lut ? " (FP64 accumulation)" : "")
-                      << (cfg.verify_coarse ? " (scalar score verification enabled)" : "")
+                      << (cfg.coarse_lut_u8 ? " (uint32 accumulation)" : cfg.coarse_lut ? " (FP64 accumulation)" : "")
+                      << (cfg.verify_coarse ? " (scalar score/error verification enabled; diagnostic timing)" : "")
                       << "; layout=" << (cfg.native_split ? (cfg.coarse_transpose ? "native transposed (no duplicate)" : "native split (no duplicate)") : cfg.coarse_transpose ? "transposed duplicate coarse blocks" : cfg.coarse_split ? "contiguous duplicate coarse prefix" : "interleaved")
                       << "; config=" << hnswlib::hare_kernel_name(cfg.hare_config().kernel)
                       << "/" << hnswlib::hare_layout_name(cfg.hare_config().layout)
@@ -1309,6 +1339,22 @@ int main(int argc, char** argv) {
                           << std::setw(15) << 1e6 * v.result.encode_query_s /
                               data.queries.count << '\n';
             }
+        }
+        if (cfg.coarse_lut_u8)
+            std::cout << "LUT4-QU8 table bytes=" << ((dim + 3) / 4) * 16
+                      << " (query-local; additional factors excluded; research only)\n";
+        if (cfg.verify_coarse) {
+            for (const auto& v : variants)
+                if (v.verified_coarse_pairs)
+                    std::cout << std::scientific << std::setprecision(8)
+                              << "Coarse vs scalar " << v.name
+                              << ": pairs=" << v.verified_coarse_pairs
+                              << " MAE=" << v.coarse_abs_error / v.verified_coarse_pairs
+                              << " RMSE=" << std::sqrt(v.coarse_squared_error / v.verified_coarse_pairs)
+                              << " max_abs=" << v.coarse_max_error
+                              << " max_allowed=" << v.coarse_max_allowed_error << '\n';
+            std::cout << std::fixed << std::setprecision(5)
+                      << "Verification is diagnostic; do not compare timings to non-verification runs.\n";
         }
         append_csv(cfg, data, variants);
         append_two_stage_csv(cfg, data, variants, two_stage);
