@@ -233,7 +233,7 @@ def main():
     # Reuse the established strict provenance/partition validator, rather
     # than compute a new FAISS-dependent numerical ground truth.
     reference = evaluate(emb, ranks, args.partition, cwd)
-    identity, groups = read_ranks(ranks)
+    _, groups = read_ranks(ranks)
     oracle_key = next(key for key in groups if key[:2] == ("FP32", "exact"))
     oracle = groups[oracle_key]
     n, q, d = (reference[x] for x in ("N", "Q", "D"))
@@ -291,6 +291,7 @@ def main():
                 "seed": args.seed, "search_batch_size": 1, "warmup_queries_per_run": min(32,q),
                 "timing_scope": "single-query top-10 FAISS Python search including internal preprocessing",
                 "rank100_scope": "separate untimed single-query search",
+                "index_load_scope": "both partitions search persisted and reloaded indices",
                 "official_full_corpus_score": False, "process_rss_measured": False,
                 "same_hardware_verified": False, "results": []}
     if args.partition == "acceptance":
@@ -323,10 +324,17 @@ def main():
                 start = time.perf_counter()
                 index.add(xb)
                 add_s = time.perf_counter()-start
+                # Both partitions search a persisted, reloaded index, so
+                # acceptance does not rely on an untested build/load change.
+                faiss.write_index(index, str(index_path))
+                del index
             else:
                 index_path = args.study.resolve()/index_name(factory)
-                index = faiss.read_index(str(index_path))
                 train_s = add_s = None
+            index_hash = digest(index_path)
+            if args.partition == "acceptance" and index_hash != frozen[factory]["index_sha256"]:
+                raise ValueError(f"frozen index changed before load: {factory}")
+            index = faiss.read_index(str(index_path))
             if int(index.ntotal) != n or int(index.d) != d or index.metric_type != faiss.METRIC_L2:
                 raise ValueError(f"wrong index identity: {factory}")
             run_rows = []
@@ -356,12 +364,12 @@ def main():
             quality = scores(rank10, rank100, oracle, base_ids, query_ids, qrels)
             rank_path = out/(index_name(factory)+".ranks.npz")
             np.savez(rank_path, top10=rank10, top100=rank100)
-            if xb is not None:
-                faiss.write_index(index, str(index_path))
+            if digest(index_path) != index_hash:
+                raise ValueError(f"index changed during search: {factory}")
             info = describe_index(faiss, index)
             row = {"factory": factory, "index": info, "train_seconds": train_s,
                    "add_seconds": add_s, "index_path": str(index_path),
-                   "serialized_bytes": index_path.stat().st_size, "index_sha256": digest(index_path),
+                   "serialized_bytes": index_path.stat().st_size, "index_sha256": index_hash,
                    "rank_file": rank_path.name, "rank_sha256": digest(rank_path),
                    "runs": run_rows, "min_recall_at_10": min(r["recall_at_10"] for r in run_rows),
                    "mean_search_ms": math.fsum(r["mean_ms"] for r in run_rows)/len(run_rows),
