@@ -12,6 +12,8 @@ import json
 import math
 import pathlib
 import sys
+import struct
+import tempfile
 
 from hare_run import digest
 
@@ -233,7 +235,70 @@ def self_test():
         except ValueError:
             continue
         raise RuntimeError("invalid rank self-test failed")
-    print("MS MARCO relevance metric self-test passed")
+    # Exercise complete rank ingestion, manifest checks and both query mappings
+    # without requiring the actual dataset or native executable.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        def put(name, value):
+            (root/name).write_text(value, encoding="utf-8")
+        n, d = 100, 2
+        (root/"base.fvecs").write_bytes(struct.pack("<iff", d, 1., 0.)*n)
+        first = struct.pack("<iff", d, 1., 0.)
+        second = struct.pack("<iff", d, 0., 1.)
+        (root/"queries.fvecs").write_bytes(first+second)
+        (root/"heldout.fvecs").write_bytes(second)
+        put("base.ids.tsv", "row_index\tcorpus-id\n"+"".join(f"{i}\tp{i}\n" for i in range(n)))
+        put("queries.ids.tsv", "row_index\tquery-id\tpartition\n0\tq0\ttuning\n1\tq1\tacceptance\n")
+        put("tuning.qrels.tsv", "query-id\tcorpus-id\tscore\nq0\tp0\t1\n")
+        put("acceptance.qrels.tsv", "query-id\tcorpus-id\tscore\nq1\tp1\t1\n")
+        prep = {"status": "complete", "dataset": "BEIR/msmarco", "N": n,
+                "tuning_queries": 1, "acceptance_queries": 1}
+        prep["outputs_sha256"] = {name: digest(root/name) for name in
+            ("base.ids.tsv", "queries.ids.tsv", "tuning.qrels.tsv", "acceptance.qrels.tsv")}
+        put("preparation.json", json.dumps(prep))
+        manifest = {"schema_version": 1, "status": "complete", "dataset": "BEIR/msmarco",
+                    "N": n, "D": d, "tuning_queries": 1, "acceptance_queries": 1,
+                    "outputs_sha256": {name: digest(root/name) for name in
+                        ("base.fvecs", "queries.fvecs", "preparation.json", *prep["outputs_sha256"])}}
+        put("embedding-manifest.json", json.dumps(manifest))
+        rank_path = root/"rank.csv"
+        def make_ranks(query_file, duplicate=False):
+            with rank_path.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(HEADER)
+                identity = ["fvecs", "base.fvecs", query_file, n, 1, d, "L2", "true", 10, 100]
+                for mode, search, ids in (
+                    ("FP32", "exact", list(range(n))),
+                    ("SchmateQ8", "exhaustive", [1, 0]+list(range(2, n)))):
+                    for i, p in enumerate(ids):
+                        if duplicate and i == n-1:
+                            p = ids[0]
+                        writer.writerow(identity+[mode, search, "none", "full-distance",
+                            "FP64", "false", n, 0, i+1, p])
+        make_ranks("queries.fvecs")
+        tune = evaluate(root, rank_path, "tuning", root)
+        if [r["metrics"]["mrr_at_10"] for r in tune["results"]] != [1.0, 0.5]:
+            raise RuntimeError("tuning mapping self-test failed")
+        def must_reject(partition):
+            try:
+                evaluate(root, rank_path, partition, root)
+            except ValueError:
+                return
+            raise RuntimeError("invalid input accepted by relevance evaluator")
+        must_reject("acceptance")
+        make_ranks("heldout.fvecs")
+        accept = evaluate(root, rank_path, "acceptance", root)
+        if [r["metrics"]["mrr_at_10"] for r in accept["results"]] != [0.5, 1.0]:
+            raise RuntimeError("acceptance mapping self-test failed")
+        make_ranks("heldout.fvecs", duplicate=True)
+        must_reject("acceptance")
+        make_ranks("heldout.fvecs")
+        (root/"heldout.fvecs").write_bytes(first)
+        must_reject("acceptance")
+        (root/"heldout.fvecs").write_bytes(second)
+        put("acceptance.qrels.tsv", "tampered\n")
+        must_reject("acceptance")
+    print("MS MARCO relevance metric and partition self-test passed")
 
 
 def main():
