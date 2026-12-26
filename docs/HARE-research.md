@@ -435,3 +435,34 @@ python3 ../tools/hare_query_stats.py bench/hare6-msmarco-per-query.csv \
 ```
 
 All new measurements are operator-provided console output. Raw per-query CSV, JSON report, and embedding manifest have not been independently inspected in this entry. No acceptance-query retrieval results observed. Next: repeated R5/R6 and U4/T4 tuning with a predeclared selection policy, then frozen evaluation on the reserved 1000 queries; relevance-rank export and matched-recall FAISS comparisons on identical vectors remain outstanding.
+
+
+#### Repeated MS MARCO tuning and frozen held-out acceptance (2026-12-26)
+
+Operator reports successful completion of the planned 12-run R5/R6 × U4/T4 × three repetitions tuning experiment and frozen three-repetition acceptance test. Same prepared 100k MS MARCO subset and BGE-large-en-v1.5 Q8_0 embedding export; 1000 tuning queries followed by 1000 reserved acceptance queries in the same fvecs file. Runner randomized run order with its default seed. Selection policy specified before the repeated matrix: balanced@1, no CLI utility overrides, acceptance floor .98, tuning safety margin .005 (required tuning recall .985), preferred mean 4 ms and payload 80 MiB (soft preferences), p95 penalty disabled. The selector reports 28 measured operating points. Reported feasible Pareto frontier consists exclusively of R6 native split LUT8-U4 FP64:
+
+| C | Repetitions | Min recall | Mean incl query encode (ms) | Max run search p95 (ms) | Payload MiB | Utility |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 3 | .98520 | 4.73107 | 4.86492 | 87.73804 | .02164 |
+| 200 | 3 | .98800 | 4.90243 | 5.03925 | 87.73804 | .02484 |
+| 500 | 3 | .98860 | 5.40782 | 5.55300 | 87.73804 | .00774 |
+
+Utility reward / mean penalty / payload penalty / p95 penalty respectively: C100 .03233/.00835/.00234/.00000; C200 .03991/.01272/.00234/.00000; C500 .04105/.03097/.00234/.00000 (displayed values rounded). C200 selected by utility, not merely fastest mean. C100 would be preferred by a mean-only objective within the displayed frontier. C200 gains .28 percentage points over C100 at .17136 ms additional mean, ~3.62%; C500 gains only .06 points over C200 at .50539 ms additional mean, ~10.31%. U4 displaced T4 on the displayed frontier, unlike the earlier Shakespeare balanced selection. This supports measuring hardware/workload-specific operating points, not declaring one universally superior layout; the reported frontier does not expose all per-layout/per-depth measurements or their variance. No R5 point appears on the displayed feasible frontier; do not infer every R5 point was infeasible without the full CSVs.
+
+Frozen recommendation: R6, native split, LUT8_U4, FP64, C200, two-stage. Probe flags `--hare-only --hare-bits 6 --native-split --coarse-lut 8 --coarse-unroll 4`. Operator ran hare_eval.py on the reserved 1000 queries for three repetitions; all held-out constraints passed. Reported min recall .9894, mean including query encode 4.7993764180000005 ms, worst run search p95 5.075792 ms, payload 87.738037109375 MiB. Acceptance exceeds .98 floor by .94 percentage points (106 misses per 10000 reference positions in worst run; 94 fewer than allowed). Tuning .98800 versus acceptance .98940, difference +.14 points; acceptance mean approximately 2.10% lower, worst search p95 approximately .73% higher. Same 920 B/vector payload, 10.15625% below Q8 encoded payload. Three repetitions reuse the same queries and are timing repetitions, not 3000 independent query observations. No held-out query-bootstrap interval or judged relevance score is reported. The acceptance partition is query-held-out conditional on the development-relevance-enriched corpus; no official test/full-corpus result or independent semantic generalization guarantee. Earlier Shakespeare acceptance failure remains recorded. Do not compare this acceptance recall directly to Q8 tuning recall as a matched-query comparison. No graph, process RSS, concurrent throughput, embedding latency or matched-recall FAISS results are established.
+
+Reproduction from build:
+
+```sh
+python3 ../tools/hare_run.py \
+  --base ../data/bench/msmarco-100k/base.fvecs \
+  --query ../data/bench/msmarco-100k/queries.fvecs \
+  --out bench/hare-auto-msmarco-100k --n 100000 --queries 1000 \
+  --bits 5 6 --layouts u4 t4 --repeats 3 \
+  --min-recall 0.98 --recall-margin 0.005 --objective utility \
+  --policy ../tools/hare_profiles/balanced.conf
+python3 ../tools/hare_eval.py --study bench/hare-auto-msmarco-100k \
+  --out bench/hare-acceptance-msmarco-100k --queries 1000 --repeats 3
+```
+
+Evidence here is operator console output; raw tuning CSVs, selection report, run manifest and evaluation.json not independently inspected. Preserve the frozen result as the graph-free reference. Next research: export ranked IDs and calculate judged relevance separately from numerical recall, then matched-query/matched-recall graph-free comparisons and HNSW navigation experiments. Future graph-specific parameter selection needs a newly reserved acceptance partition rather than recycling this acceptance result for independent validation.
