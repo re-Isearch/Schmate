@@ -624,3 +624,33 @@ All reported repeated numerical recalls are consistent. Flat agrees perfectly wi
 Optimized FAISS Flat is also a much stronger exact baseline than the probe's double-accumulated diagnostic oracle; do not compare HARE speed against that oracle as though it were a competitive FP32 implementation. FAISS RaBitQ7 without FastScan is close to HARE in mean latency and has higher numerical fidelity, but does not represent the strongest FAISS competitor. Do not attribute FastScan speed to NEON alone: packing, scoring, query quantization (qb=8 versus ordinary RaBitQ qb=4), selection, implementation and timing protocol all differ. Treat FastScan as the new research target, retain negative findings, and profile rather than reflexively add intrinsics. No changes to the previously accepted HARE configuration.
 
 Recommend freezing all three FastScan depths plus ordinary RaBitQ7, Flat, SQ4 and SQ8 as already declared comparison controls, before running acceptance with their saved indexes. No further tuning on acceptance queries. The initial benchmark is from operator-provided console, without independent inspection of the manifest or per-query rank and timing artifacts. Next: frozen FAISS acceptance, fair standalone/native kernel timing (including scope and thread verification), matched-quality comparisons, actual memory measurement, then separate HARE bottleneck profiling on development data. No claim that HARE beats state-of-the-art FAISS.
+
+
+#### Strict CPU-only external comparison (2026-12-26)
+
+The operator requires an unambiguous CPU-versus-CPU study. The initial FAISS wheel advertises MAC_METAL, which means the Metal backend is present, not proof that any search ran on GPU. Inspection of the exact v1.16.1 source shows IndexRaBitQFastScan::search invoking the CPU SIMD search dispatcher, and the Metal backend exposing separate Metal index classes and explicit CPU-to-Metal conversion functions. The external harness used CPU factory classes and never requested conversion. Thus GPU use has not been demonstrated, and the initial FastScan advantage may be entirely genuine CPU performance. Nevertheless, preserve the wheel run as preliminary, Metal-enabled-build evidence and exclude it from the strict GPU-free comparison until reproduced.
+
+Source references (v1.16.1): https://github.com/facebookresearch/faiss/blob/v1.16.1/CMakeLists.txt ; https://github.com/facebookresearch/faiss/blob/v1.16.1/pyproject.toml ; https://github.com/facebookresearch/faiss/blob/v1.16.1/faiss/IndexRaBitQFastScan.cpp ; https://github.com/facebookresearch/faiss/blob/v1.16.1/faiss/gpu_metal/MetalCloner.h ; https://github.com/facebookresearch/faiss/blob/v1.16.1/faiss/impl/fast_scan/impl-neon.cpp .
+
+Commit fe1e342 requires a GPU-free FAISS build before any inspection or benchmark, rejects known GPU/Metal/CUDA/ROCm/cuVS build markers and exposed GPU index/resource classes, records the strict CPU build admission check in the manifest, and requires the same check in the frozen tuning study for acceptance. This is a conservative admission gate, not a runtime hardware profiler. CPU NEON and CPU BLAS remain allowed. Do not disable NEON for the principal CPU comparison. A scalar-only control would answer a separate question.
+
+From build, use a separate virtual environment and the same v1.16.1 source release. The upstream pyproject uses scikit-build-core, DD, Release, macOS LTO and Homebrew libomp; override GPU and Metal explicitly (the Apple Silicon Metal default is ON). Install Homebrew cmake/libomp if missing. Preserve existing wheel environment, raw index/rank/timing files and manifest.
+
+```sh
+python3 -m venv .faiss-cpu-venv
+.faiss-cpu-venv/bin/python -m pip install 'numpy==2.5.5' packaging
+git clone --depth 1 --branch v1.16.1 \
+  https://github.com/facebookresearch/faiss.git bench/faiss-src-1.16.1
+CMAKE_BUILD_PARALLEL_LEVEL=4 MACOSX_DEPLOYMENT_TARGET=15.0 \
+  caffeinate -i .faiss-cpu-venv/bin/python -m pip install --no-deps --no-cache-dir \
+  -C cmake.define.FAISS_ENABLE_GPU=OFF \
+  -C cmake.define.FAISS_ENABLE_METAL=OFF \
+  ./bench/faiss-src-1.16.1
+.faiss-cpu-venv/bin/python ../tools/hare_faiss.py --inspect
+caffeinate -i .faiss-cpu-venv/bin/python ../tools/hare_faiss.py \
+  --embeddings ../data/bench/msmarco-100k \
+  --reference-ranks bench/hare-msmarco-tuning-ranks.csv \
+  --partition tuning --repeats 3 --out bench/faiss-cpu-msmarco-tuning
+```
+
+The proposed build and admission gate have not been executed on the operator's Mac. Verify the actual compile options and capability test; expect no MAC_METAL/GPU markers, retain ARM_NEON if available. Use a new CPU tuning output directory and do not reuse indexes from the preliminary wheel study for strict acceptance. The source-built library may differ from the wheel in toolchain/linker/BLAS packaging, so a change in timing would not by itself establish previous GPU execution. No new CPU-only speed claims until measured.
