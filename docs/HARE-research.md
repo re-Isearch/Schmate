@@ -696,3 +696,43 @@ Frozen HARE R6 U4 C200 acceptance reference: min numerical R@10 .98940, mean inc
 The frozen external comparison is complete at the reported aggregate level. It is not a native-to-native interleaved timing study, and storage measures remain nonidentical (FAISS serialized index versus HARE encoded payload, not RSS). FAISS rank100 is a separate untimed search, whereas HARE exports rank100 from the top10 operating point's C200 shortlist. Both characterize deep retrieval quality under their specified protocols; no top100 latency claims. Source-built GPU-free environment was subject to the harness admission checks; actual manifests, raw ranking files, individual timing files and cross-build fingerprints have not been independently inspected. Results are operator console reports. Preserve all original frozen artifacts. These acceptance queries are now observed and must not serve as independent validation of any subsequent tuning, including LUT or graph variants.
 
 Next research target: the graph-free coarse kernel, not production HIX. Independently test a portable quantized LUT4 with shared per-query scaling and per-group offsets (rather than independently scaling groups and summing incomparable integer units); at D=1024, 256 groups of four sign bits and 16 uint8 entries/group give a 4096-byte table, and the maximum unscaled sum is 256*255=65280, within uint16. Use a sufficiently wide accumulator in the general-dimensional implementation, record actual approximation error and candidate coverage, keep original FP64 U4 as a control, then isolate layout and selection changes. Do not equate an integer-LUT prototype to FAISS's optimized register lookup implementation or assume a speedup. Test on tuning/development only, reserve fresh independently held-out queries for new configurations. Subsequent comparison should include native C++ search, RSS and graph-specific benchmarks (FAISS IndexHNSWRaBitQ and Schmate controls) when ready.
+
+
+#### Portable LUT4-QU8 prototype (development only)
+
+Commits 3df3d70 and 780829f introduce a standalone research header tests/hare_lut4_u8.h and opt-in --coarse-lut-u8 in rabitq_extended_probe. Require --coarse-lut 4 and --native-split (therefore --hare-only), default unroll/block size 1, no transpose or FP32 table option. No production HIX, persistent HareConfig, residual encoding or rerank changes. The new two-stage CSV suffix .lut4.qu8.split.native.two_stage.csv is deliberately not recognized by the current Harebrain selector; rank/query-stat exports label precision U8. Existing FP64 and FP32 defaults and the previously frozen operating point remain unchanged.
+
+For each query, use four sign dimensions per group, row contribution s_g(m)=sum_j sign(m,j)*q[g*4+j], offset a_g=-sum_j abs(q[g*4+j]), and a shared scale delta=max_g(2*sum_j abs(q[g*4+j]))/255. Store t_g(m)=round((s_g(m)-a_g)/delta) clamped to [0,255]; all-zero query uses zero codes. Sum integer table entries, reconstruct sign dot as sum_g a_g + delta*sum_g t_g(m), and apply the existing norm/alpha L2 estimator. Independent scales per group would not permit this simple integer sum. The implementation uses two uint32 accumulators for low/high nibbles of each sign byte, handles partial groups, and includes table construction in timed coarse scan. At D=1024, 256 groups * 16 bytes=4096 table bytes, versus 32768 for FP64 LUT4 and 262144 for FP64 LUT8 (query-local tables only). Max unsigned sum 65280 fits uint16 for D=1024, but uint32 is safe over the probe's wider supported dimension range. No intrinsics, no claims of register lookup/vectorization. The new paired-nibble loop changes instruction scheduling as well as precision; original LUT4-F64 is a useful control, not a fully identical loop with only table element type changed.
+
+Quantization introduces approximation to the original coarse sign score only. Compute a conservative dot-error allowance as the sum of the maximum entry reconstruction error in each group, and convert to distance allowance with 2*abs(alpha); verification also includes the previous float rounding tolerance 1e-6*(1+abs(reference)). --verify-coarse checks every score against the original codec's scalar coarse estimator, reports coarse MAE/RMSE/max_abs/max_allowed, and marks timing diagnostic. This is a lookup quantization error allowance relative to the coarse estimator, not a bound on exact-vector or full-residual distance, and not an adaptive refinement proof. Coarse errors can change candidate ranking and capture even when every score is within the allowance.
+
+Standalone header checked on x86-64 Linux, GCC 14.2, C++17 -O3 -Wall -Wextra -pedantic: 5400 synthetic scores passed (dimensions 2,3,4,5,8,16,1024,65535; zero query, random values, unequal group ranges, all byte patterns on small dimensions, large-dimension partial groups). The tested header's git blob hash 989a09192e6b2ea7e0c44d3435d070db861ab531 matches the committed header. Full Schmate probe integration and Apple Silicon timing not yet built/run in this environment.
+
+From build, rebuild only the diagnostic probe (do not rerun original frozen fingerprint-checked HARE study with the changed binary). Run self-test, then real-vector verification on ten development queries:
+
+```sh
+cmake --build . --target rabitq_extended_probe -j 4
+./rabitq_extended_probe --self-test-coarse-u8
+caffeinate -i ./rabitq_extended_probe 100000 10 10 200 \
+  ../data/bench/msmarco-100k/base.fvecs ../data/bench/msmarco-100k/queries.fvecs \
+  --hare-only --hare-bits 6 --native-split --coarse-lut 4 --coarse-lut-u8 --verify-coarse
+```
+
+After verification passes, run the three controls on the full 1000-query tuning prefix, without --verify-coarse or --rank-output (new output directory per study, keep stdout/CSV evidence):
+
+```sh
+mkdir bench/hare-lut4-qu8-dev
+for kernel in u4 f64 qu8; do
+  case "$kernel" in
+    u4) set -- --coarse-lut 8 --coarse-unroll 4 ;;
+    f64) set -- --coarse-lut 4 ;;
+    qu8) set -- --coarse-lut 4 --coarse-lut-u8 ;;
+  esac
+  caffeinate -i ./rabitq_extended_probe 100000 1000 10 200 \
+    ../data/bench/msmarco-100k/base.fvecs ../data/bench/msmarco-100k/queries.fvecs \
+    --hare-only --hare-bits 6 --native-split "$@" \
+    --csv "bench/hare-lut4-qu8-dev/$kernel.csv" || break
+done
+```
+
+These initial measurements are exploratory single runs, not a repeated randomized acceptance study. Compare coarse scan, C100/C200/C500 capture and final recall, total/p95, unchanged exhaustive R6 control, query encoding and payload. The earlier FP64 U4 frozen results remain the archival control. If promising, add a matched paired-nibble FP64 loop control, repeat randomized runs, investigate block layout, and test fresh held-out queries after selection. Do not feed prototype results into the old selector by renaming files; no retuning or acceptance claims on the previously observed acceptance queries. No speed or recall claim for QU8 before measurements.
