@@ -31,6 +31,27 @@ THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
 FAISS_VERSION = "1.16.1"
 
 
+def require_cpu_only(faiss):
+    """Fail closed on known accelerator build markers or GPU class exports.
+
+    A conservative benchmark admission check, not a hardware profiler.
+    CPU SIMD (including ARM_NEON) and CPU BLAS remain permitted.
+    """
+    options = faiss.get_compile_options()
+    accelerator_markers = ("METAL", "CUDA", "ROCM", "HIP", "CUVS", "GPU")
+    markers = sorted({token for token in options.upper().split()
+                      if any(marker in token for marker in accelerator_markers)})
+    gpu_classes = [name for name in ("MetalIndex", "MetalIndexFlat",
+                    "StandardMetalResources", "GpuIndex", "GpuIndexFlat",
+                    "StandardGpuResources") if hasattr(faiss, name)]
+    if not options.strip() or markers or gpu_classes:
+        raise RuntimeError(
+            "strict CPU-only study requires a GPU-free FAISS build "
+            "(FAISS_ENABLE_METAL=OFF, FAISS_ENABLE_GPU=OFF); "
+            f"compile options={options!r}, accelerator markers={markers}, "
+            f"GPU exports={gpu_classes}. Use a separate CPU-only environment.")
+
+
 def dependencies():
     # Must be set before importing NumPy or FAISS.
     for name in THREAD_ENV:
@@ -39,6 +60,7 @@ def dependencies():
     import faiss
     if faiss.__version__ != FAISS_VERSION:
         raise ValueError(f"expected faiss-cpu {FAISS_VERSION}, found {faiss.__version__}")
+    require_cpu_only(faiss)
     faiss.omp_set_num_threads(1)
     if faiss.omp_get_max_threads() != 1:
         raise RuntimeError("could not set FAISS OpenMP thread limit to one")
@@ -48,6 +70,7 @@ def dependencies():
 def environment(np, faiss):
     return {"faiss_version": faiss.__version__, "numpy_version": np.__version__,
             "faiss_compile_options": faiss.get_compile_options(),
+            "strict_cpu_build_gate_passed": True,
             "faiss_module": str(pathlib.Path(faiss.__file__).resolve()),
             "python": sys.version, "platform": platform.platform(),
             "machine": platform.machine(), "processor": platform.processor(),
@@ -266,7 +289,7 @@ def main():
                 or (study["N"], study["D"]) != (n, d)):
             raise ValueError("acceptance requires a completed tuning study on the same corpus")
         for key in ("faiss_version", "numpy_version", "faiss_compile_options",
-                    "machine", "omp_max_threads"):
+                    "strict_cpu_build_gate_passed", "machine", "omp_max_threads"):
             if study["environment"][key] != env[key]:
                 raise ValueError(f"tuning environment differs: {key}")
         base_normalized_hash = study["normalized_base_sha256"]
