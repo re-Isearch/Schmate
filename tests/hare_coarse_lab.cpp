@@ -70,8 +70,8 @@ template <Kernel K>
 void scan_impl(const uint8_t* base, size_t n, size_t bytes,
                TableView t, float* out) {
     const size_t stride = bytes + 16;
-    const uint8_t* signs = base + 8;
-    for (size_t i = 0; i < n; ++i, signs += stride) {
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* signs = base + i * stride + 8;
         const float alpha = read_float(signs + bytes + 4);
         float score;
         if constexpr (K == Kernel::U4F32 || K == Kernel::U4F32Rank ||
@@ -497,6 +497,11 @@ int main(int argc, char** argv) {
         const size_t dim=dimension(base);
         if (dimension(queries)!=dim) throw std::invalid_argument("query dimension differs");
         base.seekg(0); queries.seekg(0);
+        std::cerr << "Compiler: " << __VERSION__
+                  << "; precise=-O3 -fno-fast-math -ffp-contract=off"
+                     "; fma=precise except -ffp-contract=fast"
+                     "; relaxed=fma + -fno-signed-zeros -fno-trapping-math -fassociative-math"
+                     "; no LTO on lab objects\n";
         std::cerr << "HARE R6 native split, N=" << n << " Q=" << nq << " D=" << dim
                   << " C=" << c << " k=" << k << " repeats=" << repeats
                   << "; seed=20261223; randomized case order seed=20261227\n";
