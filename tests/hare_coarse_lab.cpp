@@ -1,6 +1,6 @@
 // Coarse-kernel laboratory, development only. Compile this source separately
 // for each arithmetic policy; the driver, encoder and verifier remain precise.
-// No full-corpus FP32 oracle, graph, production changes, or hand-written SIMD.
+// Optional independent FP32 oracle; no graph, production changes or handwritten SIMD.
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -8,7 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <utility>
-#include "hare_lut8_compact.h"
+#include "hare_lut8_blocks.h"
 
 namespace hare_lab {
 
@@ -16,7 +16,9 @@ enum class Kernel {
     U4Checked, U4, U4F32, U4F32Rank, L4Single, L4Pair, L4PairF32, L4PairU8,
     F32D1024U2, F32D1024U4, F32D1024U8, F32D1024U16,
     F32D1024B2, F32D1024B4, F32D1024B8,
-    F32HalfSelect, F32HalfXor, S16U4, S16U8, S8U4, S8U8
+    F32HalfSelect, F32HalfXor, S16U4, S16U8, S8U4, S8U8,
+    S8B4, S8B8, S8B16, S8T4, S8T8, S8T16, S8T32,
+    S8T8N, S8T16N, S8T32N, S16B8, S16T8
 };
 struct TableView {
     const double* f64 = nullptr;
@@ -24,6 +26,7 @@ struct TableView {
     const uint8_t* u8 = nullptr;
     const int16_t* s16 = nullptr;
     const int8_t* s8 = nullptr;
+    hare_blocks::View packed{};
     double offset = 0.0, step = 0.0;
     float query_norm = 0.0f;
 };
@@ -237,6 +240,18 @@ void HARE_LAB_SCAN(Kernel k, const uint8_t* base, size_t n, size_t bytes,
         case Kernel::S16U8: return hare_compact::scan<int16_t,false,8>(base,n,bytes,t.s16,t.step,t.query_norm,out);
         case Kernel::S8U4: return hare_compact::scan<int8_t,false,4>(base,n,bytes,t.s8,t.step,t.query_norm,out);
         case Kernel::S8U8: return hare_compact::scan<int8_t,false,8>(base,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S8B4: return hare_blocks::scan<int8_t,4,false,false>(base,t.packed,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S8B8: return hare_blocks::scan<int8_t,8,false,false>(base,t.packed,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S8B16: return hare_blocks::scan<int8_t,16,false,false>(base,t.packed,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S8T4: return hare_blocks::scan<int8_t,4,true,false>(base,t.packed,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S8T8: return hare_blocks::scan<int8_t,8,true,false>(base,t.packed,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S8T16: return hare_blocks::scan<int8_t,16,true,false>(base,t.packed,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S8T32: return hare_blocks::scan<int8_t,32,true,false>(base,t.packed,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S8T8N: return hare_blocks::scan<int8_t,8,true,true>(base,t.packed,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S8T16N: return hare_blocks::scan<int8_t,16,true,true>(base,t.packed,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S8T32N: return hare_blocks::scan<int8_t,32,true,true>(base,t.packed,n,bytes,t.s8,t.step,t.query_norm,out);
+        case Kernel::S16B8: return hare_blocks::scan<int16_t,8,false,false>(base,t.packed,n,bytes,t.s16,t.step,t.query_norm,out);
+        case Kernel::S16T8: return hare_blocks::scan<int16_t,8,true,false>(base,t.packed,n,bytes,t.s16,t.step,t.query_norm,out);
     }
 #undef HARE_CASE
     throw std::invalid_argument("invalid lab kernel");
@@ -315,10 +330,28 @@ void normalize(std::vector<float>& row) {
 // Streaming encoding: one temporary FP32 row and one dense record.
 // This is the same codec, residual depth, normalization and seed as
 // the full native-split probe, not an independently implemented encoder.
+bool is_s8(Kernel k) {
+    return k==Kernel::S8U4 || k==Kernel::S8U8 ||
+           (k>=Kernel::S8B4 && k<=Kernel::S8T32N);
+}
+bool is_s16(Kernel k) {
+    return k==Kernel::S16U4 || k==Kernel::S16U8 ||
+           k==Kernel::S16B8 || k==Kernel::S16T8;
+}
+int packed_index(Kernel k) {
+    switch (k) {
+        case Kernel::S8T4: return 0;
+        case Kernel::S8T8: case Kernel::S8T8N: case Kernel::S16T8: return 1;
+        case Kernel::S8T16: case Kernel::S8T16N: return 2;
+        case Kernel::S8T32: case Kernel::S8T32N: return 3;
+        default: return -1;
+    }
+}
 struct Data {
     size_t n, nq, dim, stride, residual_stride, qstride;
     hnswlib::SpaceRaBitQDense codec;
     std::vector<uint8_t> coarse, residual, queries;
+    std::vector<hare_blocks::Packed> packed;
     // Raw normalized reference vectors are retained ONLY in oracle mode.
     std::vector<float> raw_base, raw_queries;
     double max_norm_error = 0.0;
@@ -363,6 +396,25 @@ struct Data {
                 if (!std::isfinite(read_float(p+8+d*sizeof(float))))
                     throw std::runtime_error("nonfinite encoded query");
         }
+    }
+    void prepare_blocks() {
+        if (!packed.empty()) throw std::logic_error("packed views already built");
+        const auto start=Clock::now();
+        packed.reserve(4);
+        packed.push_back(hare_blocks::pack<4>(coarse.data(),n,dim/8));
+        packed.push_back(hare_blocks::pack<8>(coarse.data(),n,dim/8));
+        packed.push_back(hare_blocks::pack<16>(coarse.data(),n,dim/8));
+        packed.push_back(hare_blocks::pack<32>(coarse.data(),n,dim/8));
+        size_t bytes=0;
+        for (const auto& p:packed) bytes+=p.payload();
+        std::cerr << "Untimed packing ms=" << ms(start)
+                  << "; diagnostic packed-view payload bytes=" << bytes
+                  << "; per view=" << packed.front().payload() << '\n';
+    }
+    TableView scan_view(Kernel k, TableView v) const {
+        const int index=packed_index(k);
+        if (index>=0) v.packed=packed.at(static_cast<size_t>(index)).view();
+        return v;
     }
     void check_norm(float value) {
         if (!std::isfinite(value) || std::abs(double(value)-1.0)>1e-5)
@@ -423,8 +475,12 @@ struct Prepared {
             case Kernel::F32HalfSelect: case Kernel::F32HalfXor:
                 v.f32=half8.data(); return {v,thalf};
             case Kernel::S16U4: case Kernel::S16U8:
+            case Kernel::S16B8: case Kernel::S16T8:
                 v.s16=s16.entries.data(); v.step=s16.step; return {v,ts16};
             case Kernel::S8U4: case Kernel::S8U8:
+            case Kernel::S8B4: case Kernel::S8B8: case Kernel::S8B16:
+            case Kernel::S8T4: case Kernel::S8T8: case Kernel::S8T16: case Kernel::S8T32:
+            case Kernel::S8T8N: case Kernel::S8T16N: case Kernel::S8T32N:
                 v.s8=s8.entries.data(); v.step=s8.step; return {v,ts8};
             case Kernel::L4Single: case Kernel::L4Pair: v.f64=d4.data(); return {v,t4d};
             case Kernel::L4PairF32: v.f32=f4.data(); return {v,t4f};
@@ -512,6 +568,40 @@ std::vector<Case> compact_cases() {
     v.push_back({"LUT8-S8-U8","relaxed",Kernel::S8U8,scan_relaxed});
     return v;
 }
+std::vector<Case> block_cases() {
+    std::vector<Case> v = {
+        {"LUT8-F64-U4-checked","precise",Kernel::U4Checked,scan_precise},
+        {"LUT8-F32-D1024-U4","precise",Kernel::F32D1024U4,scan_precise},
+        {"LUT8-S8-U4","relaxed",Kernel::S8U4,scan_relaxed},
+        {"LUT8-S8-U8","relaxed",Kernel::S8U8,scan_relaxed},
+        {"LUT8-S16-U4","relaxed",Kernel::S16U4,scan_relaxed}
+    };
+    v.push_back({"LUT8-S8-B4","precise",Kernel::S8B4,scan_precise});
+    v.push_back({"LUT8-S8-B4","relaxed",Kernel::S8B4,scan_relaxed});
+    v.push_back({"LUT8-S8-B8","precise",Kernel::S8B8,scan_precise});
+    v.push_back({"LUT8-S8-B8","relaxed",Kernel::S8B8,scan_relaxed});
+    v.push_back({"LUT8-S8-B16","precise",Kernel::S8B16,scan_precise});
+    v.push_back({"LUT8-S8-B16","relaxed",Kernel::S8B16,scan_relaxed});
+    v.push_back({"LUT8-S8-T4","precise",Kernel::S8T4,scan_precise});
+    v.push_back({"LUT8-S8-T4","relaxed",Kernel::S8T4,scan_relaxed});
+    v.push_back({"LUT8-S8-T8","precise",Kernel::S8T8,scan_precise});
+    v.push_back({"LUT8-S8-T8","relaxed",Kernel::S8T8,scan_relaxed});
+    v.push_back({"LUT8-S8-T16","precise",Kernel::S8T16,scan_precise});
+    v.push_back({"LUT8-S8-T16","relaxed",Kernel::S8T16,scan_relaxed});
+    v.push_back({"LUT8-S8-T32","precise",Kernel::S8T32,scan_precise});
+    v.push_back({"LUT8-S8-T32","relaxed",Kernel::S8T32,scan_relaxed});
+    v.push_back({"LUT8-S8-T8-I16","precise",Kernel::S8T8N,scan_precise});
+    v.push_back({"LUT8-S8-T8-I16","relaxed",Kernel::S8T8N,scan_relaxed});
+    v.push_back({"LUT8-S8-T16-I16","precise",Kernel::S8T16N,scan_precise});
+    v.push_back({"LUT8-S8-T16-I16","relaxed",Kernel::S8T16N,scan_relaxed});
+    v.push_back({"LUT8-S8-T32-I16","precise",Kernel::S8T32N,scan_precise});
+    v.push_back({"LUT8-S8-T32-I16","relaxed",Kernel::S8T32N,scan_relaxed});
+    v.push_back({"LUT8-S16-B8","precise",Kernel::S16B8,scan_precise});
+    v.push_back({"LUT8-S16-B8","relaxed",Kernel::S16B8,scan_relaxed});
+    v.push_back({"LUT8-S16-T8","precise",Kernel::S16T8,scan_precise});
+    v.push_back({"LUT8-S16-T8","relaxed",Kernel::S16T8,scan_relaxed});
+    return v;
+}
 struct Stats {
     std::vector<double> times;
     double prep=0, abs_error=0, squared_error=0, max_error=0;
@@ -562,13 +652,14 @@ uint64_t check_and_hash(const std::vector<float>& scores) {
 }
 
 void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
-         bool smoke=false, bool specialize=false, bool compact=false) {
+         bool smoke=false, bool specialize=false, bool compact=false, bool blocks=false) {
     if (!k || k>c || c>d.n || !repeats)
         throw std::invalid_argument("require 1<=k<=C<=N and repeats>=1");
-    const auto variants=compact ? compact_cases() : specialize ? specialized_cases() : cases();
+    const auto variants=blocks ? block_cases() : compact ? compact_cases() : specialize ? specialized_cases() : cases();
     std::vector<Stats> stats(variants.size());
     for (auto& s : stats) s.times.reserve(product(d.nq,repeats));
     std::vector<float> reference(d.n), scores(d.n);
+    std::vector<float> signed8_reference(blocks?d.n:0), signed16_reference(blocks?d.n:0);
     std::vector<Entry> scratch(d.n);
     std::vector<size_t> order(variants.size());
     std::iota(order.begin(),order.end(),0);
@@ -577,10 +668,18 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
     size_t scalar_checks=0;
     for (size_t q=0; q<d.nq; ++q) {
         const auto* query=d.queries.data()+q*d.qstride;
-        const Prepared tables(query,d.dim,compact);
+        const Prepared tables(query,d.dim,compact || blocks);
         const auto [vref,ignored]=tables.view(Kernel::U4Checked);
         scan_precise(Kernel::U4Checked,d.coarse.data(),d.n,d.dim/8,vref,reference.data());
         check_and_hash(reference);
+        if (blocks) {
+            scan_precise(Kernel::S8U4,d.coarse.data(),d.n,d.dim/8,
+                         tables.view(Kernel::S8U4).first,signed8_reference.data());
+            scan_precise(Kernel::S16U4,d.coarse.data(),d.n,d.dim/8,
+                         tables.view(Kernel::S16U4).first,signed16_reference.data());
+            check_and_hash(signed8_reference);
+            check_and_hash(signed16_reference);
+        }
         // Independent original scalar codec reference: evenly spaced rows,
         // varying offset by query. Full scalar N*Q verification is deliberately
         // omitted from this hot-loop laboratory.
@@ -598,7 +697,7 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
         // One untimed warmup per case before collecting samples.
         if (q==0)
             for (const auto& v : variants) {
-                v.scan(v.kernel,d.coarse.data(),d.n,d.dim/8,tables.view(v.kernel).first,scores.data());
+                v.scan(v.kernel,d.coarse.data(),d.n,d.dim/8,d.scan_view(v.kernel,tables.view(v.kernel).first),scores.data());
                 check_and_hash(scores);
             }
         for (size_t rep=0; rep<repeats; ++rep) {
@@ -606,7 +705,8 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
             for (size_t i : order) {
                 const auto& v=variants[i];
                 auto& s=stats[i];
-                const auto [table,prep]=tables.view(v.kernel);
+                const auto [raw_table,prep]=tables.view(v.kernel);
+                const auto table=d.scan_view(v.kernel,raw_table);
                 const auto start=Clock::now();
                 v.scan(v.kernel,d.coarse.data(),d.n,d.dim/8,table,scores.data());
                 s.times.push_back(ms(start));
@@ -633,15 +733,20 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
                     if (specialize && v.kernel!=Kernel::U4Checked && v.kernel!=Kernel::U4 &&
                         error > 1e-4*(1.0+std::abs(double(reference[j]))))
                         throw std::runtime_error("FP32 specialized kernel exceeds sanity tolerance");
-                    if (compact) {
+                    if (compact || blocks) {
                         const auto* code=d.coarse.data()+j*d.stride;
                         double allowed=1e-4*(1.0+std::abs(double(reference[j])));
-                        if (v.kernel==Kernel::S16U4 || v.kernel==Kernel::S16U8)
+                        if (is_s16(v.kernel))
                             allowed=tables.s16.distance_error_bound(code,d.dim/8)+tol;
-                        else if (v.kernel==Kernel::S8U4 || v.kernel==Kernel::S8U8)
+                        else if (is_s8(v.kernel))
                             allowed=tables.s8.distance_error_bound(code,d.dim/8)+tol;
                         if (!std::isfinite(allowed) || error>allowed)
                             throw std::runtime_error("compact LUT8 exceeds score error allowance");
+                    }
+                    if (blocks && (is_s8(v.kernel) || is_s16(v.kernel))) {
+                        const float expected=is_s8(v.kernel) ? signed8_reference[j] : signed16_reference[j];
+                        if (std::abs(double(scores[j])-expected)>1e-6*(1+std::abs(double(expected))))
+                            throw std::runtime_error("block score differs from matching signed scalar table");
                     }
                     s.abs_error+=error;
                     s.squared_error+=error*error;
@@ -720,16 +825,17 @@ SearchResult search_once(Data& d, size_t q, const Case& v, size_t k, size_t c,
     } else if (v.kernel==Kernel::F32HalfSelect || v.kernel==Kernel::F32HalfXor) {
         f32=hare_compact::prepare_half(encoded.data(),d.dim);
         table.f32=f32.data();
-    } else if (v.kernel==Kernel::S16U4 || v.kernel==Kernel::S16U8) {
+    } else if (is_s16(v.kernel)) {
         s16=hare_compact::prepare_signed<int16_t>(encoded.data(),d.dim);
         table.s16=s16.entries.data(); table.step=s16.step;
-    } else if (v.kernel==Kernel::S8U4 || v.kernel==Kernel::S8U8) {
+    } else if (is_s8(v.kernel)) {
         s8=hare_compact::prepare_signed<int8_t>(encoded.data(),d.dim);
         table.s8=s8.entries.data(); table.step=s8.step;
     } else {
         f32=prepare_lut<float>(encoded.data(),d.dim,8);
         table.f32=f32.data();
     }
+    table=d.scan_view(v.kernel,table);
     const auto t2=Clock::now();
     v.scan(v.kernel,d.coarse.data(),d.n,d.dim/8,table,scores.data());
     const auto t3=Clock::now();
@@ -763,12 +869,12 @@ struct EndStats {
     std::vector<double> times;
 };
 void run_end_to_end(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
-                    bool smoke=false, bool compact=false) {
+                    bool smoke=false, bool compact=false, bool blocks=false) {
     if (!k || k>c || c>d.n || !repeats ||
         d.raw_base.size()!=product(d.n,d.dim) ||
         d.raw_queries.size()!=product(d.nq,d.dim))
         throw std::invalid_argument("end-to-end mode requires normalized oracle vectors");
-    const auto variants=compact ? compact_cases() : specialized_cases();
+    const auto variants=blocks ? block_cases() : compact ? compact_cases() : specialized_cases();
     std::vector<EndStats> stats(variants.size());
     std::vector<SearchResult> expected(variants.size());
     std::vector<uint64_t> hashes(variants.size());
@@ -863,11 +969,14 @@ int main(int argc, char** argv) {
                 run_end_to_end(d,5,12,2,std::cout,true);
                 run(d,5,12,2,std::cout,true,false,true);
                 run_end_to_end(d,5,12,2,std::cout,true,true);
+                d.prepare_blocks();
+                run(d,5,12,2,std::cout,true,false,false,true);
+                run_end_to_end(d,5,12,2,std::cout,true,false,true);
             }
             std::cout << "HARE coarse lab self-test passed\n";
             return 0;
         }
-        bool specialize=false, end_to_end=false, compact=false;
+        bool specialize=false, end_to_end=false, compact=false, blocks=false;
         if (argc>1 && std::string(argv[1])=="--specialize") {
             specialize=true; ++argv; --argc;
         } else if (argc>1 && std::string(argv[1])=="--e2e") {
@@ -876,9 +985,13 @@ int main(int argc, char** argv) {
             compact=true; ++argv; --argc;
         } else if (argc>1 && std::string(argv[1])=="--compact-e2e") {
             compact=true; end_to_end=true; ++argv; --argc;
+        } else if (argc>1 && std::string(argv[1])=="--blocks") {
+            blocks=true; ++argv; --argc;
+        } else if (argc>1 && std::string(argv[1])=="--blocks-e2e") {
+            blocks=true; end_to_end=true; ++argv; --argc;
         }
         if (argc!=8 && argc!=9)
-            throw std::invalid_argument("usage: hare_coarse_lab [--specialize|--e2e|--compact|--compact-e2e] N Q k C repeats base.fvecs query.fvecs [new.csv]");
+            throw std::invalid_argument("usage: hare_coarse_lab [--specialize|--e2e|--compact|--compact-e2e|--blocks|--blocks-e2e] N Q k C repeats base.fvecs query.fvecs [new.csv]");
         const size_t n=positive(argv[1]), nq=positive(argv[2]), k=positive(argv[3]),
                      c=positive(argv[4]), repeats=positive(argv[5]);
         if (n>std::numeric_limits<uint32_t>::max() || k>c || c>n)
@@ -905,16 +1018,17 @@ int main(int argc, char** argv) {
                  [&](std::vector<float>& row){read_row(queries,row);});
         std::cerr << "Encoding ms=" << ms(start) << "; coarse bytes=" << d.coarse.size()
                   << "; residual bytes=" << d.residual.size() << '\n';
+        if (blocks) d.prepare_blocks();
         if (argc==9) {
             std::ofstream out(argv[8]);
             if (!out) throw std::runtime_error("cannot create CSV");
-            if (end_to_end) run_end_to_end(d,k,c,repeats,out,false,compact);
-            else run(d,k,c,repeats,out,false,specialize,compact);
+            if (end_to_end) run_end_to_end(d,k,c,repeats,out,false,compact,blocks);
+            else run(d,k,c,repeats,out,false,specialize,compact,blocks);
             out.close();
             if (!out) throw std::runtime_error("CSV close failed");
             std::cerr << "CSV: " << argv[8] << '\n';
-        } else if (end_to_end) run_end_to_end(d,k,c,repeats,std::cout,false,compact);
-        else run(d,k,c,repeats,std::cout,false,specialize,compact);
+        } else if (end_to_end) run_end_to_end(d,k,c,repeats,std::cout,false,compact,blocks);
+        else run(d,k,c,repeats,std::cout,false,specialize,compact,blocks);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "hare_coarse_lab: " << e.what() << '\n';
