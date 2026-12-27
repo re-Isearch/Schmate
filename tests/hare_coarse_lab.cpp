@@ -8,9 +8,9 @@
 #include <cstring>
 #include <stdexcept>
 #include <utility>
-#include "hare_lut8_blocks.h"
-#include "hare_omp_simd.h"
-#include "hare_neon_lut4.h"
+#include "hnswlib/hare/hare_lut8_blocks.h"
+#include "hnswlib/hare/hare_omp_simd.h"
+#include "hnswlib/hare/hare_neon_lut4.h"
 #ifndef HARE_LAB_SCAN
 #include "hare_neon_audit.h"
 #endif
@@ -302,7 +302,7 @@ void HARE_LAB_SCAN(Kernel k, const uint8_t* base, size_t n, size_t bytes,
 
 #include "hnswlib/hnswlib.h"
 #include "hnswlib/space_rabitq_dense.h"
-#include "hare_lut4_u8.h"
+#include "hnswlib/hare/hare_lut4_u8.h"
 
 namespace hare_lab {
 namespace {

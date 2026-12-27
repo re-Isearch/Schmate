@@ -163,6 +163,7 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         foreach(profile precise fma relaxed fast)
             add_library(hare_coarse_${profile} OBJECT tests/hare_coarse_lab.cpp)
+            target_include_directories(hare_coarse_${profile} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
             target_compile_definitions(hare_coarse_${profile} PRIVATE
                                        HARE_LAB_SCAN=scan_${profile})
             target_compile_options(hare_coarse_${profile} PRIVATE
@@ -230,6 +231,7 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
             endif()
             message(STATUS "HARE OpenMP SIMD flags: ${_hare_simd_flags}")
             add_library(hare_coarse_omp OBJECT tests/hare_coarse_lab.cpp)
+            target_include_directories(hare_coarse_omp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
             target_compile_definitions(hare_coarse_omp PRIVATE HARE_LAB_SCAN=scan_omp_simd HARE_LAB_OMP=1)
             target_compile_options(hare_coarse_omp PRIVATE
                 -O3 -fno-lto -fno-fast-math -fno-signed-zeros -fno-trapping-math

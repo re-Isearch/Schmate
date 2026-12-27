@@ -1,0 +1,7 @@
+# Internal HARE computational primitives (Phase II)
+
+This is the first extraction step, not a production codec or public storage API. The Phase I arithmetic is retained: QU8 table construction and scalar reference, compact LUT8 builders/scanners, temporary packed views, the portable T16 loop (including the opt-in lab OpenMP hint), and the AArch64 register lookup kernel with portable fallback. The existing lab and probe remain consumers of these headers. Audit code, benchmarks and corpus ingestion remain under tests/. The previous paths in the Phase I notebook refer to their historical revisions.
+
+The raw interfaces consume the established research byte layout (query marker/norm/coordinates, coarse markers/sign bytes/norm/alpha). Callers own and validate the buffers; these are not an untrusted-input or persistence boundary. Packed scan views omit stored markers and contain temporary group-major full blocks, separate factors and unpadded vector-major tails. Do not treat them as a stable sidecar file format.
+
+Build query tables and validate inputs under precise arithmetic. Preserve the existing translation-unit-local scanner instantiations and isolated floating-point policies: HARE_LAB_SCAN excludes builders from score-only objects; HARE_LAB_OMP is restricted to the optional laboratory object. No change to public config enums, HIX, IB, or the default backend. A subsequent step will define a narrow reusable query/scoring boundary independently of persistent representation and execution policy.
