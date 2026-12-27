@@ -280,6 +280,12 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                                -O3 -fno-fast-math -ffp-contract=off -fno-lto)
         set_target_properties(hare_memory_index_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
         add_test(NAME hare_memory_index COMMAND hare_memory_index_test)
+        add_executable(hare_snapshot_test tests/hare_snapshot.cpp)
+        target_link_libraries(hare_snapshot_test PRIVATE hare_memory_index Threads::Threads)
+        target_compile_options(hare_snapshot_test PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_snapshot_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_test(NAME hare_snapshot COMMAND hare_snapshot_test)
     endif()
 
     # Standalone measured configuration selector; no model/codec dependencies.

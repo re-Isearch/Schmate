@@ -1,8 +1,9 @@
 #pragma once
-// Internal, immutable, graph-free HARE reference index. Not a file format.
+// Internal, immutable, graph-free HARE reference index.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <iosfwd>
 #include <span>
 #include <vector>
 #include "hare_scoring.h"
@@ -30,10 +31,11 @@ struct SearchHit {
 // representation, never the input embeddings. Uses one existing seeded
 // Hadamard dense codec for corpus and query encoding; no implicit normalization.
 // Immutable after construction; searches use separate call-local scratch.
-// No graph, IDs, deletion, persistence, model inference or IB integration.
+// No graph, external IDs, deletion, model inference or IB integration.
 class MemoryIndex {
     struct Impl;
     std::unique_ptr<const Impl> impl_;
+    explicit MemoryIndex(std::unique_ptr<const Impl> impl);
 public:
     MemoryIndex(IndexSpec spec, std::span<const float> rows);
     ~MemoryIndex();
@@ -45,6 +47,13 @@ public:
     // Packed signs/factors plus residual bytes only. Excludes transform cache,
     // vector capacity, construction temporaries and per-query scratch.
     size_t payload_bytes() const noexcept;
+
+    // Experimental HARESNAP v1. Caller supplies a fresh binary output stream
+    // or a stable seekable binary input at position zero. The load limit is
+    // mandatory and counts encoded payload only, not RSS. No re-encoding.
+    // These functions do not publish, replace, lock or fsync files.
+    void save_snapshot(std::ostream& out) const;
+    static MemoryIndex load_snapshot(std::istream& in, size_t max_payload_bytes);
 
     // Require 1 <= k <= candidates. Both counts are capped at corpus size.
     // Return min(k,size()) refined hits ordered by (distance,row).
