@@ -15,10 +15,79 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <cerrno>
+#include <system_error>
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace hnswlib::hare {
 namespace {
 using Ranked = std::pair<float,size_t>;
+constexpr size_t header_size=64, trailer_size=8;
+
+class ReadOnlyMapping {
+    const uint8_t* data_=nullptr;
+    size_t size_=0, locked_=0;
+public:
+    ReadOnlyMapping(const std::filesystem::path& path,size_t limit) {
+#if defined(__unix__) || defined(__APPLE__)
+        // NONBLOCK avoids blocking on an accidental FIFO before fstat.
+        const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+        if (fd<0) throw std::system_error(errno,std::generic_category(),"HARE open");
+        struct Fd { int value; ~Fd() { ::close(value); } } file{fd};
+        struct stat st{};
+        if (::fstat(fd,&st)!=0)
+            throw std::system_error(errno,std::generic_category(),"HARE fstat");
+        if (!S_ISREG(st.st_mode) || st.st_size<static_cast<off_t>(header_size+trailer_size))
+            throw std::invalid_argument("HARE snapshot requires a regular nontruncated file");
+        const uint64_t len=static_cast<uint64_t>(st.st_size);
+        if (len>std::numeric_limits<size_t>::max() ||
+            len>static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) ||
+            len-header_size-trailer_size>limit)
+            throw std::length_error("HARE mapping exceeds payload budget or address range");
+        const size_t size=static_cast<size_t>(len);
+        void* p=::mmap(nullptr,size,PROT_READ,MAP_PRIVATE,fd,0);
+        if (p==MAP_FAILED)
+            throw std::system_error(errno,std::generic_category(),"HARE mmap");
+        if (!p) {
+            ::munmap(p,size);
+            throw std::runtime_error("HARE mmap returned null address");
+        }
+        data_=static_cast<const uint8_t*>(p);
+        size_=size;
+#else
+        (void)path; (void)limit;
+        throw std::runtime_error("HARE mapping requires POSIX mmap");
+#endif
+    }
+    ReadOnlyMapping(const ReadOnlyMapping&)=delete;
+    ReadOnlyMapping& operator=(const ReadOnlyMapping&)=delete;
+    ~ReadOnlyMapping() {
+#if defined(__unix__) || defined(__APPLE__)
+        if (data_) ::munmap(const_cast<uint8_t*>(data_),size_);
+#endif
+    }
+    const uint8_t* data() const noexcept { return data_; }
+    size_t size() const noexcept { return size_; }
+    size_t locked() const noexcept { return locked_; }
+    void lock_prefix(size_t bytes) {
+        if (bytes>size_) throw std::logic_error("invalid HARE lock range");
+        if (!bytes) return;
+#if defined(__unix__) || defined(__APPLE__)
+        // The mapping is page-aligned. POSIX locks the intersecting pages;
+        // munmap releases the lock. Never silently degrade to pageable.
+        if (::mlock(data_,bytes)!=0)
+            throw std::system_error(errno,std::generic_category(),"HARE mlock");
+        locked_=bytes;
+#else
+        throw std::runtime_error("HARE locking requires POSIX mlock");
+#endif
+    }
+};
 
 IndexSpec checked_spec(IndexSpec spec) {
     const size_t d=spec.dimension;
@@ -61,6 +130,16 @@ struct MemoryIndex::Impl {
     const size_t coarse_stride, residual_stride, query_stride;
     std::vector<uint8_t> residuals;
     CoarseBatch coarse;
+    std::unique_ptr<ReadOnlyMapping> mapping;
+    CoarseView mapped_coarse{};
+    std::span<const uint8_t> mapped_residuals{};
+
+    CoarseView coarse_view() const noexcept {
+        return mapping ? mapped_coarse : coarse.view();
+    }
+    std::span<const uint8_t> residual_view() const noexcept {
+        return mapping ? mapped_residuals : std::span<const uint8_t>(residuals);
+    }
 
     Impl(IndexSpec s,std::span<const float> rows)
         : spec(checked_spec(s)),
@@ -81,6 +160,20 @@ struct MemoryIndex::Impl {
             residuals.size()!=product(coarse.size(),residual_stride))
             throw std::invalid_argument("HARE snapshot payload shape mismatch");
     }
+
+    Impl(IndexSpec s,std::unique_ptr<ReadOnlyMapping> owner,CoarseView view,
+         std::span<const uint8_t> suffixes)
+        : spec(checked_spec(s)),
+          codec(spec.dimension,false,spec.residual_bits,true,spec.transform_seed),
+          coarse_stride(codec.coarse_data_size()),
+          residual_stride(codec.get_data_size()-coarse_stride),
+          query_stride(codec.get_query_data_size()),
+          coarse(spec.dimension,{}),mapping(std::move(owner)),
+          mapped_coarse(view),mapped_residuals(suffixes) {
+        if (!mapping || view.dimension!=spec.dimension ||
+            suffixes.size()!=product(view.size(),residual_stride))
+            throw std::invalid_argument("HARE mapped payload shape mismatch");
+    }
 };
 
 MemoryIndex::MemoryIndex(IndexSpec spec,std::span<const float> rows)
@@ -88,22 +181,27 @@ MemoryIndex::MemoryIndex(IndexSpec spec,std::span<const float> rows)
 MemoryIndex::MemoryIndex(std::unique_ptr<const Impl> impl) : impl_(std::move(impl)) {}
 MemoryIndex::~MemoryIndex() = default;
 IndexSpec MemoryIndex::spec() const noexcept { return impl_->spec; }
-size_t MemoryIndex::size() const noexcept { return impl_->coarse.size(); }
+size_t MemoryIndex::size() const noexcept { return impl_->coarse_view().size(); }
 size_t MemoryIndex::payload_bytes() const noexcept {
-    return impl_->coarse.payload_bytes()+impl_->residuals.size();
+    const auto v=impl_->coarse_view();
+    return v.signs.size()+(v.norms.size()+v.alphas.size())*sizeof(float)+
+           impl_->residual_view().size();
+}
+bool MemoryIndex::is_mapped() const noexcept { return bool(impl_->mapping); }
+size_t MemoryIndex::locked_prefix_bytes() const noexcept {
+    return impl_->mapping ? impl_->mapping->locked() : 0;
 }
 
 namespace {
-// HARESNAP v1 is a separate experimental format, not a native C++ struct
-// dump and not HIX. Every multibyte field is little endian.
-constexpr size_t header_size=64, trailer_size=8;
+// HARESNAP-LE v2 puts aligned FP32 arrays before the signs. v1 is
+// deliberately rejected, not silently reinterpreted or migrated.
 constexpr std::array<uint8_t,8> magic={'H','A','R','E','S','N','A','P'};
-constexpr uint32_t version=1, transform=1, metric=1, layout=1;
+constexpr uint32_t version=2, transform=1, metric=1, layout=2;
 static_assert(sizeof(size_t)<=sizeof(uint64_t));
 
 void supported_host() {
     // The existing native codec suffix uses host-order FP32 factors.
-    // v1 deliberately supports LE IEEE binary32 hosts only.
+    // HARESNAP-LE deliberately supports LE IEEE binary32 hosts only.
     if (std::endian::native!=std::endian::little ||
         sizeof(float)!=4 || !std::numeric_limits<float>::is_iec559)
         throw std::runtime_error("HARE snapshot requires little-endian IEEE binary32");
@@ -172,11 +270,70 @@ float read_f32(const uint8_t* p) {
 }
 bool nonnegative_finite(float v) { return std::isfinite(v) && v>=0.0f; }
 
+struct SnapshotInfo { IndexSpec spec; size_t n, bytes; };
+SnapshotInfo parse_header(const uint8_t* header,size_t limit) {
+    if (!std::equal(magic.begin(),magic.end(),header) ||
+        get_le(header+8,4)!=version ||
+        get_le(header+12,4)!=header_size ||
+        get_le(header+28,4)!=transform ||
+        get_le(header+32,4)!=metric ||
+        get_le(header+36,4)!=layout ||
+        get_le(header+56,8)!=0)
+        throw std::invalid_argument("unsupported HARE snapshot header (rebuild required)");
+    const auto spec=checked_spec(IndexSpec{
+        static_cast<size_t>(get_le(header+16,4)),
+        static_cast<unsigned>(get_le(header+20,4)),
+        static_cast<uint32_t>(get_le(header+24,4))});
+    const uint64_t count=get_le(header+40,8);
+    if (count>std::numeric_limits<size_t>::max())
+        throw std::length_error("HARE snapshot row count exceeds host range");
+    const size_t n=static_cast<size_t>(count);
+    const size_t bytes=product(n,encoded_stride(spec));
+    if (get_le(header+48,8)!=bytes)
+        throw std::invalid_argument("HARE snapshot payload size mismatch");
+    if (bytes>limit)
+        throw std::length_error("HARE snapshot exceeds payload budget");
+    (void)file_size(bytes);
+    return {spec,n,bytes};
+}
+
+void check_coarse(CoarseView view) {
+    for (size_t i=0;i<view.size();++i)
+        if (!nonnegative_finite(view.norms[i]) ||
+            !nonnegative_finite(view.alphas[i]))
+            throw std::invalid_argument("invalid HARE snapshot coarse factor");
+}
+void check_residual(const uint8_t* suffix) {
+    if (!nonnegative_finite(read_f32(suffix)) ||
+        !std::isfinite(read_f32(suffix+4)))
+        throw std::invalid_argument("invalid HARE snapshot residual factor");
+}
+void check_residuals(std::span<const uint8_t> residuals,size_t stride) {
+    for (size_t pos=0;pos<residuals.size();pos+=stride)
+        check_residual(residuals.data()+pos);
+}
+void check_checksum(const ReadOnlyMapping& mapping) {
+    const size_t n=mapping.size()-trailer_size;
+    SnapshotHash hash;
+    hash.add(mapping.data(),n);
+    if (get_le(mapping.data()+n,trailer_size)!=hash.value)
+        throw std::invalid_argument("HARE snapshot checksum mismatch");
+}
+
 } // namespace
 
 void MemoryIndex::save_snapshot(std::ostream& out) const {
     supported_host();
     const auto& d=*impl_;
+    const auto coarse=d.coarse_view();
+    const auto residuals=d.residual_view();
+    // Do not turn undetected corruption in a structural-only mapping into
+    // a new valid checksum. Mapped export requires full source validation.
+    if (d.mapping) {
+        check_checksum(*d.mapping);
+        check_coarse(coarse);
+        check_residuals(residuals,d.residual_stride);
+    }
     const size_t n=size(), bytes=payload_bytes();
     if (bytes!=product(n,encoded_stride(d.spec)))
         throw std::logic_error("inconsistent HARE snapshot payload");
@@ -193,13 +350,13 @@ void MemoryIndex::save_snapshot(std::ostream& out) const {
     put_le(header.data()+36,layout,4);
     put_le(header.data()+40,n,8);
     put_le(header.data()+48,bytes,8);
-    // Bytes 56..63 are reserved, zero in v1.
+    // Bytes 56..63 are reserved, zero in v2.
     SnapshotHash hash;
     write_bytes(out,header.data(),header.size(),&hash);
-    write_bytes(out,d.coarse.signs_.data(),d.coarse.signs_.size(),&hash);
-    write_bytes(out,d.coarse.norms_.data(),n*sizeof(float),&hash);
-    write_bytes(out,d.coarse.alphas_.data(),n*sizeof(float),&hash);
-    write_bytes(out,d.residuals.data(),d.residuals.size(),&hash);
+    write_bytes(out,coarse.norms.data(),n*sizeof(float),&hash);
+    write_bytes(out,coarse.alphas.data(),n*sizeof(float),&hash);
+    write_bytes(out,coarse.signs.data(),coarse.signs.size(),&hash);
+    write_bytes(out,residuals.data(),residuals.size(),&hash);
     std::array<uint8_t,trailer_size> trailer{};
     put_le(trailer.data(),hash.value,trailer.size());
     write_bytes(out,trailer.data(),trailer.size());
@@ -212,27 +369,7 @@ MemoryIndex MemoryIndex::load_snapshot(std::istream& in,size_t max_payload_bytes
     std::array<uint8_t,header_size> header{};
     SnapshotHash hash;
     read_bytes(in,header.data(),header.size(),&hash);
-    if (!std::equal(magic.begin(),magic.end(),header.begin()) ||
-        get_le(header.data()+8,4)!=version ||
-        get_le(header.data()+12,4)!=header_size ||
-        get_le(header.data()+28,4)!=transform ||
-        get_le(header.data()+32,4)!=metric ||
-        get_le(header.data()+36,4)!=layout ||
-        get_le(header.data()+56,8)!=0)
-        throw std::invalid_argument("unsupported HARE snapshot header");
-    const auto spec=checked_spec(IndexSpec{
-        static_cast<size_t>(get_le(header.data()+16,4)),
-        static_cast<unsigned>(get_le(header.data()+20,4)),
-        static_cast<uint32_t>(get_le(header.data()+24,4))});
-    const uint64_t count=get_le(header.data()+40,8);
-    if (count>std::numeric_limits<size_t>::max())
-        throw std::length_error("HARE snapshot row count exceeds host range");
-    const size_t n=static_cast<size_t>(count);
-    const size_t bytes=product(n,encoded_stride(spec));
-    if (get_le(header.data()+48,8)!=bytes)
-        throw std::invalid_argument("HARE snapshot payload size mismatch");
-    if (bytes>max_payload_bytes)
-        throw std::length_error("HARE snapshot exceeds payload budget");
+    const auto [spec,n,bytes]=parse_header(header.data(),max_payload_bytes);
     const auto expected=file_size(bytes);
     in.seekg(0,std::ios::end);
     if (!in || in.tellg()!=std::streampos(expected))
@@ -248,26 +385,63 @@ MemoryIndex MemoryIndex::load_snapshot(std::istream& in,size_t max_payload_bytes
     coarse.alphas_.resize(n);
     const size_t stride=residual_width(spec);
     std::vector<uint8_t> residuals(product(n,stride));
-    read_bytes(in,coarse.signs_.data(),coarse.signs_.size(),&hash);
     read_bytes(in,coarse.norms_.data(),n*sizeof(float),&hash);
     read_bytes(in,coarse.alphas_.data(),n*sizeof(float),&hash);
+    read_bytes(in,coarse.signs_.data(),coarse.signs_.size(),&hash);
     read_bytes(in,residuals.data(),residuals.size(),&hash);
     std::array<uint8_t,trailer_size> trailer{};
     read_bytes(in,trailer.data(),trailer.size());
     if (get_le(trailer.data(),trailer.size())!=hash.value)
         throw std::invalid_argument("HARE snapshot checksum mismatch");
 
-    for (size_t i=0;i<n;++i) {
-        const auto* suffix=residuals.data()+i*stride;
-        if (!nonnegative_finite(coarse.norms_[i]) ||
-            !nonnegative_finite(coarse.alphas_[i]) ||
-            !nonnegative_finite(read_f32(suffix)) ||
-            !std::isfinite(read_f32(suffix+4)))
-            throw std::invalid_argument("invalid HARE snapshot numerical factor");
-    }
+    check_coarse(coarse.view());
+    check_residuals(residuals,stride);
     // A validated byte layout is not evidence of model/corpus provenance.
     // Return only after all checks; the index owns the loaded bytes.
     return MemoryIndex(std::make_unique<Impl>(spec,std::move(coarse),std::move(residuals)));
+}
+
+MemoryIndex MemoryIndex::map_snapshot(const std::filesystem::path& path,
+                                      size_t max_payload_bytes,
+                                      ResidencyPolicy residency,
+                                      ValidationPolicy validation) {
+    supported_host();
+    if (residency!=ResidencyPolicy::LockCoarse &&
+        residency!=ResidencyPolicy::LockAll && residency!=ResidencyPolicy::Pageable)
+        throw std::invalid_argument("invalid HARE residency policy");
+    if (validation!=ValidationPolicy::Structural && validation!=ValidationPolicy::Full)
+        throw std::invalid_argument("invalid HARE validation policy");
+    auto mapping=std::make_unique<ReadOnlyMapping>(path,max_payload_bytes);
+    const auto* p=mapping->data();
+    const auto [spec,n,bytes]=parse_header(p,max_payload_bytes);
+    if (mapping->size()!=static_cast<size_t>(file_size(bytes)))
+        throw std::invalid_argument("HARE snapshot file length mismatch");
+
+    // v2 guarantees both binary32 factor arrays start at aligned offsets.
+    // Supported POSIX/LE IEEE hosts consume these read-only file-backed
+    // arrays directly, with no native struct dump or corpus heap copy.
+    const size_t factors=n*sizeof(float), signs_size=n*(spec.dimension/8);
+    const size_t signs_offset=header_size+2*factors;
+    const size_t residual_offset=signs_offset+signs_size;
+    const auto* norms=p+header_size;
+    const auto* alphas=norms+factors;
+    if (reinterpret_cast<uintptr_t>(norms)%alignof(float) ||
+        reinterpret_cast<uintptr_t>(alphas)%alignof(float))
+        throw std::invalid_argument("unaligned HARE snapshot factor array");
+    const CoarseView coarse{spec.dimension,{p+signs_offset,signs_size},
+        {reinterpret_cast<const float*>(norms),n},
+        {reinterpret_cast<const float*>(alphas),n}};
+    const std::span<const uint8_t> residuals(p+residual_offset,n*residual_width(spec));
+    if (residency==ResidencyPolicy::LockAll)
+        mapping->lock_prefix(mapping->size());
+    else if (residency==ResidencyPolicy::LockCoarse && n)
+        mapping->lock_prefix(residual_offset);
+    check_coarse(coarse);
+    if (validation==ValidationPolicy::Full) {
+        check_checksum(*mapping);
+        check_residuals(residuals,residual_width(spec));
+    }
+    return MemoryIndex(std::make_unique<Impl>(spec,std::move(mapping),coarse,residuals));
 }
 
 std::vector<SearchHit> MemoryIndex::search(std::span<const float> query,
@@ -281,7 +455,9 @@ std::vector<SearchHit> MemoryIndex::search(std::span<const float> query,
     d.codec.quantize_query(query.data(),encoded.data());
     const PreparedQuery prepared(d.spec.dimension,encoded);
     std::vector<float> scores(size());
-    prepared.score(d.coarse,scores,options.policy);
+    const auto coarse=d.coarse_view();
+    const auto residuals=d.residual_view();
+    prepared.score(coarse,scores,options.policy);
     const size_t c=std::min(options.candidates,size()), k=std::min(options.k,c);
     if (!c) return {};
     std::vector<Ranked> ranked;
@@ -294,9 +470,12 @@ std::vector<SearchHit> MemoryIndex::search(std::span<const float> query,
     std::vector<uint8_t> prefix(d.coarse_stride);
     for (auto& entry : ranked) {
         const size_t row=entry.second;
-        d.coarse.copy_prefix(row,prefix);
-        entry.first=d.codec.split_query_distance(encoded.data(),prefix.data(),
-                                                  d.residuals.data()+row*d.residual_stride);
+        coarse.copy_prefix(row,prefix);
+        const auto* suffix=residuals.data()+row*d.residual_stride;
+        // Structural opens never inspect the entire residual region.
+        // Validate the accessed factors immediately before refinement.
+        if (d.mapping) check_residual(suffix);
+        entry.first=d.codec.split_query_distance(encoded.data(),prefix.data(),suffix);
         if (!std::isfinite(entry.first))
             throw std::overflow_error("nonfinite HARE refined score");
     }

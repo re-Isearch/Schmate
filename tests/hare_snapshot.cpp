@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 namespace {
 using namespace hnswlib::hare;
@@ -85,10 +86,10 @@ size_t audit() {
                 } // source embeddings and index are gone before opening
                 require(bytes.size()==72+payload && bytes.substr(0,8)=="HARESNAP",
                         "snapshot size or magic");
-                require(get(bytes,8,4)==1 && get(bytes,12,4)==64 &&
+                require(get(bytes,8,4)==2 && get(bytes,12,4)==64 &&
                         get(bytes,16,4)==d && get(bytes,20,4)==bits &&
                         get(bytes,24,4)==spec.transform_seed && get(bytes,28,4)==1 &&
-                        get(bytes,32,4)==1 && get(bytes,36,4)==1 &&
+                        get(bytes,32,4)==1 && get(bytes,36,4)==2 &&
                         get(bytes,40,8)==n && get(bytes,48,8)==payload &&
                         get(bytes,56,8)==0,"snapshot header contract");
                 require(get(bytes,bytes.size()-8,8)==checksum(bytes),"snapshot checksum contract");
@@ -119,6 +120,11 @@ void invalid() {
     for (size_t cut : {size_t(0),size_t(7),size_t(63),size_t(64),bytes.size()-1})
         bad(bytes.substr(0,cut));
     bad(bytes+"X");
+    {
+        auto v1=bytes;
+        put(v1,8,1,4); put(v1,36,1,4);
+        repair_checksum(v1); bad(v1);
+    }
     // All supported IDs and reserved bytes must be validated, even when
     // the checksum matches. Also reject malformed dimensions and lengths.
     for (size_t off : {size_t(0),size_t(8),size_t(12),size_t(16),size_t(20),
@@ -142,7 +148,7 @@ void invalid() {
         repair_checksum(copy);
         reject([&]{ (void)open(copy,std::numeric_limits<size_t>::max()); });
     }
-    const size_t signs=64, norms=signs+n*d/8, alphas=norms+4*n, residuals=alphas+4*n;
+    const size_t norms=64, alphas=norms+4*n, signs=alphas+4*n, residuals=signs+n*d/8;
     for (size_t off : {signs,norms,alphas,residuals,bytes.size()-1,size_t(24)}) {
         auto copy=bytes;
         copy[off]^=1;
@@ -211,6 +217,145 @@ void disk_reopen() {
     require(std::filesystem::remove(path),"could not remove test snapshot");
     compare(index.search(query,{10,20}),expected); // owns data after file closure/removal
 }
+
+#if defined(__unix__) || defined(__APPLE__)
+void write_file(const std::filesystem::path& path,const std::string& bytes) {
+    std::ofstream out(path,std::ios::binary|std::ios::trunc);
+    out.write(bytes.data(),static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    require(bool(out),"snapshot test file write failed");
+}
+
+size_t mapped_audit() {
+    const TempDir tmp;
+    const auto path=tmp.path/"mapped.hare";
+    std::mt19937 rng(20261228u);
+    size_t comparisons=0;
+    for (size_t d : {size_t(8),size_t(32),size_t(1024),size_t(2048)}) {
+        for (unsigned bits=2;bits<=6;++bits) {
+            for (size_t n : {size_t(0),size_t(1),size_t(15),size_t(16),size_t(17),
+                             size_t(33),size_t(65)}) {
+                const IndexSpec spec{d,bits,20261223u+bits};
+                std::vector<float> q(d), zero(d,0);
+                for (auto& x : q) x=float(int(rng()%2049)-1024)/2048.0f;
+                const std::vector<SearchOptions> opts{{1,1},{5,13},
+                    {3,n+3,ScorePolicy::Relaxed},{5,13,ScorePolicy::Relaxed}};
+                std::vector<std::vector<SearchHit>> expected;
+                size_t limit=0;
+                {
+                    std::vector<float> rows(n*d);
+                    for (auto& x : rows) x=float(int(rng()%2049)-1024)/2048.0f;
+                    if (n>1) std::copy_n(rows.begin(),d,rows.begin()+d);
+                    const MemoryIndex index(spec,rows);
+                    for (size_t i=0;i<opts.size();++i)
+                        expected.push_back(index.search(i==3?zero:q,opts[i]));
+                    limit=index.payload_bytes();
+                    write_file(path,snapshot(index));
+                }
+                auto mapped=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable);
+                require(mapped.is_mapped() && mapped.locked_prefix_bytes()==0 &&
+                        mapped.size()==n && mapped.payload_bytes()==limit &&
+                        mapped.spec().dimension==d && mapped.spec().residual_bits==bits &&
+                        mapped.spec().transform_seed==spec.transform_seed,"mapped metadata");
+                for (size_t i=0;i<opts.size();++i) {
+                    compare(mapped.search(i==3?zero:q,opts[i]),expected[i]);
+                    ++comparisons;
+                }
+                // POSIX unlink leaves the immutable mapped inode alive.
+                require(std::filesystem::remove(path),"mapped unlink failed");
+                compare(mapped.search(q,opts[0]),expected[0]);
+            }
+        }
+    }
+    return comparisons;
+}
+
+void mapped_invalid_and_lifetime() {
+    const TempDir tmp;
+    const auto path=tmp.path/"index.hare";
+    const auto replacement=tmp.path/"replacement.hare";
+    const IndexSpec spec{32,6,42};
+    constexpr size_t n=17,d=32;
+    std::vector<float> rows(n*d,0.25f), q(d,0.5f);
+    const MemoryIndex original(spec,rows);
+    const auto bytes=snapshot(original);
+    const size_t limit=original.payload_bytes();
+    const size_t coarse_end=64+n*(d/8+8);
+    const auto expected=original.search(q,{3,17});
+    auto bad=[&](std::string copy) {
+        write_file(path,copy);
+        reject([&]{ (void)MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable); });
+    };
+    bad(bytes.substr(0,bytes.size()-1));
+    bad(bytes+"X");
+    { auto copy=bytes; put(copy,8,1,4); put(copy,36,1,4); repair_checksum(copy); bad(copy); }
+    { auto copy=bytes; put(copy,64,0x7fc00000u,4); repair_checksum(copy); bad(copy); }
+    write_file(path,bytes);
+    reject([&]{ (void)MemoryIndex::map_snapshot(path,limit-1,ResidencyPolicy::Pageable); });
+    reject([&]{ (void)MemoryIndex::map_snapshot(path,limit,static_cast<ResidencyPolicy>(99)); });
+    reject([&]{ (void)MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable,
+                                                 static_cast<ValidationPolicy>(99)); });
+
+    // Structural admission deliberately does not walk residual pages or
+    // calculate the checksum. Full diagnosis rejects the same file.
+    {
+        auto copy=bytes;
+        copy.back()^=1;
+        write_file(path,copy);
+        auto mapped=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable);
+        compare(mapped.search(q,{3,17}),expected);
+        reject([&]{ (void)snapshot(mapped); }); // cannot bless corrupted source
+        reject([&]{ (void)MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable,
+                                                     ValidationPolicy::Full); });
+    }
+    {
+        auto copy=bytes;
+        put(copy,coarse_end,0x7fc00000u,4); repair_checksum(copy);
+        write_file(path,copy);
+        auto mapped=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable);
+        reject([&]{ (void)mapped.search(q,{3,17}); }); // all rows refined
+        reject([&]{ (void)MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable,
+                                                     ValidationPolicy::Full); });
+    }
+    write_file(path,bytes);
+    {
+        auto mapped=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable,
+                                               ValidationPolicy::Full);
+        require(snapshot(mapped)==bytes,"mapped reserialization changed bytes");
+    }
+    // A strict lock may legitimately be refused by the host. Report it,
+    // never claim residency or silently downgrade in the implementation.
+    for (auto policy : {ResidencyPolicy::LockCoarse,ResidencyPolicy::LockAll}) {
+        try {
+            auto mapped=policy==ResidencyPolicy::LockCoarse
+                ? MemoryIndex::map_snapshot(path,limit)
+                : MemoryIndex::map_snapshot(path,limit,policy);
+            require(mapped.locked_prefix_bytes()==
+                    (policy==ResidencyPolicy::LockCoarse?coarse_end:bytes.size()),
+                    "incorrect lock range");
+            compare(mapped.search(q,{3,17}),expected);
+            std::cout << (policy==ResidencyPolicy::LockCoarse?"LockCoarse":"LockAll")
+                      << ": locked " << mapped.locked_prefix_bytes() << " logical bytes\n";
+        } catch (const std::system_error& e) {
+            if (std::string(e.what()).find("HARE mlock")!=0) throw;
+            std::cout << "HARE explicit lock refusal (host limit): " << e.what() << '\n';
+        }
+    }
+    {
+        auto old=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable);
+        std::fill(rows.begin(),rows.end(),-0.25f);
+        const MemoryIndex newer(spec,rows);
+        const auto next_expected=newer.search(q,{3,17});
+        require(next_expected[0].distance!=expected[0].distance,"replacement test fixture");
+        write_file(replacement,snapshot(newer));
+        // Replace the directory entry, NEVER truncate the mapped inode.
+        std::filesystem::rename(replacement,path);
+        auto next=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable);
+        compare(old.search(q,{3,17}),expected);
+        compare(next.search(q,{3,17}),next_expected);
+    }
+}
+#endif
 } // namespace
 
 int main() {
@@ -218,6 +363,12 @@ int main() {
         const auto n=audit();
         invalid();
         disk_reopen();
+#if defined(__unix__) || defined(__APPLE__)
+        const auto mapped=mapped_audit();
+        mapped_invalid_and_lifetime();
+        std::cout << "HARE mmap: " << mapped
+                  << " exact retrieval round trips; structural/full checks and inode lifetime passed\n";
+#endif
         std::cout << "HARE snapshot: " << n
                   << " exact retrieval round trips; header, checksum, budgets, corruption and disk reopen passed\n";
         return 0;

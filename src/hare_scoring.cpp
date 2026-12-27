@@ -6,6 +6,7 @@
 #include "hnswlib/hare/hare_scan.h"
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -65,8 +66,13 @@ CoarseBatch::CoarseBatch(size_t dim, std::span<const uint8_t> prefixes)
 }
 
 void CoarseBatch::copy_prefix(size_t row, std::span<uint8_t> out) const {
-    const size_t bytes=dim_/8, n=size();
-    if (out.size()!=bytes+16 || alphas_.size()!=n || signs_.size()!=n*bytes)
+    view().copy_prefix(row,out);
+}
+
+void CoarseView::copy_prefix(size_t row, std::span<uint8_t> out) const {
+    const size_t bytes=checked_dimension(dimension)/8, n=size();
+    if (n>std::numeric_limits<size_t>::max()/bytes ||
+        out.size()!=bytes+16 || alphas.size()!=n || signs.size()!=n*bytes)
         throw std::invalid_argument("HARE coarse prefix output shape mismatch");
     if (row>=n) throw std::out_of_range("HARE coarse row out of range");
     std::memcpy(out.data(),&coarse_marker,sizeof(coarse_marker));
@@ -75,12 +81,12 @@ void CoarseBatch::copy_prefix(size_t row, std::span<uint8_t> out) const {
     if (row<full) {
         const size_t start=(row/16)*16*bytes;
         for (size_t g=0;g<bytes;++g)
-            out[8+g]=signs_[start+16*g+row%16];
+            out[8+g]=signs[start+16*g+row%16];
     } else {
-        std::memcpy(out.data()+8,signs_.data()+row*bytes,bytes);
+        std::memcpy(out.data()+8,signs.data()+row*bytes,bytes);
     }
-    std::memcpy(out.data()+8+bytes,&norms_[row],sizeof(float));
-    std::memcpy(out.data()+12+bytes,&alphas_[row],sizeof(float));
+    std::memcpy(out.data()+8+bytes,&norms[row],sizeof(float));
+    std::memcpy(out.data()+12+bytes,&alphas[row],sizeof(float));
 }
 
 PreparedQuery::PreparedQuery(size_t dim, std::span<const uint8_t> query)
@@ -90,18 +96,24 @@ PreparedQuery::PreparedQuery(size_t dim, std::span<const uint8_t> query)
 
 void PreparedQuery::score(const CoarseBatch& batch, std::span<float> out,
                           ScorePolicy policy) const {
+    score(batch.view(),out,policy);
+}
+
+void PreparedQuery::score(CoarseView batch, std::span<float> out,
+                          ScorePolicy policy) const {
     hare_lab::Scan scan;
     switch (policy) {
         case ScorePolicy::Precise: scan=hare_lab::scan_precise; break;
         case ScorePolicy::Relaxed: scan=hare_lab::scan_relaxed; break;
         default: throw std::invalid_argument("invalid HARE scoring policy");
     }
-    if (batch.dimension()!=dim_ || out.size()!=batch.size())
+    if (batch.dimension!=dim_ || out.size()!=batch.size())
         throw std::invalid_argument("HARE score shape mismatch");
     const size_t bytes=dim_/8, n=batch.size();
     // Reject inconsistent state (e.g. a moved-from prepared query).
-    if (lut_.table_bytes()!=bytes*32 || batch.alphas_.size()!=n ||
-        batch.signs_.size()!=n*bytes)
+    if (n>std::numeric_limits<size_t>::max()/bytes ||
+        lut_.table_bytes()!=bytes*32 || batch.alphas.size()!=n ||
+        batch.signs.size()!=n*bytes)
         throw std::invalid_argument("HARE score buffer shape mismatch");
     if (!n) return;
     hare_lab::TableView table;
@@ -109,7 +121,7 @@ void PreparedQuery::score(const CoarseBatch& batch, std::span<float> out,
     table.offset=lut_.offset();
     table.step=lut_.step();
     table.query_norm=norm_;
-    table.packed={batch.signs_.data(),batch.norms_.data(),batch.alphas_.data()};
+    table.packed={batch.signs.data(),batch.norms.data(),batch.alphas.data()};
     // Select the native register lookup when available; the existing entry
     // point handles non-NEON, large dimensions and unpadded tails portably.
     scan(hare_lab::Kernel::QU8T16Neon,nullptr,n,bytes,table,out.data());

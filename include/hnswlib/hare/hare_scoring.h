@@ -11,6 +11,17 @@ namespace hnswlib::hare {
 
 enum class ScorePolicy { Precise, Relaxed };
 
+// Borrowed, immutable T16 view of already validated arrays. Full blocks
+// are group-major; the final incomplete block is vector-major. Factors
+// must be aligned native binary32. Owner must outlive every use.
+struct CoarseView {
+    size_t dimension;
+    std::span<const uint8_t> signs;
+    std::span<const float> norms, alphas;
+    size_t size() const noexcept { return norms.size(); }
+    void copy_prefix(size_t row, std::span<uint8_t> out) const;
+};
+
 // Owns a temporary T16 scan batch, packed once from contiguous RDH2 coarse
 // prefixes in original ID order. No residuals or record markers are retained.
 // The caller must supply records encoded with the same Hadamard rotation
@@ -25,6 +36,7 @@ public:
     CoarseBatch(size_t dim, std::span<const uint8_t> prefixes);
     size_t dimension() const noexcept { return dim_; }
     size_t size() const noexcept { return norms_.size(); }
+    CoarseView view() const noexcept { return {dim_,signs_,norms_,alphas_}; }
     // Recover one original RDH2 prefix for the existing residual estimator.
     // Caller owns scratch of exactly dimension()/8 + 16 bytes.
     void copy_prefix(size_t row, std::span<uint8_t> out) const;
@@ -51,6 +63,9 @@ public:
     // On exception, output is unspecified; do not rank a failed score array.
     // Concurrent calls may share immutable query/batch with separate outputs.
     void score(const CoarseBatch& batch, std::span<float> out,
+               ScorePolicy policy = ScorePolicy::Precise) const;
+    // Same kernel for an already validated borrowed view (including mmap).
+    void score(CoarseView batch, std::span<float> out,
                ScorePolicy policy = ScorePolicy::Precise) const;
 };
 

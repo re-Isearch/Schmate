@@ -1,4 +1,6 @@
-# Experimental HARESNAP v1
+# Experimental HARESNAP v1 (historical)
+
+**Superseded by [HARESNAP-LE v2](HARE-snapshot-v2.md).** The current reader rejects v1; rebuild from source embeddings. This document describes the earlier experiment only.
 
 Phase II standalone immutable snapshot. This is a separate research format, not HIX or the configuration v5 format. The existing HARE codec and retrieval policies are unchanged. No production compatibility or migration promise is made for this experimental version.
 

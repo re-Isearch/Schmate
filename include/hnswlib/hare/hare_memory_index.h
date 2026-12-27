@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <iosfwd>
+#include <filesystem>
 #include <span>
 #include <vector>
 #include "hare_scoring.h"
@@ -15,6 +16,9 @@ struct IndexSpec {
     unsigned residual_bits;
     uint32_t transform_seed;
 };
+
+enum class ResidencyPolicy { LockCoarse, LockAll, Pageable };
+enum class ValidationPolicy { Structural, Full };
 
 struct SearchOptions {
     size_t k;
@@ -28,7 +32,7 @@ struct SearchHit {
 };
 
 // Builds from contiguous row-major FP32 embeddings. Owns only the encoded
-// representation, never the input embeddings. Uses one existing seeded
+// representation or a read-only file mapping, never the input embeddings. Uses one existing seeded
 // Hadamard dense codec for corpus and query encoding; no implicit normalization.
 // Immutable after construction; searches use separate call-local scratch.
 // No graph, external IDs, deletion, model inference or IB integration.
@@ -48,12 +52,24 @@ public:
     // vector capacity, construction temporaries and per-query scratch.
     size_t payload_bytes() const noexcept;
 
-    // Experimental HARESNAP v1. Caller supplies a fresh binary output stream
-    // or a stable seekable binary input at position zero. The load limit is
-    // mandatory and counts encoded payload only, not RSS. No re-encoding.
-    // These functions do not publish, replace, lock or fsync files.
+    // Experimental HARESNAP-LE v2. Caller supplies a fresh binary output
+    // stream or stable seekable input at position zero. The owning reference
+    // loader always verifies the checksum and all numerical factors.
     void save_snapshot(std::ostream& out) const;
     static MemoryIndex load_snapshot(std::istream& in, size_t max_payload_bytes);
+
+    // Normal POSIX open: zero-copy read-only mapping, structural validation,
+    // locked coarse pages. Lock failures throw; pageable is explicit opt-in.
+    // The inode must remain immutable until the last mapping is destroyed.
+    // No implicit migration, file replacement, fsync or source-ID binding.
+    // Budget limits file payload bytes, NOT RSS or lock size.
+    static MemoryIndex map_snapshot(const std::filesystem::path& path,
+                                    size_t max_payload_bytes,
+                                    ResidencyPolicy residency = ResidencyPolicy::LockCoarse,
+                                    ValidationPolicy validation = ValidationPolicy::Structural);
+    bool is_mapped() const noexcept;
+    // Logical prefix successfully passed to mlock; OS rounds to pages.
+    size_t locked_prefix_bytes() const noexcept;
 
     // Require 1 <= k <= candidates. Both counts are capped at corpus size.
     // Return min(k,size()) refined hits ordered by (distance,row).
