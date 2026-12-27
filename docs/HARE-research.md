@@ -897,3 +897,36 @@ caffeinate -i ./hare_coarse_lab --e2e 100000 100 10 200 3 \
 (head -n 1 bench/hare-e2e-20261227.csv; tail -n +2 bench/hare-e2e-20261227.csv | sort -t, -k14,14n)
 ```
 Column 14 is total_ms_mean; column 15 pooled p95; columns 16/17 oracle ceiling and oracle recall. This is the first actual complete-search timing opportunity for the new fully FP32 variants. The earlier approximately 3.806 ms estimate mixed measured components from different paths and is not an end-to-end result. No new latency or recall claims until measured.
+
+
+#### Sub-four millisecond measured complete search (2026-12-27)
+
+Operator supplied all 19 sorted rows of bench/hare-e2e-20261227.csv on the M1 Pro, N100000/Q100/D1024/k10/C200/repeats3. This establishes that the integrated E2E executable completed successfully. These are warm development-prefix search measurements under the E2E protocol above, including query encoding and table preparation, not model inference or corpus encoding. Raw CSV and compiler invocations were not independently inspected. The separate specialization scan-only CSV and smoke test output were not supplied.
+
+| Kernel | Policy | Encode ms | Prep ms | Scan ms | Select ms | Rerank ms | Total mean ms | Pooled p95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| LUT8-F32-D1024-U4 | precise | .002478336667 | .1108197233 | 3.044362923 | .14916567 | .2435940533 | 3.550575717 | 3.682541 |
+| LUT8-F32-D1024-U4 | relaxed | .002632236667 | .1107570867 | 3.04792652 | .1480468333 | .2426900867 | 3.552201127 | 3.637917 |
+| LUT8-F32-D1024-U8 | relaxed | .002490313333 | .1110508233 | 3.07295224 | .1483808167 | .2429347267 | 3.57796547 | 3.688958 |
+| LUT8-F32-D1024-U2 | relaxed | .00247665 | .1114311367 | 3.074065127 | .1495164833 | .24271851 | 3.580361963 | 3.743917 |
+| LUT8-F32-D1024-U16 | relaxed | .00263165 | .1117213633 | 3.08212781 | .1486613833 | .24175112 | 3.587048313 | 3.692667 |
+| LUT8-F32-D1024-U8 | precise | .00248365 | .11076873 | 3.081901513 | .1497149767 | .24359183 | 3.58861196 | 3.669333 |
+| LUT8-F32-D1024-B2 | relaxed | .002473326667 | .1117288967 | 3.113565133 | .1483799767 | .2422511033 | 3.618520787 | 3.707291 |
+| LUT8-F32-D1024-B4 | relaxed | .002477176667 | .1117059933 | 3.130868077 | .1483097233 | .2424527867 | 3.635970013 | 3.709542 |
+| LUT8-F32-D1024-B4 | precise | .002584426667 | .1116787433 | 3.137240153 | .1491779167 | .24328457 | 3.64412639 | 3.741458 |
+| LUT8-F32-D1024-B8 | precise | .002478856667 | .11077809 | 3.15513275 | .1487273767 | .2427349767 | 3.660007787 | 3.72725 |
+| LUT8-F32-D1024-B8 | relaxed | .002568896667 | .1118809967 | 3.153771097 | .1497794233 | .2442830733 | 3.662441547 | 3.7425 |
+| LUT8-F32-U4-rank | precise | .00266337 | .1117958033 | 3.159014047 | .14845471 | .2429219367 | 3.66500013 | 3.7495 |
+| LUT8-F32-U4 | precise | .002714183333 | .11138263 | 3.185525833 | .1484008367 | .2426962867 | 3.690870857 | 3.799 |
+| LUT8-F32-U4 | relaxed | .00257261 | .11039527 | 3.196472503 | .1491230967 | .2426927633 | 3.701409283 | 4.109125 |
+| LUT8-F32-D1024-U16 | precise | .00247469 | .11042862 | 3.21097483 | .14897834 | .24322099 | 3.71623068 | 3.81875 |
+| LUT8-F64-U4 | precise | .002487073333 | .11192026 | 3.96565045 | .1478456867 | .2420495733 | 4.470179583 | 4.594416 |
+| LUT8-F32-D1024-U2 | precise | .002518046667 | .1108915133 | 4.053539853 | .1492454433 | .24261265 | 4.558964427 | 4.666833 |
+| LUT8-F64-U4-checked | precise | .002480543333 | .1113752667 | 4.092649293 | .1488171033 | .24335945 | 4.598896103 | 4.701167 |
+| LUT8-F32-D1024-B2 | precise | .00259059 | .1113538767 | 4.195461657 | .1494490133 | .2436760167 | 4.7026993 | 4.812125 |
+
+All 19 variants report oracle_ceiling .998, oracle_recall_at_k .986, shortlist_overlap 1, refined_overlap 1. Thus on 100 development queries, all reference candidate sets and refined top-10 sets agree, 998/1000 exact top-10 positions are captured and 986/1000 ultimately returned. Two exact neighbors absent from C200 and 12 further missed after refinement/ranking; repeated timing runs do not triple the number of independent queries. No ordered-rank equality across variants, fresh holdout or relevance claim. The .986 result belongs to this 100-query prefix; do not compare it as a precision-induced loss against historical 1000-query acceptance .98940. The independent E2E driver does not run exhaustive residual retrieval, so the 12 additional misses cannot all be attributed uniquely to residual quantization.
+
+15/19 mean below 4 ms and 14/19 pooled p95 below 4 ms. Best mean D1024 FP32 U4 precise 3.550575717 ms, p95 3.682541; relaxed nearly identical mean 3.552201127 and best observed p95 3.637917. Relative to contemporaneous checked FP64 control 4.598896103 ms, precise fixed FP32 U4 reduces mean by 22.79%; relative to unchecked FP64 4.470179583 by 20.57%, and runtime FP32 precise 3.690870857 by 3.80%. Multiple changes in the fixed-size implementation preclude attribution purely to dimension specialization. Precise U2/B2 slow, relaxed versions much faster, illustrating dependency scheduling effects. U8/U16 and vector-major B2/B4/B8 do not beat fixed U4 mean. No statistical claim from small precise/relaxed differences.
+
+Winning scan 3.044362923 ms is about 85.74% of total. Other stages plus timing overhead sum to .506212794 ms. To approach the historical CPU-only FAISS fs6 acceptance mean 2.48799 ms, assuming unchanged other costs, scan budget would be about 1.982 ms (34.9% reduction from current scan). This is only a target budget; prior FAISS measurement and current 100-query E2E measurement are not matched protocols/partitions, not a head-to-head speed claim. Candidate: precise fixed D1024 U4 FP32 as development control, retain relaxed variant and FP64 reference. Keep original codec, payload and frozen studies. Next possible arithmetic-independent research: reduce LUT footprint through sign-complement symmetry or narrower table representations, or reorganize blocks for packed/register lookup, with portable C++ first. No additional code changes in this result-recording commit. Full development and fresh independent validation still needed before promoting a new operating point.
