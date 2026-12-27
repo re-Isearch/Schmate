@@ -58,6 +58,15 @@ public:
     void save_snapshot(std::ostream& out) const;
     static MemoryIndex load_snapshot(std::istream& in, size_t max_payload_bytes);
 
+    // POSIX publication into a trusted, stable directory. Write a new
+    // owner-only sibling, fsync/close, validate, then atomically replace
+    // the pathname. Before rename, failures leave an existing destination
+    // untouched. No in-place edits, directory fsync or multi-writer ordering.
+    // Full validation of the staged file is optional; creation always
+    // writes the checksum. Reserved temporary basename prefix: .hare-publish-
+    void publish_snapshot(const std::filesystem::path& path,
+                          ValidationPolicy validation = ValidationPolicy::Structural) const;
+
     // Normal POSIX open: zero-copy read-only mapping, structural validation,
     // locked coarse pages. Lock failures throw; pageable is explicit opt-in.
     // The inode must remain immutable until the last mapping is destroyed.

@@ -10,6 +10,10 @@
 #include <bit>
 #include <istream>
 #include <ostream>
+#include <streambuf>
+#include <string>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -88,6 +92,74 @@ public:
 #endif
     }
 };
+
+#if defined(__unix__) || defined(__APPLE__)
+// Use the descriptor returned by mkstemp, never reopen a temporary path
+// for writing. The parent directory must be trusted and stable.
+class StagedSnapshot {
+    std::vector<char> name_;
+    int fd_=-1;
+    bool published_=false;
+public:
+    explicit StagedSnapshot(const std::filesystem::path& parent) {
+        const auto pattern=(parent/".hare-publish-XXXXXX").native();
+        name_.assign(pattern.begin(),pattern.end());
+        name_.push_back('\0');
+        fd_=::mkstemp(name_.data());
+        if (fd_<0)
+            throw std::system_error(errno,std::generic_category(),"HARE mkstemp");
+    }
+    StagedSnapshot(const StagedSnapshot&)=delete;
+    StagedSnapshot& operator=(const StagedSnapshot&)=delete;
+    ~StagedSnapshot() {
+        if (fd_>=0) ::close(fd_);
+        if (!published_) ::unlink(name_.data());
+    }
+    int fd() const noexcept { return fd_; }
+    const char* path() const noexcept { return name_.data(); }
+
+    void finish() {
+        int result;
+        do { result=::fsync(fd_); } while (result!=0 && errno==EINTR);
+        if (result!=0)
+            throw std::system_error(errno,std::generic_category(),"HARE snapshot fsync");
+        const int fd=std::exchange(fd_,-1);
+        // Do not retry close after EINTR: on some POSIX hosts the
+        // descriptor is already closed and may have been reassigned.
+        if (::close(fd)!=0)
+            throw std::system_error(errno,std::generic_category(),"HARE snapshot close");
+    }
+    void publish(const std::filesystem::path& destination) {
+        if (::rename(name_.data(),destination.c_str())!=0)
+            throw std::system_error(errno,std::generic_category(),"HARE snapshot rename");
+        // No throwing operation after the commit point.
+        published_=true;
+    }
+};
+
+// Adapt the existing stream serializer to the exclusive staged descriptor.
+// No second corpus buffer, and no compiler- or platform-specific fdstream.
+class DescriptorOutput final : public std::streambuf {
+    int fd_;
+protected:
+    std::streamsize xsputn(const char* p,std::streamsize n) override {
+        std::streamsize done=0;
+        while (done<n) {
+            const size_t count=static_cast<size_t>(
+                std::min(n-done,std::streamsize(1)<<20));
+            const ssize_t result=::write(fd_,p+done,count);
+            if (result<0 && errno==EINTR) continue;
+            if (result<=0)
+                throw std::system_error(result<0?errno:EIO,std::generic_category(),
+                                        "HARE snapshot write");
+            done+=result;
+        }
+        return done;
+    }
+public:
+    explicit DescriptorOutput(int fd) : fd_(fd) {}
+};
+#endif
 
 IndexSpec checked_spec(IndexSpec spec) {
     const size_t d=spec.dimension;
@@ -360,6 +432,48 @@ void MemoryIndex::save_snapshot(std::ostream& out) const {
     std::array<uint8_t,trailer_size> trailer{};
     put_le(trailer.data(),hash.value,trailer.size());
     write_bytes(out,trailer.data(),trailer.size());
+}
+
+void MemoryIndex::publish_snapshot(const std::filesystem::path& path,
+                                   ValidationPolicy validation) const {
+#if defined(__unix__) || defined(__APPLE__)
+    if (validation!=ValidationPolicy::Structural && validation!=ValidationPolicy::Full)
+        throw std::invalid_argument("invalid HARE publication validation policy");
+    const auto basename=path.filename().native();
+    if (basename.empty() || basename=="." || basename==".." ||
+        basename.rfind(".hare-publish-",0)==0 ||
+        path.native().find('\0')!=std::string::npos)
+        throw std::invalid_argument("invalid or reserved HARE destination path");
+    const auto destination=std::filesystem::absolute(path);
+    StagedSnapshot stage(destination.parent_path());
+    if (::fcntl(stage.fd(),F_SETFD,FD_CLOEXEC)==-1)
+        throw std::system_error(errno,std::generic_category(),"HARE staged FD_CLOEXEC");
+    {
+        DescriptorOutput buffer(stage.fd());
+        std::ostream out(&buffer);
+        out.exceptions(std::ios::badbit|std::ios::failbit);
+        save_snapshot(out);
+        out.flush();
+    }
+    stage.finish();
+    {
+        // Structural is the normal creation gate. Full diagnosis may be
+        // requested explicitly; neither path copies the file into a heap
+        // buffer or locks another corpus while old readers are active.
+        const auto staged=map_snapshot(stage.path(),payload_bytes(),
+                                       ResidencyPolicy::Pageable,validation);
+        if (staged.payload_bytes()!=payload_bytes() ||
+            staged.size()!=size() ||
+            staged.spec().dimension!=spec().dimension ||
+            staged.spec().residual_bits!=spec().residual_bits ||
+            staged.spec().transform_seed!=spec().transform_seed)
+            throw std::runtime_error("HARE staged snapshot metadata mismatch");
+    }
+    stage.publish(destination);
+#else
+    (void)path; (void)validation;
+    throw std::runtime_error("HARE publication requires POSIX file operations");
+#endif
 }
 
 MemoryIndex MemoryIndex::load_snapshot(std::istream& in,size_t max_payload_bytes) {

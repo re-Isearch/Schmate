@@ -270,6 +270,84 @@ size_t mapped_audit() {
     return comparisons;
 }
 
+void published_snapshots() {
+    const TempDir tmp;
+    const auto path=tmp.path/"published.hare";
+    const auto damaged=tmp.path/"damaged.hare";
+    const IndexSpec spec{32,6,42};
+    constexpr size_t n=17;
+    std::vector<float> rows(n*spec.dimension,0.25f), q(spec.dimension,0.5f);
+    const MemoryIndex first(spec,rows);
+    const auto first_hits=first.search(q,{3,17});
+    const auto limit=first.payload_bytes();
+    first.publish_snapshot(path);
+    auto old=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable,
+                                        ValidationPolicy::Full);
+    require(snapshot(old)==snapshot(first),"initial publication bytes differ");
+    std::fill(rows.begin(),rows.end(),-0.25f);
+    const MemoryIndex second(spec,rows);
+    const auto second_hits=second.search(q,{3,17});
+    require(second_hits[0].distance!=first_hits[0].distance,"publication fixture");
+
+    auto check_no_stage=[&] {
+        for (const auto& entry : std::filesystem::directory_iterator(tmp.path))
+            require(entry.path().filename().string().rfind(".hare-publish-",0)!=0,
+                    "abandoned HARE staging file");
+    };
+    auto check_current=[&](const std::vector<SearchHit>& expected) {
+        const auto current=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable,
+                                                       ValidationPolicy::Full);
+        compare(current.search(q,{3,17}),expected);
+        check_no_stage();
+    };
+
+    // An invalid source must not replace the currently usable index.
+    auto bytes=snapshot(second);
+    bytes.back()^=1;
+    write_file(damaged,bytes);
+    {
+        const auto corrupt=MemoryIndex::map_snapshot(damaged,limit,ResidencyPolicy::Pageable);
+        reject([&]{ corrupt.publish_snapshot(path); });
+    }
+    check_current(first_hits);
+    reject([&]{ second.publish_snapshot(path,static_cast<ValidationPolicy>(99)); });
+    check_current(first_hits);
+    reject([&]{ second.publish_snapshot(tmp.path/"missing"/"index.hare"); });
+    check_current(first_hits);
+
+    // Force failure at the final rename after a complete staged write.
+    const auto directory=tmp.path/"directory";
+    require(std::filesystem::create_directory(directory),"publication test directory");
+    const auto sentinel=directory/"keep";
+    write_file(sentinel,"unchanged");
+    reject([&]{ second.publish_snapshot(directory); });
+    require(std::filesystem::is_regular_file(sentinel),"rename damaged destination directory");
+    check_current(first_hits);
+
+    // Successful replacement, with old inode still mapped and usable.
+    second.publish_snapshot(path,ValidationPolicy::Full);
+    check_current(second_hits);
+    compare(old.search(q,{3,17}),first_hits);
+    const auto next=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable);
+    require(snapshot(next)==snapshot(second),"replacement publication bytes differ");
+
+    // Even exporting an index back to its own pathname must create a new
+    // inode, not truncate the source mapping.
+    next.publish_snapshot(path);
+    check_current(second_hits);
+    compare(next.search(q,{3,17}),second_hits);
+    compare(old.search(q,{3,17}),first_hits);
+
+    const auto empty_path=tmp.path/"empty.hare";
+    const MemoryIndex empty(spec,{});
+    empty.publish_snapshot(empty_path);
+    const auto reopened=MemoryIndex::map_snapshot(empty_path,0,ResidencyPolicy::Pageable,
+                                                    ValidationPolicy::Full);
+    require(reopened.size()==0 && reopened.search(q,{1,1}).empty(),"empty publication");
+    check_no_stage();
+    std::cout << "HARE publication: create, replace, failure cleanup and old-reader lifetime passed\n";
+}
+
 void mapped_invalid_and_lifetime() {
     const TempDir tmp;
     const auto path=tmp.path/"index.hare";
@@ -366,6 +444,7 @@ int main() {
 #if defined(__unix__) || defined(__APPLE__)
         const auto mapped=mapped_audit();
         mapped_invalid_and_lifetime();
+        published_snapshots();
         std::cout << "HARE mmap: " << mapped
                   << " exact retrieval round trips; structural/full checks and inode lifetime passed\n";
 #endif
