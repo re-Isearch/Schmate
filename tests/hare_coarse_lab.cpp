@@ -10,6 +10,7 @@
 #include <utility>
 #include "hare_lut8_blocks.h"
 #include "hare_omp_simd.h"
+#include "hare_neon_lut4.h"
 
 namespace hare_lab {
 
@@ -20,7 +21,7 @@ enum class Kernel {
     F32HalfSelect, F32HalfXor, S16U4, S16U8, S8U4, S8U8,
     S8B4, S8B8, S8B16, S8T4, S8T8, S8T16, S8T32,
     S8T8N, S8T16N, S8T32N, S16B8, S16T8,
-    S8T16Loop, S8T16LoopN, QU8T16Loop
+    S8T16Loop, S8T16LoopN, QU8T16Loop, QU8T16Neon
 };
 struct TableView {
     const double* f64 = nullptr;
@@ -227,6 +228,9 @@ void HARE_LAB_SCAN(Kernel k, const uint8_t* base, size_t n, size_t bytes,
             return hare_omp::scan<true,true>(t.packed.signs,t.packed.norms,t.packed.alphas,
                         n,bytes,t.u8,t.offset,t.step,t.query_norm,out);
 #ifndef HARE_LAB_OMP
+        case Kernel::QU8T16Neon:
+            return hare_neon::scan(t.packed.signs,t.packed.norms,t.packed.alphas,
+                        n,bytes,t.u8,t.offset,t.step,t.query_norm,out);
 #ifdef HARE_LAB_FAST
         case Kernel::U4Checked:
             throw std::invalid_argument("checked scoring requires the precise policy");
@@ -356,14 +360,15 @@ bool is_s16(Kernel k) {
            k==Kernel::S16B8 || k==Kernel::S16T8;
 }
 bool is_qu8(Kernel k) {
-    return k==Kernel::L4PairU8 || k==Kernel::QU8T16Loop;
+    return k==Kernel::L4PairU8 || k==Kernel::QU8T16Loop || k==Kernel::QU8T16Neon;
 }
 int packed_index(Kernel k) {
     switch (k) {
         case Kernel::S8T4: return 0;
         case Kernel::S8T8: case Kernel::S8T8N: case Kernel::S16T8: return 1;
         case Kernel::S8T16: case Kernel::S8T16N:
-        case Kernel::S8T16Loop: case Kernel::S8T16LoopN: case Kernel::QU8T16Loop: return 2;
+        case Kernel::S8T16Loop: case Kernel::S8T16LoopN:
+        case Kernel::QU8T16Loop: case Kernel::QU8T16Neon: return 2;
         case Kernel::S8T32: case Kernel::S8T32N: return 3;
         default: return -1;
     }
@@ -506,7 +511,7 @@ struct Prepared {
                 v.s8=s8.entries.data(); v.step=s8.step; return {v,ts8};
             case Kernel::L4Single: case Kernel::L4Pair: v.f64=d4.data(); return {v,t4d};
             case Kernel::L4PairF32: v.f32=f4.data(); return {v,t4f};
-            case Kernel::L4PairU8: case Kernel::QU8T16Loop:
+            case Kernel::L4PairU8: case Kernel::QU8T16Loop: case Kernel::QU8T16Neon:
                 v.u8=u4->entries(); v.offset=u4->offset(); v.step=u4->step(); return {v,t4u};
         }
         throw std::logic_error("invalid table request");
@@ -645,6 +650,24 @@ std::vector<Case> omp_cases() {
     throw std::invalid_argument("configure with -DSCHMATE_HARE_OMP_SIMD=ON to enable this experiment");
 #endif
 }
+std::vector<Case> neon_cases() {
+#if HARE_LAB_HAS_NEON
+    return {
+        {"LUT8-F64-U4-checked","precise",Kernel::U4Checked,scan_precise},
+        {"LUT8-F32-D1024-U4","precise",Kernel::F32D1024U4,scan_precise},
+        {"LUT8-S8-U8","relaxed",Kernel::S8U8,scan_relaxed},
+        {"LUT8-S16-U4","relaxed",Kernel::S16U4,scan_relaxed},
+        {"LUT4-QU8-pair","precise",Kernel::L4PairU8,scan_precise},
+        {"LUT4-QU8-pair","relaxed",Kernel::L4PairU8,scan_relaxed},
+        {"LUT4-QU8-T16-loop","precise",Kernel::QU8T16Loop,scan_precise},
+        {"LUT4-QU8-T16-loop","relaxed",Kernel::QU8T16Loop,scan_relaxed},
+        {"LUT4-QU8-T16-NEON","precise",Kernel::QU8T16Neon,scan_precise},
+        {"LUT4-QU8-T16-NEON","relaxed",Kernel::QU8T16Neon,scan_relaxed}
+    };
+#else
+    throw std::invalid_argument("NEON benchmark requires AArch64 Advanced SIMD");
+#endif
+}
 struct Stats {
     std::vector<double> times;
     double prep=0, abs_error=0, squared_error=0, max_error=0;
@@ -695,15 +718,15 @@ uint64_t check_and_hash(const std::vector<float>& scores) {
 }
 
 void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
-         bool smoke=false, bool specialize=false, bool compact=false, bool blocks=false, bool omp=false) {
+         bool smoke=false, bool specialize=false, bool compact=false, bool blocks=false, bool omp=false, bool neon=false) {
     if (!k || k>c || c>d.n || !repeats)
         throw std::invalid_argument("require 1<=k<=C<=N and repeats>=1");
-    const auto variants=omp ? omp_cases() : blocks ? block_cases() : compact ? compact_cases() : specialize ? specialized_cases() : cases();
+    const auto variants=neon ? neon_cases() : omp ? omp_cases() : blocks ? block_cases() : compact ? compact_cases() : specialize ? specialized_cases() : cases();
     std::vector<Stats> stats(variants.size());
     for (auto& s : stats) s.times.reserve(product(d.nq,repeats));
     std::vector<float> reference(d.n), scores(d.n);
     std::vector<float> signed8_reference(blocks?d.n:0), signed16_reference(blocks?d.n:0);
-    std::vector<float> qu8_reference(omp?d.n:0);
+    std::vector<float> qu8_reference((omp || neon)?d.n:0);
     std::vector<Entry> scratch(d.n);
     std::vector<size_t> order(variants.size());
     std::iota(order.begin(),order.end(),0);
@@ -724,7 +747,7 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
             check_and_hash(signed8_reference);
             check_and_hash(signed16_reference);
         }
-        if (omp) {
+        if (omp || neon) {
             scan_precise(Kernel::L4PairU8,d.coarse.data(),d.n,d.dim/8,
                          tables.view(Kernel::L4PairU8).first,qu8_reference.data());
             check_and_hash(qu8_reference);
@@ -799,7 +822,7 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
                         if (std::abs(double(scores[j])-expected)>1e-6*(1+std::abs(double(expected))))
                             throw std::runtime_error("block score differs from matching signed scalar table");
                     }
-                    if (omp && is_qu8(v.kernel)) {
+                    if ((omp || neon) && is_qu8(v.kernel)) {
                         const float expected=qu8_reference[j];
                         if (std::abs(double(scores[j])-expected)>1e-6*(1+std::abs(double(expected))))
                             throw std::runtime_error("packed QU8 differs from row-major QU8 reference");
@@ -930,16 +953,16 @@ struct EndStats {
     std::vector<double> times;
 };
 void run_end_to_end(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
-                    bool smoke=false, bool compact=false, bool blocks=false, bool omp=false) {
+                    bool smoke=false, bool compact=false, bool blocks=false, bool omp=false, bool neon=false) {
     if (!k || k>c || c>d.n || !repeats ||
         d.raw_base.size()!=product(d.n,d.dim) ||
         d.raw_queries.size()!=product(d.nq,d.dim))
         throw std::invalid_argument("end-to-end mode requires normalized oracle vectors");
-    const auto variants=omp ? omp_cases() : blocks ? block_cases() : compact ? compact_cases() : specialized_cases();
+    const auto variants=neon ? neon_cases() : omp ? omp_cases() : blocks ? block_cases() : compact ? compact_cases() : specialized_cases();
     std::vector<EndStats> stats(variants.size());
     std::vector<SearchResult> expected(variants.size());
     std::vector<uint64_t> hashes(variants.size());
-    std::vector<float> scores(d.n);
+    std::vector<float> scores(d.n), qu8_reference(neon?d.n:0);
     std::vector<Entry> scratch(d.n);
     std::vector<std::pair<double,size_t>> oracle_scratch(d.n);
     std::vector<uint8_t> encoded(d.qstride);
@@ -952,12 +975,25 @@ void run_end_to_end(Data& d, size_t k, size_t c, size_t repeats, std::ostream& o
         auto start=Clock::now();
         const auto truth=oracle_top(d,q,k,oracle_scratch);
         oracle_ms+=ms(start);
+        if (neon) {
+            const auto* query=d.queries.data()+q*d.qstride;
+            const hare_probe::CoarseLut4U8 lut(query,d.dim);
+            TableView t; t.u8=lut.entries(); t.step=lut.step(); t.offset=lut.offset();
+            t.query_norm=read_float(query+4);
+            scan_precise(Kernel::L4PairU8,d.coarse.data(),d.n,d.dim/8,t,qu8_reference.data());
+            check_and_hash(qu8_reference);
+        }
         // Oracle and every preflight are outside all reported search timings.
         // Preflight also warms up each policy once for the current query.
         std::shuffle(order.begin(),order.end(),rng);
         for (size_t i : order) {
             expected[i]=search_once(d,q,variants[i],k,c,encoded,scores,scratch,true);
             hashes[i]=check_and_hash(scores);
+            if (neon && is_qu8(variants[i].kernel))
+                for (size_t j=0; j<d.n; ++j)
+                    if (std::abs(double(scores[j])-qu8_reference[j])>
+                            1e-6*(1+std::abs(double(qu8_reference[j]))))
+                        throw std::runtime_error("NEON matrix QU8 differs from row-major QU8 reference");
         }
         for (size_t i=0; i<variants.size(); ++i) {
             auto& s=stats[i];
@@ -1037,11 +1073,15 @@ int main(int argc, char** argv) {
                 run(d,5,12,2,std::cout,true,false,false,true,true);
                 run_end_to_end(d,5,12,2,std::cout,true,false,true,true);
 #endif
+#if HARE_LAB_HAS_NEON
+                run(d,5,12,2,std::cout,true,false,false,true,false,true);
+                run_end_to_end(d,5,12,2,std::cout,true,false,true,false,true);
+#endif
             }
             std::cout << "HARE coarse lab self-test passed\n";
             return 0;
         }
-        bool specialize=false, end_to_end=false, compact=false, blocks=false, omp=false;
+        bool specialize=false, end_to_end=false, compact=false, blocks=false, omp=false, neon=false;
         if (argc>1 && std::string(argv[1])=="--specialize") {
             specialize=true; ++argv; --argc;
         } else if (argc>1 && std::string(argv[1])=="--e2e") {
@@ -1058,12 +1098,19 @@ int main(int argc, char** argv) {
             omp=true; blocks=true; ++argv; --argc;
         } else if (argc>1 && std::string(argv[1])=="--omp-e2e") {
             omp=true; blocks=true; end_to_end=true; ++argv; --argc;
+        } else if (argc>1 && std::string(argv[1])=="--neon") {
+            neon=true; blocks=true; ++argv; --argc;
+        } else if (argc>1 && std::string(argv[1])=="--neon-e2e") {
+            neon=true; blocks=true; end_to_end=true; ++argv; --argc;
         }
+#if !HARE_LAB_HAS_NEON
+        if (neon) throw std::invalid_argument("NEON benchmark requires AArch64 Advanced SIMD");
+#endif
 #ifndef HARE_LAB_HAVE_OMP
         if (omp) throw std::invalid_argument("configure with -DSCHMATE_HARE_OMP_SIMD=ON");
 #endif
         if (argc!=8 && argc!=9)
-            throw std::invalid_argument("usage: hare_coarse_lab [--specialize|--e2e|--compact|--compact-e2e|--blocks|--blocks-e2e|--omp|--omp-e2e] N Q k C repeats base.fvecs query.fvecs [new.csv]");
+            throw std::invalid_argument("usage: hare_coarse_lab [--specialize|--e2e|--compact|--compact-e2e|--blocks|--blocks-e2e|--omp|--omp-e2e|--neon|--neon-e2e] N Q k C repeats base.fvecs query.fvecs [new.csv]");
         const size_t n=positive(argv[1]), nq=positive(argv[2]), k=positive(argv[3]),
                      c=positive(argv[4]), repeats=positive(argv[5]);
         if (n>std::numeric_limits<uint32_t>::max() || k>c || c>n)
@@ -1073,6 +1120,7 @@ int main(int argc, char** argv) {
         std::ifstream base(argv[6],std::ios::binary), queries(argv[7],std::ios::binary);
         if (!base || !queries) throw std::runtime_error("cannot open fvecs");
         const size_t dim=dimension(base);
+        if (neon && dim>1024) throw std::invalid_argument("NEON benchmark requires D<=1024; larger D uses portable fallback");
         if (dimension(queries)!=dim) throw std::invalid_argument("query dimension differs");
         base.seekg(0); queries.seekg(0);
         std::cerr << "Compiler: " << __VERSION__
@@ -1094,13 +1142,13 @@ int main(int argc, char** argv) {
         if (argc==9) {
             std::ofstream out(argv[8]);
             if (!out) throw std::runtime_error("cannot create CSV");
-            if (end_to_end) run_end_to_end(d,k,c,repeats,out,false,compact,blocks,omp);
-            else run(d,k,c,repeats,out,false,specialize,compact,blocks,omp);
+            if (end_to_end) run_end_to_end(d,k,c,repeats,out,false,compact,blocks,omp,neon);
+            else run(d,k,c,repeats,out,false,specialize,compact,blocks,omp,neon);
             out.close();
             if (!out) throw std::runtime_error("CSV close failed");
             std::cerr << "CSV: " << argv[8] << '\n';
-        } else if (end_to_end) run_end_to_end(d,k,c,repeats,std::cout,false,compact,blocks,omp);
-        else run(d,k,c,repeats,std::cout,false,specialize,compact,blocks,omp);
+        } else if (end_to_end) run_end_to_end(d,k,c,repeats,std::cout,false,compact,blocks,omp,neon);
+        else run(d,k,c,repeats,std::cout,false,specialize,compact,blocks,omp,neon);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "hare_coarse_lab: " << e.what() << '\n';
