@@ -1,6 +1,9 @@
 ---
 title: "HARE: Hadamard-Accelerated Residual Estimation for Graph-Free Vector Retrieval"
-author: "Authorship and affiliation to be confirmed"
+author: |-
+  Edward C. Zimmermann  
+  NONMONOTONIC Networks  
+  <edz@nonmonotonic.net>
 date: "27 December 2026 | Preliminary research note, v0.1"
 geometry: "a4paper,margin=20mm"
 fontsize: 10pt
