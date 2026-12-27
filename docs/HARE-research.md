@@ -850,3 +850,22 @@ caffeinate -i ./hare_coarse_lab 100000 100 10 200 3 \
   bench/hare-coarse-lab-fast-20261227.csv
 ```
 Inspect verbose build for exact flags if needed. No new benchmark claims until measured. Preserve the FP64 controls, select finalists by speed and consistency for full development-oracle validation, and hold storage/block experiments separate.
+
+
+#### Full fast-math result (2026-12-27)
+
+Operator supplied the seven fast-policy rows from bench/hare-coarse-lab-fast-20261227.csv (same N100000/Q100/D1024/C200/k10/repeats3). This confirms execution of the expanded lab on the M1 Pro. The remaining 17 rows of that run were not supplied; comparisons below use the preceding 17-case run, not contemporaneous within-run controls.
+
+| Kernel (fast policy) | Prep ms | Scan mean ms | Pooled p95 ms | Shortlist overlap | Refined overlap | MAE | RMSE | Max abs | Score checksum |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| LUT8-F64-U4 | .12056508 | 4.010563067 | 4.147542 | 1 | 1 | 0 | 0 | 0 | 4536837250515131757 |
+| LUT8-F32-U4 | .11412175 | 3.1994532 | 3.333083 | 1 | 1 | 3.39659214e-8 | 6.366685414e-8 | 2.980232239e-7 | 327557122116340085 |
+| LUT8-F32-U4-rank | .11412175 | 3.18806627 | 3.331583 | 1 | 1 | 4.418612123e-8 | 6.01909002e-8 | 2.980232239e-7 | 14887025618644997212 |
+| LUT4-F64-single | .00171376 | 9.196010723 | 9.426834 | 1 | 1 | 0 | 0 | 0 | 4536837250515131757 |
+| LUT4-F64-pair | .00171376 | 5.972171937 | 6.14225 | 1 | 1 | 0 | 0 | 0 | 4536837250515131757 |
+| LUT4-F32-pair | .01112284 | 5.960897907 | 6.136041 | 1 | 1 | 4.117452502e-8 | 7.077653899e-8 | 3.576278687e-7 | 2083056219551932971 |
+| LUT4-QU8-pair | .01215747 | 5.77189597 | 5.9365 | .99435 | 1 | .0005010303092 | .0006299510207 | .003602385521 | 2456972346148908963 |
+
+All seven reported score checksums, errors and overlap metrics match their relaxed-policy counterparts from the preceding run. Matching checksums are evidence of consistent score output, not proof of bitwise identity across every score; 1.0 refined overlap is set agreement versus precise U4 reranking, not exact oracle recall or ordered rank identity. The paired/single FP64 LUT4 arithmetic gains were largely already obtained by reassociation. Relative to the earlier relaxed means the full-fast LUT8 and paired LUT4 cases differ by less than 1%, while single-accumulator LUT4 is 4.9% faster but remains far from competitive. No compelling new gain on the leading U4 kernels; no claim of statistical equivalence or definitive within-run comparison without the other rows. Raw CSV and actual compiler invocation not independently checked.
+
+Decision: retain full fast-math as a research control, not a production requirement. Advance FP32 LUT8-U4 (precise and relaxed) as the current promising portable kernel family; retain FP64 U4 as reference. Normalized rank proxy remains an experimental variant (small and inconsistent timing advantage so far). Further compiler flag tuning is lower priority than specializing fixed dimension and unroll factors and reorganizing execution/data access. A possible next isolated experiment is compile-time byte count (D1024 -> 128 sign bytes), U2/U4/U8/U16, generic fallback, then a group-major multi-vector loop suited to compiler vectorization. No new kernel implementation or production changes in this documentation commit. Full development-oracle validation and new independent holdout are required before promotion. Scan-only ~3.2 ms plus ~.114 ms preparation is not comparable to the prior ~2.49 ms CPU FAISS end-to-end search; beating that result would require a materially faster scan and/or cheaper selection/refinement, not just another compiler flag.
