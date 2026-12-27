@@ -1237,3 +1237,16 @@ caffeinate -i ./hare_coarse_lab --neon-e2e 100000 1000 10 200 3 \
 ```
 
 Record compiler/flags, source revision, data hashes, binary hash, raw CSVs and console logs alongside the hardened study before accepting its results.
+
+
+#### Native audit and full development preflight passed (2026-12-27)
+
+Operator reported the following successful native audit:
+```text
+HARE QU8 audit passed; path=native NEON + large-D fallback; scans=2736; exact scores=72720; packed sign bytes=21222120; packed factors=72720; guards=5472
+```
+All aggregate counts match the adversarial protocol. This confirms the native-plus-fallback audit, not 72720 exclusively native NEON scores. Operator also supplied actual Apple arm64 disassembly excerpts from hare_coarse_relaxed.dir/hare_coarse_lab.cpp.o: TBL at 0x30c/0x314 and 0x563c/0x5644; UADDW/UADDW2 at 0x318-0x324 and 0x5648-0x5654, matching the expected two lookup/four widening-add sequence. Full native disassembly not independently inspected; do not infer entire loop instruction count from grep alone.
+
+Operator reported completion of all 1000 development queries with C200, CSV bench/hare-neon-audit-dev1000-20261227.csv and explicit "NEON E2E: all score buffers validated from poisoned preflight; QU8 checked against independent scalar scores." Under the hardened driver this confirms preflight coverage/finite scores, scalar QU8 comparison within specified tolerance and deterministic repeated score hashes and ordered results, for the completed matrix. Untimed exact FP32 oracle total 89252.5 ms; reference input payload 413696000 bytes, consistent with (100000+1000)*1024*4. Oracle time and diagnostic reference payload are excluded from measured search time and production codec payload respectively.
+
+Sorted CSV data rows (including development recall, mean and pooled p95), separate scan-mode quantization-bound/checksum logs, full self-test output, awkward real-data N runs and reproducibility manifest have not yet been supplied. No claim of full-development latency, recall or independent acceptance yet. No code change. Keep the 100-query 1.389862793 ms result provisional until the full CSV is reviewed.
