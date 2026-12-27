@@ -1171,3 +1171,30 @@ grep -E '[[:space:]](tbl|uaddw)' bench/hare-neon-arm64.txt | head -n 30
 ```
 
 Check score error bounds and matching QU8 checksums from scan mode, oracle recall and final overlap in E2E. Keep all negative results; promote nothing until full development and new independent holdout. Target sub-3 ms complete retrieval, not a claim.
+
+
+#### Native NEON LUT4: sub-millisecond scan, sub-1.4 ms complete retrieval (2026-12-27)
+
+Operator supplied all ten sorted rows of bench/hare-neon-e2e-20261227.csv on M1 Pro, N100000/Q100/D1024/k10/C200/repeats3. Native integrated NEON E2E mode completed. Its guarded CLI excludes non-AArch64/Advanced SIMD and D>1024 fallback runs; at N100000 all T16 blocks are full. The supplied result is from the warm development-prefix experiment, not independent acceptance. Separate native scan CSV, self-test log, native disassembly and compiler invocation were not supplied in this turn; no independent inspection of raw CSV or new instruction-count measurement. The integrated E2E preflight in commit 218e63a checks each QU8 score against precise row-major QU8 before the timed repeats, and repeats check deterministic score hashes and ordered results.
+
+| Kernel | Policy | Encode ms | Prep ms | Scan ms | Select ms | Rerank ms | Total mean ms | Pooled p95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| LUT4-QU8-T16-NEON | relaxed | .002569173333 | .01157039 | .9825579333 | .15240847 | .2406233233 | 1.389862793 | 1.430667 |
+| LUT4-QU8-T16-NEON | precise | .002592083333 | .01159015333 | 1.068130413 | .1525062433 | .2405697267 | 1.47551306 | 1.520667 |
+| LUT8-S8-U8 | relaxed | .002558783333 | .07310343333 | 2.82321862 | .1663568 | .2405391267 | 3.30581888 | 3.421166 |
+| LUT8-S16-U4 | relaxed | .002543756667 | .07376721667 | 2.873235437 | .1616611233 | .2399469167 | 3.351388467 | 3.478958 |
+| LUT8-F32-D1024-U4 | precise | .002575156667 | .1107148733 | 3.02264208 | .16126748 | .24009598 | 3.53752476 | 3.69075 |
+| LUT8-F64-U4-checked | precise | .00259821 | .1144061 | 4.07442627 | .1610571933 | .2403462667 | 4.593067943 | 4.744709 |
+| LUT4-QU8-pair | relaxed | .00255558 | .01160390333 | 5.667837037 | .1532242033 | .2406387467 | 6.07602931 | 6.243875 |
+| LUT4-QU8-T16-loop | relaxed | .002614023333 | .01162527667 | 5.765880293 | .15295002 | .24083584 | 6.174064727 | 6.312916 |
+| LUT4-QU8-T16-loop | precise | .00256443 | .01173082667 | 5.777527897 | .15298181 | .2411662933 | 6.18610345 | 6.348041 |
+| LUT4-QU8-pair | precise | .002549833333 | .01157681 | 5.796203637 | .153039 | .24049182 | 6.204016227 | 6.356958 |
+
+All ten rows: oracle_ceiling .998, oracle_recall_at_k .986, refined_overlap 1.0. All six QU8 rows: shortlist_overlap .99435 (113 missing common-reference positions out of 20000); S8 .9943, S16 .9999, FP32/FP64 1.0. Same refined top-10 sets vs common FP64 control on this query prefix; aggregate equality does not by itself establish equality of ordered ranks or individual coarse score bits across kernels, and repeated queries do not constitute independent quality validation. The QU8 representation is unchanged from the earlier scalar LUT4 experiment, including 4096-byte query table at D1024, common quantization offset and scale. No new quantization or residual change; 920 B/vector original R6 codec payload unchanged. Diagnostic packed views still built outside timing; one T16 view uses 136 B/vector and is not included in that original codec payload. Packing/maintenance costs and actual RSS not measured here.
+
+- Matched same-run relaxed QU8-T16 scalar vs NEON: 5.868x faster scan (5.765880293 -> .9825579333 ms), 4.442x complete retrieval (6.174064727 -> 1.389862793 ms). This is the primary causal comparison: same table precision, layout, arithmetic policy and unchanged residual rerank. The prior OpenMP SIMD experiment had no material speed effect on the matched loop.
+- Relative to same-run relaxed S8-U8 incumbent: 2.379x complete retrieval speedup, 57.96% lower mean latency; checked FP64 reference 3.305x slower. Precise NEON is also below 1.5 ms mean, preserve as the arithmetic-policy control. Relaxed saves .085650267 ms vs precise NEON in this run.
+- Mean scan rate 101.775 million coarse scores/s, reciprocal complete mean 719.495 serial queries/s; neither is measured concurrent QPS. Pooled p95 1.430667 ms, repeats3 over the same 100 queries. Scan now 70.69% of total, remainder .4073048597 ms; selection .15240847 ms and residual reranking .2406233233 ms become material fractions. With 13.6 MB per packed view, nominal packed payload/scan time ~13.84 GB/s, not a measured DRAM bandwidth counter.
+- Historical context only: prior strict CPU FAISS HR,RaBitQfs6 acceptance mean 2.48799 ms; the new HARE development-prefix mean is 44.14% lower numerically, not a matched cross-system performance claim. Different query partitions, timing interfaces, code widths and refinement policies; no fresh FAISS run or independent HARE acceptance. Likewise do not conflate this top-10 experiment with general top-100 retrieval.
+
+The sub-3 ms development target is achieved by a wide margin. Keep the relaxed and precise NEON paths as research candidates, the portable scalar fallback and reference implementations. Next validate the native scan error bounds/checksums and emitted code, expand the development run to Q1000 with a frozen matrix before tuning C or further optimizing, then evaluate a fresh independent holdout with quality and latency gates, keeping prior frozen studies intact. No production promotion, no new kernel changes in this result-recording commit.
