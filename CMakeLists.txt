@@ -13,6 +13,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # =========================
 option(USE_THREADPOOL "Use cached thread pool for parallel_search" OFF)
 option(SCHMATE_BUILD_ENERGY_TESTS "Build focused vector and search regression tests" OFF)
+option(SCHMATE_HARE_OMP_SIMD "Enable isolated HARE OpenMP SIMD research experiment" OFF)
 
 
 # ====================================================================
@@ -193,6 +194,50 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                                -O3 -fno-fast-math -ffp-contract=off -fno-lto)
         set_target_properties(hare_coarse_lab PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
         target_link_libraries(hare_coarse_lab PRIVATE sbert_core Threads::Threads)
+        if(SCHMATE_HARE_OMP_SIMD)
+            # SIMD-only: no OpenMP parallel regions or extra runtime dependency.
+            # Test a real directive, including Apple Clang frontend fallback.
+            include(CheckCXXSourceCompiles)
+            include(CMakePushCheckState)
+            cmake_push_check_state(RESET)
+            set(_hare_simd_source [=[
+                int main() {
+                    int a[16] = {};
+                    #pragma omp simd
+                    for (int i=0; i<16; ++i) a[i]=i;
+                    return a[0];
+                }
+            ]=])
+            set(CMAKE_REQUIRED_FLAGS "-fopenmp-simd -Werror=unknown-pragmas -Werror=ignored-pragmas")
+            check_cxx_source_compiles("${_hare_simd_source}" SCHMATE_HARE_OMP_SIMD_DIRECT)
+            if(SCHMATE_HARE_OMP_SIMD_DIRECT)
+                set(_hare_simd_flags -fopenmp-simd)
+            elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                set(CMAKE_REQUIRED_FLAGS "-Xclang -fopenmp-simd -Werror=unknown-pragmas -Werror=ignored-pragmas")
+                check_cxx_source_compiles("${_hare_simd_source}" SCHMATE_HARE_OMP_SIMD_FRONTEND)
+                if(SCHMATE_HARE_OMP_SIMD_FRONTEND)
+                    set(_hare_simd_flags -Xclang -fopenmp-simd)
+                endif()
+            endif()
+            cmake_pop_check_state()
+            if(NOT _hare_simd_flags)
+                message(FATAL_ERROR "HARE SIMD experiment: compiler rejected OpenMP SIMD-only flags")
+            endif()
+            message(STATUS "HARE OpenMP SIMD flags: ${_hare_simd_flags}")
+            add_library(hare_coarse_omp OBJECT tests/hare_coarse_lab.cpp)
+            target_compile_definitions(hare_coarse_omp PRIVATE HARE_LAB_SCAN=scan_omp_simd HARE_LAB_OMP=1)
+            target_compile_options(hare_coarse_omp PRIVATE
+                -O3 -fno-lto -fno-fast-math -fno-signed-zeros -fno-trapping-math
+                -fassociative-math -ffp-contract=fast ${_hare_simd_flags}
+                -Werror=unknown-pragmas -Werror=ignored-pragmas)
+            set_target_properties(hare_coarse_omp PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                target_compile_options(hare_coarse_omp PRIVATE
+                    -Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize)
+            endif()
+            target_sources(hare_coarse_lab PRIVATE $<TARGET_OBJECTS:hare_coarse_omp>)
+            target_compile_definitions(hare_coarse_lab PRIVATE HARE_LAB_HAVE_OMP=1)
+        endif()
         add_test(NAME hare_coarse_lab_smoke COMMAND hare_coarse_lab --self-test)
     endif()
 
