@@ -1112,3 +1112,28 @@ obj=$(find CMakeFiles/hare_coarse_omp.dir -name 'hare_coarse_lab.cpp.o' -print |
 xcrun llvm-objdump --disassemble --demangle "$obj" > bench/hare-omp-arm64.txt
 ```
 No explicit NEON code, multithreading, or measured M1 latency improvement in this commit.
+
+
+#### OpenMP SIMD measurements: no material benefit in matched loops (2026-12-27)
+
+Operator supplied all 13 sorted rows of bench/hare-omp-e2e-20261227.csv on M1 Pro, N100000/Q100/D1024/k10/C200/repeats3. Integrated E2E run completed with omp-simd rows. Actual compile command, Apple Clang remarks, AST and SIMD-object disassembly not supplied; separate scan CSV and smoke-test output not inspected. A successful build with pragma-warning checks is evidence against an accidental unknown pragma, but timings alone cannot distinguish ignored directives from recognized directives with unchanged code generation.
+
+| Kernel | Policy | Prep ms | Scan ms | Select ms | Rerank ms | Total mean ms | Pooled p95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| LUT8-S8-U8 | relaxed | .07260154667 | 2.81632675 | .1490585033 | .2395203967 | 3.28006724 | 3.389583 |
+| LUT8-S8-T16-loop | omp-simd | .07275846667 | 2.84192624 | .1486675 | .24040915 | 3.30627265 | 3.356875 |
+| LUT8-S8-T16-I16 | relaxed | .07259598667 | 2.841965927 | .1491412867 | .24053764 | 3.306810713 | 3.390375 |
+| LUT8-S8-T16 | relaxed | .07285194 | 2.844521397 | .1493213867 | .2409432 | 3.310206917 | 3.39925 |
+| LUT8-S8-T16-I16-loop | relaxed | .07291707333 | 2.845693483 | .1491780467 | .24042042 | 3.310971273 | 3.41375 |
+| LUT8-S8-T16-loop | relaxed | .07294305667 | 2.84609695 | .1492506933 | .2404602667 | 3.311279557 | 3.41075 |
+| LUT8-S8-T16-I16-loop | omp-simd | .07275335333 | 2.847282353 | .1492656833 | .2404251667 | 3.312248027 | 3.387875 |
+| LUT8-S16-U4 | relaxed | .07317064 | 2.870945563 | .1590344267 | .2393698733 | 3.345231797 | 3.487166 |
+| LUT8-F32-D1024-U4 | precise | .1106143333 | 3.004503007 | .1574863067 | .2389510867 | 3.514292603 | 3.561667 |
+| LUT8-F64-U4-checked | precise | .1105056633 | 4.06188893 | .1574121767 | .2393350333 | 4.57187142 | 4.696416 |
+| LUT4-QU8-pair | relaxed | .01163474667 | 5.65814648 | .1562501867 | .23940486 | 6.068056397 | 6.227875 |
+| LUT4-QU8-T16-loop | relaxed | .01167400667 | 5.77705058 | .1562294367 | .2414030633 | 6.189028013 | 6.353916 |
+| LUT4-QU8-T16-loop | omp-simd | .01170321 | 5.78594306 | .1566043333 | .2412212067 | 6.198145133 | 6.32075 |
+
+All rows: oracle_ceiling .998, oracle_recall_at_k .986, refined_overlap 1.0; S8 shortlist overlap .9943, S16 .9999, FP64/FP32 1.0, QU8 .99435. Equal final top-10 sets vs common FP64 control, not new independent acceptance or ordered-rank equivalence. Mean total latency changes from matched plain loops to omp-simd: S8 INT32 -0.1512%, S8 INT16 +0.0386%, QU8 +0.1473%. These differences do not establish material speed gain. S8-U8 relaxed incumbent remains fastest in this run at 3.28006724 ms (2.81632675 ms scan), compared with 3.320864833 ms in prior block matrix; cross-run change not attributable to OpenMP because the incumbent is the non-OMP object. S8-T16-loop omp-simd has slightly lower pooled p95 than incumbent, but 100 development queries and three repeats are insufficient for a tail-latency superiority claim.
+
+Verify the actual Apple Clang compilation before concluding whether the pragma is recognized: inspect compile_commands.json entry containing HARE_LAB_SCAN=scan_omp_simd for HARE_LAB_OMP=1 and accepted SIMD-only flags; use that exact command with -c and -o output removed, -fsyntax-only -Xclang -ast-dump -Xclang -ast-dump-filter -Xclang hare_omp::scan_impl. OMPSimdDirective confirms frontend recognition, not successful vectorization. Inspect the emitted scoring object for TBL/TBX and vector widening/add instructions in the indexed lookup loops, and compare the matched plain loops. A recognized SIMD directive cannot manufacture a general memory-gather instruction; previous upstream cross-compiler experiment did not discover register lookup. No new code changes, no claim of verified Apple pragma recognition or assembly in this measurement update.
