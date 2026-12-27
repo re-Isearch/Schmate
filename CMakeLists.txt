@@ -160,19 +160,26 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # Isolated research-only arithmetic policies. Do not apply relaxed
     # flags to the encoder, reference, validator, other tests or sbert_core.
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        foreach(profile precise fma relaxed)
+        foreach(profile precise fma relaxed fast)
             add_library(hare_coarse_${profile} OBJECT tests/hare_coarse_lab.cpp)
             target_compile_definitions(hare_coarse_${profile} PRIVATE
                                        HARE_LAB_SCAN=scan_${profile})
             target_compile_options(hare_coarse_${profile} PRIVATE
-                                   -O3 -fno-fast-math -fno-lto)
+                                   -O3 -fno-lto)
+            if(profile STREQUAL "fast")
+                # Compile only, never add -ffast-math to the executable link.
+                target_compile_options(hare_coarse_${profile} PRIVATE -ffast-math)
+                target_compile_definitions(hare_coarse_${profile} PRIVATE HARE_LAB_FAST=1)
+            else()
+                target_compile_options(hare_coarse_${profile} PRIVATE -fno-fast-math)
+            endif()
             set_target_properties(hare_coarse_${profile} PROPERTIES
                                   INTERPROCEDURAL_OPTIMIZATION FALSE)
             if(profile STREQUAL "precise")
                 target_compile_options(hare_coarse_${profile} PRIVATE -ffp-contract=off)
             elseif(profile STREQUAL "fma")
                 target_compile_options(hare_coarse_${profile} PRIVATE -ffp-contract=fast)
-            else()
+            elseif(profile STREQUAL "relaxed")
                 target_compile_options(hare_coarse_${profile} PRIVATE
                     -fno-signed-zeros -fno-trapping-math -fassociative-math -ffp-contract=fast)
             endif()
@@ -180,7 +187,8 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
         add_executable(hare_coarse_lab tests/hare_coarse_lab.cpp
             $<TARGET_OBJECTS:hare_coarse_precise>
             $<TARGET_OBJECTS:hare_coarse_fma>
-            $<TARGET_OBJECTS:hare_coarse_relaxed>)
+            $<TARGET_OBJECTS:hare_coarse_relaxed>
+            $<TARGET_OBJECTS:hare_coarse_fast>)
         target_compile_options(hare_coarse_lab PRIVATE
                                -O3 -fno-fast-math -ffp-contract=off -fno-lto)
         set_target_properties(hare_coarse_lab PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
