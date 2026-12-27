@@ -1198,3 +1198,42 @@ All ten rows: oracle_ceiling .998, oracle_recall_at_k .986, refined_overlap 1.0.
 - Historical context only: prior strict CPU FAISS HR,RaBitQfs6 acceptance mean 2.48799 ms; the new HARE development-prefix mean is 44.14% lower numerically, not a matched cross-system performance claim. Different query partitions, timing interfaces, code widths and refinement policies; no fresh FAISS run or independent HARE acceptance. Likewise do not conflate this top-10 experiment with general top-100 retrieval.
 
 The sub-3 ms development target is achieved by a wide margin. Keep the relaxed and precise NEON paths as research candidates, the portable scalar fallback and reference implementations. Next validate the native scan error bounds/checksums and emitted code, expand the development run to Q1000 with a frozen matrix before tuning C or further optimizing, then evaluate a fresh independent holdout with quality and latency gates, keeping prior frozen studies intact. No production promotion, no new kernel changes in this result-recording commit.
+
+
+#### Adversarial validation after the NEON breakthrough (2026-12-27)
+
+Commits 5b091be and c9ab01c harden validation only. The 1.389862793 ms result is promising, not yet accepted. Keep tests/hare_neon_lut4.h, table representation, T16 layout, arithmetic policies, R6 reranking and production code unchanged.
+
+- New --audit-neon mode (also included in --self-test), precise driver only. Synthetic row-major records with independent uint64 scalar LUT4 sums, binary-exact factors/scale/offset and exact expected float scores. Test N=0..33,63,64,65,257 (all T16 tail lengths, multiple blocks, all byte codes), sign-byte counts 1/4/127/128/129/255/256/257/4096, all-zero/all-255/random/systematic tables, both precise and relaxed dispatches. Native on AArch64 Advanced SIMD through D1024, portable fallback above that and on other targets. The synthetic byte counts need not be real codec dimensions. Check every packed sign byte and both factors against original row-major records; initialize every output to quiet NaN and put distinct guards on both sides; pass null original-record pointer to packed scan. Require every score finite and exactly equal to independent result, and both guards unchanged. Expected aggregate counts per full audit: 2736 calls, 72720 score comparisons, 21222120 packed sign-byte checks, 72720 factor checks, 5472 guard checks. These are aggregate native-plus-fallback counts on ARM, not all native instructions.
+- Poison all score buffers before E2E preflight, outside the measured interval; verify complete finite scores before selection and all timed score hashes and ordered results against the verified preflight. In --neon scan-only mode each query/case now also has an untimed poisoned preflight, and every timed repeat must match its hash. No new poison writes immediately before timed scans; measured interval boundaries and search computations unchanged. Added validation work can affect warm cache state, especially scan-only, so compare hardened cases within the same run. Reference arrays and ordinary scan-mode warmups are also poisoned before dispatched reference/warmup scans.
+- In both NEON modes compute the independent real-data QU8 score for every original row-major record using CoarseLut4U8::distance, not another call to the lab dispatch. Compare against all QU8 variants with existing scaled rounding tolerance. Scan mode additionally retains the signed/unsigned quantization error bounds vs checked FP64 and sampled original codec checks. The independent scalar method intentionally uses the same query table so the comparison isolates execution, not a different quantizer. Neither a score tolerance nor a hash constitutes a proof of all possible inputs.
+- Isolated Linux x86-64 verification: committed audit header 4800 bytes FNV-1a32 fcf3b8e5 verified after fetch; exact extracted pack implementation 1720 bytes FNV-1a32 a6ab2aab with standalone memcpy factor-load helper. GCC14.2 and Clang17 each passed all 72720 exact comparisons under both arithmetic profiles for portable fallback, and separately all 72720 with the scalar model of NEON intrinsics (and large-D fallback), 290880 comparisons aggregate. All byte/factor/guard checks passed. Three deliberate validator faults also rejected by each compiler's harness: reset a written last score to NaN (simulate missing output), clobber the trailing guard, flip a packed sign byte. A local harness-only pair type deduction error was corrected before the successful runs. The scalar intrinsics model is not native ARM execution. Full integrated Mac build, native audit, real-data scan logs, native disassembly and larger study have not yet been verified.
+- Keep original 100-query CSVs and frozen acceptance files intact. First run the native audit and self-test, then hardened scan-only with 100 dev queries, inspect actual Apple arm64 disassembly for TBL and widening adds. Use 10003/49999/99997-vector prefixes with the same 100 development queries and C200 to challenge real-data tail coverage and scaling (prefixes change the exact oracle; compare quality only within each N). Expand to the full 1000-query tuning prefix at N100000 without changing the matrix or C; the 100-query prefix is included, not independent. Only after these checks should we freeze a candidate and define a fresh independent acceptance partition and matched baseline protocol. Do not reuse the previously opened acceptance set as independent evidence. No new measured speedup or quality claim.
+
+From existing build directory:
+```sh
+git pull --ff-only origin experiment/rabitq-extended-20261222
+cmake --build . --target hare_coarse_lab -j 4
+./hare_coarse_lab --audit-neon
+./hare_coarse_lab --self-test
+caffeinate -i ./hare_coarse_lab --neon 100000 100 10 200 3 \
+  ../data/bench/msmarco-100k/base.fvecs \
+  ../data/bench/msmarco-100k/queries.fvecs \
+  bench/hare-neon-audit-scan-20261227.csv
+obj=$(find CMakeFiles/hare_coarse_relaxed.dir -name 'hare_coarse_lab.cpp.o' -print | head -n 1)
+xcrun llvm-objdump --disassemble --demangle "$obj" > bench/hare-neon-audit-arm64.txt
+grep -E '[[:space:]](tbl|uaddw)' bench/hare-neon-audit-arm64.txt | head -n 30
+for n in 10003 49999 99997; do
+  caffeinate -i ./hare_coarse_lab --neon-e2e "$n" 100 10 200 3 \
+    ../data/bench/msmarco-100k/base.fvecs \
+    ../data/bench/msmarco-100k/queries.fvecs \
+    "bench/hare-neon-audit-n${n}-20261227.csv" || break
+done
+caffeinate -i ./hare_coarse_lab --neon-e2e 100000 1000 10 200 3 \
+  ../data/bench/msmarco-100k/base.fvecs \
+  ../data/bench/msmarco-100k/queries.fvecs \
+  bench/hare-neon-audit-dev1000-20261227.csv
+(head -n 1 bench/hare-neon-audit-dev1000-20261227.csv; tail -n +2 bench/hare-neon-audit-dev1000-20261227.csv | sort -t, -k14,14n)
+```
+
+Record compiler/flags, source revision, data hashes, binary hash, raw CSVs and console logs alongside the hardened study before accepting its results.
