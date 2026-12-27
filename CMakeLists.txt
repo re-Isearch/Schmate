@@ -162,7 +162,7 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # flags to the encoder, reference, validator, other tests or sbert_core.
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         foreach(profile precise fma relaxed fast)
-            add_library(hare_coarse_${profile} OBJECT tests/hare_coarse_lab.cpp)
+            add_library(hare_coarse_${profile} OBJECT src/hare_coarse_scan.cpp)
             target_include_directories(hare_coarse_${profile} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
             target_compile_definitions(hare_coarse_${profile} PRIVATE
                                        HARE_LAB_SCAN=scan_${profile})
@@ -186,15 +186,19 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                     -fno-signed-zeros -fno-trapping-math -fassociative-math -ffp-contract=fast)
             endif()
         endforeach()
-        add_executable(hare_coarse_lab tests/hare_coarse_lab.cpp
+        add_library(hare_coarse_kernels STATIC
             $<TARGET_OBJECTS:hare_coarse_precise>
             $<TARGET_OBJECTS:hare_coarse_fma>
             $<TARGET_OBJECTS:hare_coarse_relaxed>
             $<TARGET_OBJECTS:hare_coarse_fast>)
+        target_include_directories(hare_coarse_kernels PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        set_target_properties(hare_coarse_kernels PROPERTIES
+                              LINKER_LANGUAGE CXX INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_executable(hare_coarse_lab tests/hare_coarse_lab.cpp)
         target_compile_options(hare_coarse_lab PRIVATE
                                -O3 -fno-fast-math -ffp-contract=off -fno-lto)
         set_target_properties(hare_coarse_lab PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
-        target_link_libraries(hare_coarse_lab PRIVATE sbert_core Threads::Threads)
+        target_link_libraries(hare_coarse_lab PRIVATE hare_coarse_kernels sbert_core Threads::Threads)
         if(SCHMATE_HARE_OMP_SIMD)
             # SIMD-only: no OpenMP parallel regions or extra runtime dependency.
             # Test a real directive, including Apple Clang frontend fallback.
@@ -230,7 +234,7 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                 message(FATAL_ERROR "HARE SIMD experiment: compiler rejected OpenMP SIMD-only flags")
             endif()
             message(STATUS "HARE OpenMP SIMD flags: ${_hare_simd_flags}")
-            add_library(hare_coarse_omp OBJECT tests/hare_coarse_lab.cpp)
+            add_library(hare_coarse_omp OBJECT src/hare_coarse_scan.cpp)
             target_include_directories(hare_coarse_omp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
             target_compile_definitions(hare_coarse_omp PRIVATE HARE_LAB_SCAN=scan_omp_simd HARE_LAB_OMP=1)
             target_compile_options(hare_coarse_omp PRIVATE
@@ -242,10 +246,17 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                 target_compile_options(hare_coarse_omp PRIVATE
                     -Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize)
             endif()
-            target_sources(hare_coarse_lab PRIVATE $<TARGET_OBJECTS:hare_coarse_omp>)
+            target_sources(hare_coarse_kernels PRIVATE $<TARGET_OBJECTS:hare_coarse_omp>)
             target_compile_definitions(hare_coarse_lab PRIVATE HARE_LAB_HAVE_OMP=1)
         endif()
         add_test(NAME hare_coarse_lab_smoke COMMAND hare_coarse_lab --self-test)
+        # Test the library directly without linking the inference/index stack.
+        add_executable(hare_kernel_library_test tests/hare_kernel_library.cpp)
+        target_link_libraries(hare_kernel_library_test PRIVATE hare_coarse_kernels)
+        target_compile_options(hare_kernel_library_test PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_kernel_library_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_test(NAME hare_kernel_library COMMAND hare_kernel_library_test)
     endif()
 
     # Standalone measured configuration selector; no model/codec dependencies.
