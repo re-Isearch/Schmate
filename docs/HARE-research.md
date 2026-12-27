@@ -1017,3 +1017,46 @@ caffeinate -i ./hare_coarse_lab --blocks-e2e 100000 100 10 200 3 \
 ```
 
 Compare B versus T at the same width and signed LUT precision; T versus T-I16 at the same width and policy; and all against the current row-major U4/U8 controls. A smaller layout or narrower accumulator does not guarantee speedup; compiler-generated gather and register pressure may still dominate. Target sub-3 ms complete retrieval, not a claim.
+
+
+#### Multi-vector block results: incumbent S8-U8 remains fastest (2026-12-27)
+
+Operator supplied all 29 sorted rows of bench/hare-blocks-e2e-20261227.csv on M1 Pro, N100000/Q100/D1024/k10/C200/repeats3. Integrated E2E run completed. Separate scan-lab CSV, smoke-test output, packing time and raw files/compiler invocations not independently inspected. Warm development-prefix measurements, not independent validation.
+
+| Kernel | Policy | Encode ms | Prep ms | Scan ms | Select ms | Rerank ms | Total mean ms | Pooled p95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| LUT8-S8-U8 | relaxed | .00252222 | .07341291333 | 2.850147463 | .1521026667 | .2426395667 | 3.320864833 | 3.392125 |
+| LUT8-S8-U4 | relaxed | .002597633333 | .07328986667 | 2.87110417 | .1517574533 | .2422786267 | 3.341063467 | 3.57325 |
+| LUT8-S8-T16 | relaxed | .00251819 | .07404194 | 2.8850543 | .1527686433 | .2437209433 | 3.358140543 | 3.427042 |
+| LUT8-S8-T8 | relaxed | .00265558 | .07344444667 | 2.886980533 | .15133656 | .2438318033 | 3.358284437 | 3.423167 |
+| LUT8-S8-T16-I16 | relaxed | .002589986667 | .07400102667 | 2.88519443 | .1520995667 | .2445898833 | 3.358510023 | 3.467417 |
+| LUT8-S8-T8-I16 | relaxed | .002686536667 | .07392481 | 2.888658907 | .1516172467 | .2450305233 | 3.361955103 | 3.452375 |
+| LUT8-S8-T16 | precise | .002518356667 | .07373847667 | 2.89415434 | .1520102367 | .2436244667 | 3.366083213 | 3.452417 |
+| LUT8-S8-T16-I16 | precise | .002511393333 | .0735793 | 2.89922846 | .1515054067 | .2436925367 | 3.37055404 | 3.461041 |
+| LUT8-S8-T8 | precise | .002512236667 | .07336637 | 2.89988792 | .15171376 | .2436772233 | 3.37119682 | 3.434291 |
+| LUT8-S8-T4 | precise | .002518876667 | .07354016333 | 2.90216081 | .1515377867 | .2431195933 | 3.372910697 | 3.440584 |
+| LUT8-S8-T8-I16 | precise | .002714436667 | .07415891333 | 2.902741257 | .1522482833 | .2435224167 | 3.375423747 | 3.475167 |
+| LUT8-S8-T4 | relaxed | .00256697 | .07368446333 | 2.903641213 | .15307114 | .2446277633 | 3.377627507 | 3.481167 |
+| LUT8-S8-B16 | relaxed | .00251249 | .07407235333 | 2.912979007 | .15125573 | .2420021933 | 3.382858747 | 3.469958 |
+| LUT8-S16-U4 | relaxed | .002620726667 | .07395592333 | 2.91851627 | .1621141567 | .2422576733 | 3.399676403 | 3.500959 |
+| LUT8-S8-B16 | precise | .00261945 | .0737254 | 2.933298063 | .15249306 | .2427764 | 3.404948353 | 3.505166 |
+| LUT8-S8-B8 | relaxed | .00259208 | .07334638333 | 2.942540423 | .1520297267 | .24259777 | 3.413142787 | 3.480042 |
+| LUT8-S8-B8 | precise | .002514003333 | .07383514333 | 2.954066657 | .15206279 | .2420827867 | 3.424596937 | 3.509584 |
+| LUT8-S8-B4 | relaxed | .002513193333 | .07404637667 | 2.967296103 | .15174154 | .24277503 | 3.438410237 | 3.508708 |
+| LUT8-S8-B4 | precise | .002621933333 | .07379333333 | 2.97334556 | .1510987567 | .2425923433 | 3.443488073 | 3.52525 |
+| LUT8-S16-T8 | relaxed | .002605413333 | .0746343 | 2.99193669 | .1628469433 | .24418873 | 3.476477067 | 3.546334 |
+| LUT8-S16-B8 | relaxed | .00252126 | .07394263333 | 3.00188878 | .1616391533 | .2429803933 | 3.483202507 | 3.548042 |
+| LUT8-S16-T8 | precise | .002609563333 | .07494887333 | 3.00128238 | .16222334 | .2438779033 | 3.485203447 | 3.551458 |
+| LUT8-S16-B8 | precise | .00252038 | .07401392 | 3.020305407 | .1627455467 | .24335196 | 3.50316289 | 3.601416 |
+| LUT8-F32-D1024-U4 | precise | .002690563333 | .1122529267 | 3.059419123 | .16316655 | .24266082 | 3.58042464 | 3.704167 |
+| LUT8-S8-T32 | relaxed | .0027269 | .07390697333 | 3.469840273 | .1527852933 | .2445769367 | 3.943875107 | 4.04625 |
+| LUT8-S8-T32 | precise | .00261792 | .07373694 | 3.480202653 | .15137988 | .24480872 | 3.952780433 | 4.017959 |
+| LUT8-S8-T32-I16 | relaxed | .002696693333 | .07357511667 | 3.584094307 | .15284529 | .2434801233 | 4.056726523 | 4.170208 |
+| LUT8-S8-T32-I16 | precise | .00251041 | .07445696 | 3.592403653 | .1523423167 | .2442851433 | 4.06603696 | 4.188917 |
+| LUT8-F64-U4-checked | precise | .002526363333 | .11354084 | 4.126946403 | .16329208 | .2427897067 | 4.64936247 | 4.800209 |
+
+All 29 rows have oracle_ceiling .998, oracle_recall_at_k .986 and refined_overlap 1.0. All S8 rows have shortlist_overlap .9943, S16 rows .9999, FP32 and FP64 controls 1.0. These aggregates match prior experiment; equal set overlap against the same reference does not by itself prove equal signed shortlists or score arrays between variants. Separate scan-lab checks and checksums needed to confirm corpus-wide score equivalence; the prior standalone kernel tests verified exact synthetic agreement. No independent quality validation.
+
+The incumbent S8-U8 relaxed repeats at 3.320864833 ms (previous 3.32146445), scan 2.850147463 ms (previous 2.847164853). Encouraging agreement of two warm experiments, not statistical proof of general reproducibility. Best transposed T16 relaxed is 1.12% slower end-to-end than incumbent; T8 almost identical; narrow I16 does not improve either. T16 vs B16 relaxed improves total ~0.73%, T8 vs B8 ~1.61%. T32 relaxed is ~18.76% slower than incumbent and T32-I16 relaxed ~22.16% slower. Larger live accumulator sets/register pressure are a hypothesis, not verified by assembly or profiling. On this measured workload reject the new block layouts as speed improvements, retain experiments for cross-platform comparison. No reason to mandate repacking or reduce accumulator width. Keep S8-U8 relaxed speed leader, S16-U4 relaxed quality alternative, FP32 precise and FP64 reference.
+
+The leading scan makes 100000*128=12.8M indexed table accesses/query, about 4.49 billion lookups/s, with 14.4 MB original coarse payload, ~5.05 GB/s nominal coarse-record bytes/scan second (not measured DRAM bandwidth; excludes table loads and other traffic). The remaining ~.47072 ms per query means the sub-3 ms target requires scan <=2.52928 ms, ~11.26% faster. Similar packed results and nominal throughput motivate inspecting emitted Apple arm64 code (dependent sign-byte/table loads, spills, register SIMD, loop scheduling) before more source-level unrolling. An ISA-supported register lookup for a 16-entry nibble table, with a matching scalar portable fallback and accuracy validation, is a different computational strategy from the prior scalar LUT4-QU8 experiment. Consider only after inspecting compiler output; measure rather than assume speedup. No explicit ISA path or production changes in this result-recording commit. Full development and fresh independent quality validation remain pending.
