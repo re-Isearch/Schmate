@@ -959,3 +959,32 @@ caffeinate -i ./hare_coarse_lab --compact-e2e 100000 100 10 200 3 \
 ```
 
 All timings and accuracy are development results only. Compare signed-table accuracy against checked precise FP64 and the new contemporaneous FP32 U4 control. The prior 100-query prefix is not a new independent holdout. Promote only after full development and fresh independent quality validation.
+
+
+#### Compact LUT8 measured results: signed byte tables lead; symmetry folding loses (2026-12-27)
+
+Operator supplied all 15 sorted rows of bench/hare-compact-e2e-20261227.csv on M1 Pro, N100000/Q100/D1024/k10/C200/repeats3. Integrated compact E2E run completed. The separate scan-lab CSV and smoke-test output were not supplied; raw CSV and actual compiler invocations not independently inspected. These are warm complete-search timings on the already observed development prefix, not independent validation.
+
+| Kernel | Policy | Encode ms | Prep ms | Scan ms | Select ms | Rerank ms | Total mean ms | Pooled p95 ms | Shortlist overlap |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| LUT8-S8-U8 | relaxed | .002603883333 | .07311403333 | 2.847164853 | .15639402 | .2421501233 | 3.32146445 | 3.387417 | .9943 |
+| LUT8-S8-U4 | relaxed | .002665313333 | .07338304 | 2.846453583 | .1554829267 | .2435738767 | 3.321595707 | 3.406416 | .9943 |
+| LUT8-S16-U4 | relaxed | .002620006667 | .07435153 | 2.913224563 | .1527048533 | .2418016933 | 3.384895967 | 3.48775 | .9999 |
+| LUT8-S8-U8 | precise | .002574026667 | .07333318667 | 2.967847087 | .1557584733 | .2432012533 | 3.44275126 | 3.540334 | .9943 |
+| LUT8-S8-U4 | precise | .002656096667 | .07357500333 | 3.018903657 | .15629427 | .2436490233 | 3.495115437 | 3.716542 | .9943 |
+| LUT8-F32-D1024-U4 | relaxed | .00257986 | .1112958367 | 3.048158893 | .1496044367 | .2432141567 | 3.555087073 | 3.641625 | 1 |
+| LUT8-S16-U4 | precise | .00255623 | .07358321333 | 3.08363761 | .1519469433 | .2437798967 | 3.55570292 | 3.665375 | .9999 |
+| LUT8-F32-D1024-U4 | precise | .002686356667 | .1116097567 | 3.06397998 | .1504833333 | .2435704433 | 3.572569007 | 3.712459 | 1 |
+| LUT8-S16-U8 | relaxed | .002652766667 | .07387599 | 3.43544556 | .1519695567 | .2423931933 | 3.906526093 | 4.0265 | .9999 |
+| LUT8-S16-U8 | precise | .002598743333 | .07387680667 | 3.577247093 | .1515527733 | .2426051733 | 4.048067207 | 4.135375 | .9999 |
+| LUT8-F64-U4-checked | precise | .002562626667 | .1124794367 | 4.10165294 | .14939985 | .2426620767 | 4.608995127 | 4.710417 | 1 |
+| LUT8-F32-HALF-select-U4 | precise | .00256597 | .05130529333 | 6.3986772 | .1494873467 | .24251306 | 6.844741537 | 7.1295 | 1 |
+| LUT8-F32-HALF-select-U4 | relaxed | .00266362 | .05132223333 | 6.434412623 | .1493591767 | .2428619567 | 6.88080098 | 7.201625 | 1 |
+| LUT8-F32-HALF-xor-U4 | relaxed | .00257984 | .05135001333 | 6.43905416 | .1517390633 | .2425631733 | 6.887479593 | 7.261833 | 1 |
+| LUT8-F32-HALF-xor-U4 | precise | .00264932 | .05150197333 | 6.533968733 | .1512296933 | .2428841767 | 6.982424873 | 7.361208 | 1 |
+
+All 15 rows: oracle_ceiling .998, oracle_recall_at_k .986, refined_overlap 1.0. On 20000 C200 positions, S8 differs from the reference set at 114 positions (99.43% overlap), S16 at two positions (99.99% overlap); no change in observed final top-10 sets or oracle recall on these 100 queries. These are not independent acceptance results or ordered-rank equivalence. Prior 100-query E2E FP32 recall .986 unchanged; no new precision-induced recall loss observed. The compact scan-lab error/bound metrics are not reported by E2E; do not infer them from overlap.
+
+S8-U8 relaxed best observed mean 3.32146445 ms, p95 3.387417; S8-U4 relaxed mean differs by only .000131257 ms and scan mean is marginally lower. Do not rank statistically on this tiny difference. Compared with contemporaneous precise FP32 fixed U4 (3.572569007 ms), S8-U8 relaxed reduces total mean 7.03%, scan mean 7.08%, and table prep mean 34.49%. Compared with contemporaneous relaxed FP32 U4, total reduction 6.57%. Compared with earlier 3.550575717 ms run, reduction 6.45%, cross-run. Compared with checked FP64 in same experiment, total reduction 27.93%. S16-U4 relaxed is only .063431517 ms slower than S8-U8 relaxed with substantially higher shortlist overlap, so retain as a quality hedge. Both S16 U8 variants slower than S16 U4. Half-table FP32 conditional and XOR paths roughly double scan time relative to direct FP32; reject this execution method on observed M1 workload. Extra per-lookup index/sign manipulation dominates the reduced footprint, consistent with results but not isolated by hardware counters. The symmetry identity remains useful in query-table construction. Signed tables preserve direct indexing and 128 lookups/vector; success is not attributable exclusively to cache size.
+
+Development leader S8 LUT8 relaxed U4/U8; S16-U4 relaxed quality alternative; precise FP32 D1024 U4 and checked FP64 controls retained. Table-only quantization, no encoded payload change (R6 920 B/vector). Remaining measured non-scan costs for S8-U8 relaxed .474299597 ms, scan 2.847164853 ms (85.72% of total). To reach 3 ms with unchanged other costs requires scan <=2.5257 ms, about 11.3% lower; to approach prior CPU-only FAISS fs6 acceptance mean 2.48799 ms requires scan ~2.0137 ms, about 29.3% lower. Planning budgets only, not matched FAISS comparisons. Next research should target execution/layout rather than more expensive table folding: evaluate signed-table multi-vector blocks, contiguous sign-byte layouts and portable compiler vectorization; separate code/data layout changes from arithmetic controls. Also consider faster signed-table construction (bound/validation diagnostics outside timed search where appropriate) and selection optimization, but scan dominates. Do not promote until longer development study and new independent holdout. This commit documents results only.
