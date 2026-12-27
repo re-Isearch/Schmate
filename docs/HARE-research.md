@@ -1297,3 +1297,27 @@ The preliminary HARE research note identifies Edward C. Zimmermann, NONMONOTONIC
 #### Preliminary research note v0.2: comparative context (2026-12-27)
 
 [Manuscript revision 1308a44](https://github.com/re-Isearch/Schmate/commit/1308a44e353bec67ab7f5ec184daf182890b872d) adds the complete seven-configuration strict CPU-only Faiss v1.16.1 development table and the current HARE R6 NEON result, plus a short comparison of the earlier frozen acceptance measurements. Same M1 Pro, 100k enriched MS MARCO vectors, D1024, 1000 development queries and exact-neighbor reference; separate runs, different timing interfaces and refinement strategies. The closest observed recall comparison is FastScan6: .98850 recall, 2.88076 ms versus HARE NEON .98800, 1.405024557 ms (51.23% lower observed mean latency, 2.050x ratio, five fewer net oracle top-10 positions out of 10000). FastScan6 retains a smaller nominal code width; FastScan7 is near-width and has higher recall. The paper explicitly distinguishes Faiss serialized index sizes from HARE codec payload and notes the extra diagnostic T16 view. Old acceptance results are labeled as predating NEON, not repurposed as independent evidence. Faiss is a strong contemporary baseline, not a universal SOTA claim. No new measurements or kernel changes; matched native-to-native timing, memory accounting, fresh holdout and full provenance archive remain outstanding. Author, affiliation and opening principle are unchanged.
+
+
+#### Phase I integration checkpoint (2026-12-27)
+
+Maintainer approves the intentional binary HnswConfig v5 compatibility break: v1–v4 configurations are rejected, not silently migrated. Existing binary .hyp files need to be recreated from their intended settings (retain originals and export settings with a compatible old build if needed). This is a configuration-format decision, not a claim that all existing HIX files are compatible or incompatible. Distinguish the sparse RaBitQEx mode (explicit mode 9, RDX1/RXP1, wired into UnifiedIndex) from the dense Hadamard HARE research codec, which is not an active production HIX mode. The latter remains experimental, including the NEON kernel and empirical selector.
+
+At the pre-integration evidence snapshot a890514a548b88bcb49dfa25ff55a0742a10bc5f, the branch was 190 commits ahead of main, zero behind, with 43 changed files; PR #15 was open, draft and reported mergeable. No combined status checks or pull-request Actions runs were returned for that snapshot. These facts are not a regression pass. Retain the full history (merge commit, not squash) and original experiment branch. Research note v0.2 and chronological evidence remain preliminary; independent acceptance, scale studies, native-to-native external comparison and production HARE integration belong to a separate subsequent phase.
+
+Pre-merge gate on the established Mac build environment: check the checked-out revision and working tree, build the full configured project with energy tests and model-independent Q8/PASS tests enabled, run every registered CTest serially and save the complete log. Keep the optional SIMD experiment enabled on the existing supported Mac compiler. Pay particular attention to production persistence/reopen and spec/configuration tests, as well as research audits. The HARE enum-matrix test alone does not establish binary HnswConfig compatibility; verify a v5 save/load round trip and deliberate rejection of older .hyp versions using test fixtures or copies, never the only copy of user data. Preserve any pre-existing frozen experiment binaries and raw measurements; do not rerun fingerprint-locked acceptance studies with rebuilt executables.
+
+From the existing build directory:
+```sh
+git pull --ff-only origin experiment/rabitq-extended-20261222
+git status --short
+git rev-parse HEAD
+cmake -S .. -B . -DSCHMATE_BUILD_ENERGY_TESTS=ON \
+  -DSCHMATE_BUILD_Q8_TESTS=ON -DSCHMATE_HARE_OMP_SIMD=ON
+cmake --build . -j 4
+mkdir -p bench
+ctest --test-dir . -N
+ctest --test-dir . --output-on-failure --output-log bench/hare-phase1-ctest.log
+```
+
+Proceed only after a successful build, complete regression results, and explicit review of any unresolved failures. Archive raw CSVs, logs, flags, binary/data hashes and the exact study revision separately from source history (no large model or embedding payloads in Git). If the gate passes, update PR #15, retain its historical record, merge into main preserving commit ancestry, and tag the milestone (proposed name hare-research-v0.1). Start experiment/hare-phase2 from the merged main. Do not equate this research checkpoint with acceptance of the new NEON kernel on unseen queries, production enablement, or public paper submission. No new code changes, regression results or merge performed in this documentation update.
