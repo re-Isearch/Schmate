@@ -112,8 +112,9 @@ public:
         assert(dim>0);
         // RaBitQ uses an asymmetric query code and a different payload.
         // Construct SpaceRaBitQ through UnifiedIndex, never this legacy space.
-        if (bin_mode_ == OptBinMode::RABITQ)
-            throw std::invalid_argument("RaBitQ requires SpaceRaBitQ, not the legacy residual quantizer");
+        if (bin_mode_ == OptBinMode::RABITQ ||
+            bin_mode_ == OptBinMode::RABITQ_EXTENDED)
+            throw std::invalid_argument("RaBitQ requires a dedicated asymmetric space, not the legacy residual quantizer");
 
 
         switch (storage_type) {

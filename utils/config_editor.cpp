@@ -316,41 +316,47 @@ private:
             std::cout << "Failed to open: " << path << "\n";
             return;
         }
-        
+
+        // Stage the entire patch; never leave a partially imported configuration.
+        HnswConfig staged = cfg;
         std::string line;
-        int count = 0;
-        int errors = 0;
-        
+        size_t count = 0, errors = 0, line_no = 0;
+        auto trim = [](std::string value) {
+            const auto first = value.find_first_not_of(" \t\r");
+            if (first == std::string::npos) return std::string{};
+            return value.substr(first, value.find_last_not_of(" \t\r") - first + 1);
+        };
         while (std::getline(ifs, line)) {
-            // Skip comments and empty lines
-            line.erase(0, line.find_first_not_of(" \t"));
+            ++line_no;
+            line = trim(line);
             if (line.empty() || line[0] == '#') continue;
-            
-            // Parse key = value
-            size_t pos = line.find('=');
-            if (pos == std::string::npos) continue;
-            
-            std::string key = line.substr(0, pos);
-            std::string value = line.substr(pos + 1);
-            
-            // Trim whitespace
-            key.erase(key.find_last_not_of(" \t") + 1);
-            value.erase(0, value.find_first_not_of(" \t"));
-            value.erase(value.find_last_not_of(" \t") + 1);
-            
-            if (cfg.set(key, value)) {
-                count++;
-            } else {
-                errors++;
+            const auto pos = line.find('=');
+            if (pos == std::string::npos || trim(line.substr(0, pos)).empty()) {
+                std::cout << "Malformed setting at line " << line_no << "\n";
+                ++errors;
+                continue;
+            }
+            const auto key = trim(line.substr(0, pos));
+            const auto value = trim(line.substr(pos + 1));
+            if (staged.set(key, value)) ++count;
+            else {
+                std::cout << "Invalid setting at line " << line_no << ": " << key << "\n";
+                ++errors;
             }
         }
-        
-        modified = (count > 0);
-        std::cout << "Imported " << count << " settings";
-        if (errors > 0) {
-            std::cout << " (" << errors << " errors)";
+        if (ifs.bad() || !ifs.eof()) ++errors;
+        if (errors || !staged.validate()) {
+            std::cout << "Import rejected; configuration unchanged.\n";
+            return;
         }
-        std::cout << "\n";
+        if (count) {
+            // SpecificationString's custom assignment omits rescore_; copy it
+            // explicitly when committing the validated configuration.
+            cfg = staged;
+            cfg.specification.rescore_ = staged.specification.rescore_;
+            modified = true;
+        }
+        std::cout << "Imported " << count << " settings\n";
     }
 
     void search_keys(const std::string& pattern) {

@@ -90,15 +90,19 @@ void UnifiedIndex::create_quantized_space() {
             dim_, rabitq_centroid_count_);
         return;
     }
-    if (bin_mode_ == OptBinMode::RABITQ) {
+    if (bin_mode_ == OptBinMode::RABITQ ||
+        bin_mode_ == OptBinMode::RABITQ_EXTENDED) {
         if (quantization_ != QuantMode::BIN1)
-            throw std::invalid_argument("RaBitQ v1 requires BIN1 storage");
+            throw std::invalid_argument("RaBitQ requires BIN1 quantization");
         if (metric_ != Metric::L2 && metric_ != Metric::IP &&
             metric_ != Metric::Cosine)
-            throw std::invalid_argument("RaBitQ v1 supports L2, IP or cosine");
+            throw std::invalid_argument("RaBitQ supports L2, IP or cosine");
         if (metric_ == Metric::Cosine) normalize_ = true;
-        space_ = std::make_unique<SpaceRaBitQ>(
-            dim_, metric_ == Metric::IP || metric_ == Metric::Cosine);
+        const bool ip = metric_ == Metric::IP || metric_ == Metric::Cosine;
+        if (bin_mode_ == OptBinMode::RABITQ_EXTENDED)
+            space_ = std::make_unique<SpaceRaBitQExtended>(dim_, ip);
+        else
+            space_ = std::make_unique<SpaceRaBitQ>(dim_, ip);
         return;
     }
     switch (metric_) {
@@ -1114,6 +1118,8 @@ std::optional<OptBinMode>  string_to_bin_mode(const std::string& s) {
    if (s == "centroid")   return OptBinMode::CENTROID;
    if (s == "rotational") return OptBinMode::ROTATIONAL;
    if (s == "RaBitQ")     return OptBinMode::RABITQ;
+   if (s == "RaBitQ-Extended" || s == "RaBitQEx")
+       return OptBinMode::RABITQ_EXTENDED;
    if (s == "ResidualBin") return OptBinMode::RESIDUAL_BIN;
    if (s == "ResidualBinEx")  return OptBinMode::RESIDUAL_BIN_EXTENDED; 
    LOG_ERROR_S() << "Unknown/unsupported bin_mode: " << s << "\n";
@@ -1129,6 +1135,7 @@ std::string bin_mode_to_string(OptBinMode mode)
       case OptBinMode::CENTROID:        return "centroid";
       case OptBinMode::ROTATIONAL:      return "rotational";
       case OptBinMode::RABITQ:          return "RaBitQ";
+      case OptBinMode::RABITQ_EXTENDED: return "RaBitQEx";
       case OptBinMode::RESIDUAL_BIN_EXTENDED: return "ResidualBinEx";
    case OptBinMode::RESIDUAL_BIN: return "ResidualBin";
    }
@@ -1276,6 +1283,10 @@ bool SpecificationString::parse(const std::string& s) {
         {
           auto result = string_to_bin_mode(tokens[2]);
           if (result) mode_ = *result;
+        }
+        if (mode_ == OptBinMode::RABITQ_EXTENDED) {
+            quantization_ = QuantMode::BIN1;
+            storage_type_ = StorageType::BIN1;
         }
         use_storage_ = false;
     }

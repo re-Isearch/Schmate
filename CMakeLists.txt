@@ -13,6 +13,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # =========================
 option(USE_THREADPOOL "Use cached thread pool for parallel_search" OFF)
 option(SCHMATE_BUILD_ENERGY_TESTS "Build focused vector and search regression tests" OFF)
+option(SCHMATE_HARE_OMP_SIMD "Enable isolated HARE OpenMP SIMD research experiment" OFF)
 
 
 # ====================================================================
@@ -95,7 +96,7 @@ target_link_libraries(sbert_core
 if(SCHMATE_BUILD_ENERGY_TESTS)
     enable_testing()
     find_package(Threads REQUIRED)
-    foreach(test_name vector_energy vector_persistence search_energy ef_search header_layout test_lowbit_pass rotational_quantization rabitq_v1 rabitq_centroid_space rabitq_centroid_hix packed_transfer)
+    foreach(test_name vector_energy vector_persistence search_energy ef_search header_layout test_lowbit_pass rotational_quantization rabitq_v1 rabitq_extended rabitq_dense hare_config rabitq_centroid_space rabitq_centroid_hix packed_transfer)
         add_executable(${test_name}_test tests/${test_name}.cpp)
         target_link_libraries(${test_name}_test PRIVATE sbert_core Threads::Threads)
         add_test(NAME ${test_name} COMMAND ${test_name}_test)
@@ -152,6 +153,103 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # No HNSW graph; report exhaustive FP32-neighbor candidate coverage.
     add_executable(rabitq_centroid_probe tests/rabitq_centroid_probe.cpp)
     target_link_libraries(rabitq_centroid_probe PRIVATE sbert_core Threads::Threads)
+    # Manual graph-free FP32 oracle: base RaBitQ, extended RaBitQ, native Q8.
+    # Empirical quality only; do not gate CTest on expected recall.
+    add_executable(rabitq_extended_probe tests/rabitq_extended_probe.cpp)
+    target_link_libraries(rabitq_extended_probe PRIVATE sbert_core Threads::Threads)
+
+    # Isolated research-only arithmetic policies. Do not apply relaxed
+    # flags to the encoder, reference, validator, other tests or sbert_core.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        foreach(profile precise fma relaxed fast)
+            add_library(hare_coarse_${profile} OBJECT tests/hare_coarse_lab.cpp)
+            target_compile_definitions(hare_coarse_${profile} PRIVATE
+                                       HARE_LAB_SCAN=scan_${profile})
+            target_compile_options(hare_coarse_${profile} PRIVATE
+                                   -O3 -fno-lto)
+            if(profile STREQUAL "fast")
+                # Compile only, never add -ffast-math to the executable link.
+                target_compile_options(hare_coarse_${profile} PRIVATE -ffast-math)
+                target_compile_definitions(hare_coarse_${profile} PRIVATE HARE_LAB_FAST=1)
+            else()
+                target_compile_options(hare_coarse_${profile} PRIVATE -fno-fast-math)
+            endif()
+            set_target_properties(hare_coarse_${profile} PROPERTIES
+                                  INTERPROCEDURAL_OPTIMIZATION FALSE)
+            if(profile STREQUAL "precise")
+                target_compile_options(hare_coarse_${profile} PRIVATE -ffp-contract=off)
+            elseif(profile STREQUAL "fma")
+                target_compile_options(hare_coarse_${profile} PRIVATE -ffp-contract=fast)
+            elseif(profile STREQUAL "relaxed")
+                target_compile_options(hare_coarse_${profile} PRIVATE
+                    -fno-signed-zeros -fno-trapping-math -fassociative-math -ffp-contract=fast)
+            endif()
+        endforeach()
+        add_executable(hare_coarse_lab tests/hare_coarse_lab.cpp
+            $<TARGET_OBJECTS:hare_coarse_precise>
+            $<TARGET_OBJECTS:hare_coarse_fma>
+            $<TARGET_OBJECTS:hare_coarse_relaxed>
+            $<TARGET_OBJECTS:hare_coarse_fast>)
+        target_compile_options(hare_coarse_lab PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_coarse_lab PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        target_link_libraries(hare_coarse_lab PRIVATE sbert_core Threads::Threads)
+        if(SCHMATE_HARE_OMP_SIMD)
+            # SIMD-only: no OpenMP parallel regions or extra runtime dependency.
+            # Test a real directive, including Apple Clang frontend fallback.
+            include(CheckCXXSourceCompiles)
+            include(CMakePushCheckState)
+            cmake_push_check_state(RESET)
+            set(_hare_simd_source [=[
+                int main() {
+                    int a[16] = {};
+                    #pragma omp simd
+                    for (int i=0; i<16; ++i) a[i]=i;
+                    return a[0];
+                }
+            ]=])
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                set(_hare_pragma_warning -Werror=pragmas)
+            else()
+                set(_hare_pragma_warning -Werror=ignored-pragmas)
+            endif()
+            set(CMAKE_REQUIRED_FLAGS "-fopenmp-simd -Werror=unknown-pragmas ${_hare_pragma_warning}")
+            check_cxx_source_compiles("${_hare_simd_source}" SCHMATE_HARE_OMP_SIMD_DIRECT)
+            if(SCHMATE_HARE_OMP_SIMD_DIRECT)
+                set(_hare_simd_flags -fopenmp-simd)
+            elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                set(CMAKE_REQUIRED_FLAGS "-Xclang -fopenmp-simd -Werror=unknown-pragmas -Werror=ignored-pragmas")
+                check_cxx_source_compiles("${_hare_simd_source}" SCHMATE_HARE_OMP_SIMD_FRONTEND)
+                if(SCHMATE_HARE_OMP_SIMD_FRONTEND)
+                    set(_hare_simd_flags -Xclang -fopenmp-simd)
+                endif()
+            endif()
+            cmake_pop_check_state()
+            if(NOT _hare_simd_flags)
+                message(FATAL_ERROR "HARE SIMD experiment: compiler rejected OpenMP SIMD-only flags")
+            endif()
+            message(STATUS "HARE OpenMP SIMD flags: ${_hare_simd_flags}")
+            add_library(hare_coarse_omp OBJECT tests/hare_coarse_lab.cpp)
+            target_compile_definitions(hare_coarse_omp PRIVATE HARE_LAB_SCAN=scan_omp_simd HARE_LAB_OMP=1)
+            target_compile_options(hare_coarse_omp PRIVATE
+                -O3 -fno-lto -fno-fast-math -fno-signed-zeros -fno-trapping-math
+                -fassociative-math -ffp-contract=fast ${_hare_simd_flags}
+                -Werror=unknown-pragmas ${_hare_pragma_warning})
+            set_target_properties(hare_coarse_omp PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                target_compile_options(hare_coarse_omp PRIVATE
+                    -Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize)
+            endif()
+            target_sources(hare_coarse_lab PRIVATE $<TARGET_OBJECTS:hare_coarse_omp>)
+            target_compile_definitions(hare_coarse_lab PRIVATE HARE_LAB_HAVE_OMP=1)
+        endif()
+        add_test(NAME hare_coarse_lab_smoke COMMAND hare_coarse_lab --self-test)
+    endif()
+
+    # Standalone measured configuration selector; no model/codec dependencies.
+    add_executable(hare_tune tools/hare_tune.cpp)
+    target_include_directories(hare_tune PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    add_test(NAME hare_tune_selection COMMAND hare_tune --self-test)
     # Manual two-shard PASS compaction benchmark; excludes model inference.
     # Deliberately not registered with CTest.
     add_executable(packed_merge_bench tests/packed_merge_bench.cpp)
