@@ -811,3 +811,42 @@ caffeinate -i ./hare_coarse_lab 100000 100 10 200 3 \
 cat bench/hare-coarse-lab-20261227.csv
 ```
 The 100-query prefix is development only. No overwrite of existing CSV; use a new path for reruns. If target absent, reconfigure with -DSCHMATE_BUILD_ENERGY_TESTS=ON using existing build options. If need to inspect actual flags, use cmake --build . --target hare_coarse_lab --verbose (a clean rebuild of this target's objects if already up to date). Select only promising arithmetic kernels for repeated longer runs and integration into end-to-end probe. Block-oriented execution, normalized-metric-specific storage changes, graph navigation and production persistence remain separate later experiments. Research objective remains to push performance envelope while retaining application-level retrieval quality, rather than preserve unnecessary intermediate arithmetic precision.
+
+
+#### Arithmetic laboratory first M1 Pro results and full fast-math extension
+
+Operator reports successful completion of the 17-case laboratory on Apple LLVM 17.0.0 (clang-1700.6.4.2), N=100000, Q=100 development prefix, D=1024, C200, k10, three randomized repetitions. 6400 sampled original scalar checks passed; maximum encoded norm deviation 1.19209e-7. Encode time 1363.22 ms, coarse bytes 14400000, residual bytes 77600000. Console results (mean scan and pooled p95 exclude table preparation, selection, rerank and encoding):
+
+| Kernel | Policy | Prep ms | Scan ms | P95 ms | Shortlist overlap | Refined overlap | Coarse MAE | Coarse max abs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| LUT8-F64-U4-checked | precise | .11435082 | 4.118191953 | 4.195667 | 1 | 1 | 0 | 0 |
+| LUT8-F64-U4 | precise | .11435082 | 3.992844583 | 4.069375 | 1 | 1 | 0 | 0 |
+| LUT8-F64-U4 | fma | .11435082 | 3.988119587 | 4.074666 | 1 | 1 | 0 | 0 |
+| LUT8-F64-U4 | relaxed | .11435082 | 3.99294055 | 4.088875 | 1 | 1 | 0 | 0 |
+| LUT8-F32-U4 | precise | .11299954 | 3.206246647 | 3.3115 | 1 | 1 | 4.345335364e-8 | 3.576278687e-7 |
+| LUT8-F32-U4 | fma | .11299954 | 3.201034447 | 3.287 | 1 | 1 | 4.345335364e-8 | 3.576278687e-7 |
+| LUT8-F32-U4 | relaxed | .11299954 | 3.178411807 | 3.254125 | 1 | 1 | 3.39659214e-8 | 2.980232239e-7 |
+| LUT8-F32-U4-rank | precise | .11299954 | 3.174231507 | 3.275958 | 1 | 1 | 4.447437078e-8 | 3.576278687e-7 |
+| LUT8-F32-U4-rank | relaxed | .11299954 | 3.19752278 | 3.562208 | 1 | 1 | 4.418612123e-8 | 2.980232239e-7 |
+| LUT4-F64-single | precise | .00149587 | 22.28521691 | 22.504333 | 1 | 1 | 0 | 0 |
+| LUT4-F64-single | relaxed | .00149587 | 9.673924043 | 9.838042 | 1 | 1 | 0 | 0 |
+| LUT4-F64-pair | precise | .00149587 | 9.623760287 | 9.756791 | 1 | 1 | 0 | 0 |
+| LUT4-F64-pair | relaxed | .00149587 | 5.961055147 | 6.100458 | 1 | 1 | 0 | 0 |
+| LUT4-F32-pair | precise | .01072084 | 9.554070403 | 9.709083 | 1 | 1 | 7.335440516e-8 | 6.556510925e-7 |
+| LUT4-F32-pair | relaxed | .01072084 | 5.93183625 | 6.037542 | 1 | 1 | 4.117452502e-8 | 3.576278687e-7 |
+| LUT4-QU8-pair | precise | .01192041 | 5.91092372 | 6.039167 | .99435 | 1 | .0005010303092 | .003602385521 |
+| LUT4-QU8-pair | relaxed | .01192041 | 5.758149727 | 5.858083 | .99435 | 1 | .0005010303092 | .003602385521 |
+
+Reported FP64 checksums identical across all FP64 cases. Removing per-score finite checks saves .12535 ms (3.04% of checked mean); checks still occur in the precise driver outside timed scans. FP32 U4 precise saves 19.70% versus unchecked precise FP64 U4; reduced table footprint and accumulator precision change together, so do not attribute gains uniquely to arithmetic or cache. Fastest observed mean FP32 rank precise 3.17423 ms (plus .113 ms table preparation), fastest pooled p95 FP32 U4 relaxed 3.254125 ms. Rank shortcut improvement versus precise FP32 L2 only .03202 ms; relaxed rank slower than precise rank; no strong conclusion from small differences. FP64 U4 shows no meaningful gain from FMA/reassociation; FP64 LUT4 single relaxed is 2.30x faster than precise single, paired precise 2.32x faster than single precise, paired relaxed 3.74x faster than single precise. Scheduling and reassociation are important for LUT4; relaxed FP64 pair approaches integer pair performance without changing coarse scores in this run. QU8 shortlist overlap .99435 corresponds to 113 missing reference C200 positions across 20000, but all 17 cases have complete set overlap after residual rerank on the observed 100 queries (1000 top-k positions), not necessarily identical ranking order. No new FP32-oracle recall, acceptance claim, or direct comparison of these scan-only timings to FAISS end-to-end search. Measurements are operator console data, raw CSV and actual compiler invocation not independently inspected.
+
+Operator correctly noted that the three original policies start with -fno-fast-math. Commits 2e87996 and be3569e add the fourth full fast-math policy, 7 new cases (24 total), using a separately compiled -O3 -ffast-math -fno-lto scoring object. Other policies and precise driver remain unchanged. No fast-math at executable link (avoid introducing a fast-math startup object through this experiment); checked kernel entry is rejected in the fast object, and __FAST_MATH__ is required there. All output finite checks, error allowances, repeat hash checks, reference overlaps and residual reranking remain in the precise driver. Full fast-math can assume finite operands and discard signed-zero distinctions and relax evaluation rules; therefore it is only an opt-in experimental scoring policy over validated normalized data, not a production setting. The new build has not yet been compiled or executed on the M1 Pro or elsewhere. Keep original CSV, rerun with a distinct output path:
+```sh
+git pull --ff-only origin experiment/rabitq-extended-20261222
+cmake --build . --target hare_coarse_lab -j 4
+./hare_coarse_lab --self-test
+caffeinate -i ./hare_coarse_lab 100000 100 10 200 3 \
+  ../data/bench/msmarco-100k/base.fvecs \
+  ../data/bench/msmarco-100k/queries.fvecs \
+  bench/hare-coarse-lab-fast-20261227.csv
+```
+Inspect verbose build for exact flags if needed. No new benchmark claims until measured. Preserve the FP64 controls, select finalists by speed and consistency for full development-oracle validation, and hold storage/block experiments separate.
