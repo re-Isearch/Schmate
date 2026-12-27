@@ -1081,3 +1081,34 @@ U8 uses scalar LD(R)B sign loads, address ADD, LDRSB signed table entry loads an
 Negative symmetry-folded FP32 experiment also has an instruction-level explanation: 0xa3c-0xae0 folded XOR body has 42 instructions/4 sign groups (LSR, NEG, EOR, AND, indexed load, sign EOR, FMOV, FADD), compared with 18 instructions/4 groups for the direct FP32 U4 body 0x10e8-0x112c. This is consistent with the previously measured large slowdown; not a counter-based decomposition.
 
 Next narrowly scoped experiment: explicit AArch64 Advanced SIMD register lookup, not handwritten assembly. Reuse the existing CoarseLut4U8 builder (shared query scale and offset, 16 entries per nibble, 32 per sign byte, existing quantization bound) and existing T16 packed sign/factor view. One 16-byte sign load feeds 16 candidate vectors, split low/high nibbles, load two 16-entry table rows, two vqtbl1q_u8 lookups, widen-add into two uint16x8 accumulators (exact through D1024: 256*255=65280<=65535; use periodic widening or uint32/scalar fallback above D1024), reconstruct original QU8 coarse scores, retain scalar tail, verify exact integer sums against portable scalar packed LUT4 and original row-major LUT4 reference and error bound vs FP64. Compare identical QU8 representation across scalar and NEON implementations, with current S8 U8 relaxed, S16 U4 relaxed and precise FP32/checked FP64 controls. At D1024 this reduces 256 indexed scalar lookup loads/vector to 256 register table lookup instructions per *16-vector* full block plus contiguous loads, masks/shifts, widening adds, control and reconstruction; not a claim of 16x speedup. QU8 LUT4 previously had different quantization from S8 LUT8, so check exact oracle recall and overlap separately. Compile-guard ISA path; portable fallback remains first-class. Validate emitted TBL instructions and measured complete search on M1 before considering adoption or portability to AGX Orin. No code change, no fresh performance or quality claim in this documentation commit.
+
+
+#### OpenMP SIMD directive: matched explicit-loop experiment (2026-12-27)
+
+Commits 300e2c8, 8d387d7, bddd861 and dc0fb0a add tests/hare_omp_simd.h, --omp / --omp-e2e and explicit CMake opt-in SCHMATE_HARE_OMP_SIMD=ON (default OFF, under existing SCHMATE_BUILD_ENERGY_TESTS). This isolates single-thread SIMD from OpenMP threading. Existing optional OpenMP::OpenMP_CXX linkage in Schmate is unchanged; the new isolated scoring object itself uses SIMD-only compiler flags, no parallel regions, omp runtime calls, additional runtime linkage or LTO. CMake compiles a directive with unknown/ignored pragma diagnostics, direct -fopenmp-simd first and Clang frontend -Xclang -fopenmp-simd fallback; explicit opt-in fails configuration if neither is supported. GCC uses -Werror=pragmas rather than Clang-specific -Werror=ignored-pragmas. Clang loop-vectorizer remarks enabled on the new object. All other arithmetic flags match relaxed. Existing modes, codec and residual reranking unchanged.
+
+13 cases: checked FP64, precise D1024 FP32 U4, relaxed S8 U8, S16 U4, S8 T16, S8 T16 I16, original row-major LUT4-QU8 pair, and three matched explicit T16 loops (signed LUT8 int32, signed LUT8 int16, unsigned LUT4 uint16 at D1024), each relaxed and omp-simd. The paired source differs only by the conditional directive. Existing T16 view, exact integer accumulation, same query-table builders, scalar partial-block tail, int32 fallback for dimensions above narrow accumulation limits. QU8 preserves original common offset/step and bound, 128 nibble pairs*510<=65535 at D1024. The scan lab checks every signed and QU8 first-repeat score against the matched precise representation plus its bound against checked FP64. E2E now also builds the original QU8 table where required and includes its destruction in total timing. Same warm exact-oracle protocol, no changed CSV columns. Reuse four diagnostic packed views, built outside timing. No independent quality validation.
+
+Standalone validation: exact new header 3062 bytes, FNV-1a32 75931a13, GCC14.2 and Clang17 Linux x86-64, plain/omp-simd objects separately compiled with relaxed arithmetic, linked without OpenMP runtime. Each compiler passed 35154 score comparisons vs independent scalar int64 accumulation and double reconstruction; zero maximum observed absolute error, output guards intact. Tested bytes1/4/127/128/129/255/256/257/4096, N0/1/7/15/16/17/31/32/33/65, random tables and signed/unsigned extrema. No undefined symbols from the SIMD wrapper object. Isolated CMake direct flag tests passed both compilers after fixing GCC's unsupported ignored-pragmas warning; upstream Clang frontend fallback compile also passed. Full integrated Mac build not verified.
+
+Cross-compilation finding: upstream Clang17 -target arm64-apple-macos11 -mcpu=apple-m1, -O3, same relaxed flags, exact new header and small C-linkage wrapper selecting three loops. Used minimal freestanding standard type/conditional aliases because no macOS SDK in Linux container. Generated assembly has identical instructions/directives after stripping comments and normalizing wrapper symbol names (3484 nonempty normalized lines each); zero TBL/TBX in both, 154 LDRB, 88 LDURB, 74 LDRSB static mnemonic occurrences in each full wrapper. Loop vectorizer remarks show scalar group loops rejected by cost model and vectorization of some tail/reconstruction work. No claim that this is the actual Apple Clang build, or that identical cross-compiled instructions establish runtime performance. On M1 verify paired cases and actual disassembly. If no measurable gain, explicit NEON LUT4 register lookup remains justified.
+
+From existing build directory:
+```sh
+git pull --ff-only origin experiment/rabitq-extended-20261222
+cmake -S .. -B . -DSCHMATE_HARE_OMP_SIMD=ON
+cmake --build . --target hare_coarse_lab -j 4
+./hare_coarse_lab --self-test
+caffeinate -i ./hare_coarse_lab --omp 100000 100 10 200 3 \
+  ../data/bench/msmarco-100k/base.fvecs \
+  ../data/bench/msmarco-100k/queries.fvecs \
+  bench/hare-omp-20261227.csv
+caffeinate -i ./hare_coarse_lab --omp-e2e 100000 100 10 200 3 \
+  ../data/bench/msmarco-100k/base.fvecs \
+  ../data/bench/msmarco-100k/queries.fvecs \
+  bench/hare-omp-e2e-20261227.csv
+(head -n 1 bench/hare-omp-e2e-20261227.csv; tail -n +2 bench/hare-omp-e2e-20261227.csv | sort -t, -k14,14n)
+obj=$(find CMakeFiles/hare_coarse_omp.dir -name 'hare_coarse_lab.cpp.o' -print | head -n 1)
+xcrun llvm-objdump --disassemble --demangle "$obj" > bench/hare-omp-arm64.txt
+```
+No explicit NEON code, multithreading, or measured M1 latency improvement in this commit.
