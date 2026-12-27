@@ -156,6 +156,38 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # Empirical quality only; do not gate CTest on expected recall.
     add_executable(rabitq_extended_probe tests/rabitq_extended_probe.cpp)
     target_link_libraries(rabitq_extended_probe PRIVATE sbert_core Threads::Threads)
+
+    # Isolated research-only arithmetic policies. Do not apply relaxed
+    # flags to the encoder, reference, validator, other tests or sbert_core.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        foreach(profile precise fma relaxed)
+            add_library(hare_coarse_${profile} OBJECT tests/hare_coarse_lab.cpp)
+            target_compile_definitions(hare_coarse_${profile} PRIVATE
+                                       HARE_LAB_SCAN=scan_${profile})
+            target_compile_options(hare_coarse_${profile} PRIVATE
+                                   -O3 -fno-fast-math -fno-lto)
+            set_target_properties(hare_coarse_${profile} PROPERTIES
+                                  INTERPROCEDURAL_OPTIMIZATION FALSE)
+            if(profile STREQUAL "precise")
+                target_compile_options(hare_coarse_${profile} PRIVATE -ffp-contract=off)
+            elseif(profile STREQUAL "fma")
+                target_compile_options(hare_coarse_${profile} PRIVATE -ffp-contract=fast)
+            else()
+                target_compile_options(hare_coarse_${profile} PRIVATE
+                    -fno-signed-zeros -fno-trapping-math -fassociative-math -ffp-contract=fast)
+            endif()
+        endforeach()
+        add_executable(hare_coarse_lab tests/hare_coarse_lab.cpp
+            $<TARGET_OBJECTS:hare_coarse_precise>
+            $<TARGET_OBJECTS:hare_coarse_fma>
+            $<TARGET_OBJECTS:hare_coarse_relaxed>)
+        target_compile_options(hare_coarse_lab PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_coarse_lab PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        target_link_libraries(hare_coarse_lab PRIVATE sbert_core Threads::Threads)
+        add_test(NAME hare_coarse_lab_smoke COMMAND hare_coarse_lab --self-test)
+    endif()
+
     # Standalone measured configuration selector; no model/codec dependencies.
     add_executable(hare_tune tools/hare_tune.cpp)
     target_include_directories(hare_tune PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
