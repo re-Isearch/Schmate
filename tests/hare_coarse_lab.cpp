@@ -24,6 +24,7 @@ using Scan = void (*)(Kernel, const uint8_t*, size_t, size_t, TableView, float*)
 void scan_precise(Kernel, const uint8_t*, size_t, size_t, TableView, float*);
 void scan_fma(Kernel, const uint8_t*, size_t, size_t, TableView, float*);
 void scan_relaxed(Kernel, const uint8_t*, size_t, size_t, TableView, float*);
+void scan_fast(Kernel, const uint8_t*, size_t, size_t, TableView, float*);
 
 namespace {
 float read_float(const uint8_t* p) {
@@ -34,6 +35,14 @@ float read_float(const uint8_t* p) {
 } // namespace
 
 #ifdef HARE_LAB_SCAN
+
+// The full fast-math object deliberately assumes finite values. Never expose
+// its nominally checked kernel as a validation path. The precise driver checks
+// every output after timing, and this policy is compiled, not linked, with
+// fast-math so that no fast-math startup object changes the process FP mode.
+#if defined(HARE_LAB_FAST) && !defined(__FAST_MATH__)
+#error The fast policy must be compiled with full fast-math
+#endif
 
 // Internal linkage is intentional: no ODR coalescing of differently
 // compiled template instantiations between arithmetic policies.
@@ -111,7 +120,12 @@ void HARE_LAB_SCAN(Kernel k, const uint8_t* base, size_t n, size_t bytes,
     // One dispatch per complete scan, not per vector.
 #define HARE_CASE(K) case Kernel::K: return scan_impl<Kernel::K>(base,n,bytes,t,out)
     switch (k) {
+#ifdef HARE_LAB_FAST
+        case Kernel::U4Checked:
+            throw std::invalid_argument("checked scoring requires the precise policy");
+#else
         HARE_CASE(U4Checked);
+#endif
         HARE_CASE(U4);
         HARE_CASE(U4F32);
         HARE_CASE(U4F32Rank);
@@ -302,19 +316,26 @@ std::vector<Case> cases() {
         {"LUT8-F64-U4","precise",Kernel::U4,scan_precise},
         {"LUT8-F64-U4","fma",Kernel::U4,scan_fma},
         {"LUT8-F64-U4","relaxed",Kernel::U4,scan_relaxed},
+        {"LUT8-F64-U4","fast",Kernel::U4,scan_fast},
         {"LUT8-F32-U4","precise",Kernel::U4F32,scan_precise},
         {"LUT8-F32-U4","fma",Kernel::U4F32,scan_fma},
         {"LUT8-F32-U4","relaxed",Kernel::U4F32,scan_relaxed},
+        {"LUT8-F32-U4","fast",Kernel::U4F32,scan_fast},
         {"LUT8-F32-U4-rank","precise",Kernel::U4F32Rank,scan_precise},
         {"LUT8-F32-U4-rank","relaxed",Kernel::U4F32Rank,scan_relaxed},
+        {"LUT8-F32-U4-rank","fast",Kernel::U4F32Rank,scan_fast},
         {"LUT4-F64-single","precise",Kernel::L4Single,scan_precise},
         {"LUT4-F64-single","relaxed",Kernel::L4Single,scan_relaxed},
+        {"LUT4-F64-single","fast",Kernel::L4Single,scan_fast},
         {"LUT4-F64-pair","precise",Kernel::L4Pair,scan_precise},
         {"LUT4-F64-pair","relaxed",Kernel::L4Pair,scan_relaxed},
+        {"LUT4-F64-pair","fast",Kernel::L4Pair,scan_fast},
         {"LUT4-F32-pair","precise",Kernel::L4PairF32,scan_precise},
         {"LUT4-F32-pair","relaxed",Kernel::L4PairF32,scan_relaxed},
+        {"LUT4-F32-pair","fast",Kernel::L4PairF32,scan_fast},
         {"LUT4-QU8-pair","precise",Kernel::L4PairU8,scan_precise},
-        {"LUT4-QU8-pair","relaxed",Kernel::L4PairU8,scan_relaxed}
+        {"LUT4-QU8-pair","relaxed",Kernel::L4PairU8,scan_relaxed},
+        {"LUT4-QU8-pair","fast",Kernel::L4PairU8,scan_fast}
     };
 }
 struct Stats {
@@ -501,6 +522,7 @@ int main(int argc, char** argv) {
                   << "; precise=-O3 -fno-fast-math -ffp-contract=off"
                      "; fma=precise except -ffp-contract=fast"
                      "; relaxed=fma + -fno-signed-zeros -fno-trapping-math -fassociative-math"
+                     "; fast=-O3 -ffast-math (scoring object only)"
                      "; no LTO on lab objects\n";
         std::cerr << "HARE R6 native split, N=" << n << " Q=" << nq << " D=" << dim
                   << " C=" << c << " k=" << k << " repeats=" << repeats
