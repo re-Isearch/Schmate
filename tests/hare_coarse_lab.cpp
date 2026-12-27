@@ -620,6 +620,164 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
               << "Scan-only: float output array; preparation separate, no shortlist/rerank/encoding time.\n";
     if (!out) throw std::runtime_error("lab output failed");
 }
+// Separate end-to-end search measurement, with an independent FP32
+// corpus oracle outside the timed interval. No full residual corpus scan.
+// Query embeddings are normalized before timing, as in the original probe.
+struct SearchResult {
+    std::vector<size_t> candidates, final;
+    double encode_ms=0, prep_ms=0, scan_ms=0, select_ms=0, fine_ms=0, total_ms=0;
+};
+double elapsed(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double,std::milli>(b-a).count();
+}
+std::vector<size_t> oracle_top(Data& d, size_t q, size_t k,
+                              std::vector<std::pair<double,size_t>>& work) {
+    const float* query=d.raw_queries.data()+q*d.dim;
+    for (size_t i=0; i<d.n; ++i) {
+        const float* x=d.raw_base.data()+i*d.dim;
+        double squared=0.0;
+        for (size_t j=0; j<d.dim; ++j) {
+            const double delta=double(query[j])-x[j];
+            squared+=delta*delta;
+        }
+        work[i]={squared,i};
+    }
+    std::partial_sort(work.begin(),work.begin()+k,work.end());
+    std::vector<size_t> ids(k);
+    for (size_t i=0; i<k; ++i) ids[i]=work[i].second;
+    return ids;
+}
+SearchResult search_once(Data& d, size_t q, const Case& v, size_t k, size_t c,
+                          std::vector<uint8_t>& encoded, std::vector<float>& scores,
+                          std::vector<Entry>& scratch, bool preflight) {
+    SearchResult result;
+    TableView table;
+    std::vector<double> f64;
+    std::vector<float> f32;
+    const auto t0=Clock::now();
+    d.codec.quantize_query(d.raw_queries.data()+q*d.dim,encoded.data());
+    const auto t1=Clock::now();
+    table.query_norm=read_float(encoded.data()+4);
+    if (v.kernel==Kernel::U4Checked || v.kernel==Kernel::U4) {
+        f64=prepare_lut<double>(encoded.data(),d.dim,8);
+        table.f64=f64.data();
+    } else {
+        f32=prepare_lut<float>(encoded.data(),d.dim,8);
+        table.f32=f32.data();
+    }
+    const auto t2=Clock::now();
+    v.scan(v.kernel,d.coarse.data(),d.n,d.dim/8,table,scores.data());
+    const auto t3=Clock::now();
+    // Before any timed repetition, validate this exact deterministic query
+    // and kernel, including the complete score array before sorting.
+    if (preflight) {
+        if (std::memcmp(encoded.data(),d.queries.data()+q*d.qstride,d.qstride)!=0)
+            throw std::runtime_error("query re-encoding changed bytes");
+        check_and_hash(scores);
+    }
+    result.candidates=top(scores,c,scratch);
+    const auto t4=Clock::now();
+    result.final=refine(d,encoded.data(),result.candidates,k);
+    const auto t5=Clock::now();
+    // Include destruction of query-local table storage in total.
+    std::vector<double>().swap(f64);
+    std::vector<float>().swap(f32);
+    result.encode_ms=elapsed(t0,t1);
+    result.prep_ms=elapsed(t1,t2);
+    result.scan_ms=elapsed(t2,t3);
+    result.select_ms=elapsed(t3,t4);
+    result.fine_ms=elapsed(t4,t5);
+    result.total_ms=ms(t0);
+    return result;
+}
+struct EndStats {
+    double encode=0, prep=0, scan=0, select=0, fine=0, total=0;
+    size_t ceiling=0, recall=0, coarse_overlap=0, refined_overlap=0;
+    std::vector<double> times;
+};
+void run_end_to_end(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
+                    bool smoke=false) {
+    if (!k || k>c || c>d.n || !repeats ||
+        d.raw_base.size()!=product(d.n,d.dim) ||
+        d.raw_queries.size()!=product(d.nq,d.dim))
+        throw std::invalid_argument("end-to-end mode requires normalized oracle vectors");
+    const auto variants=specialized_cases();
+    std::vector<EndStats> stats(variants.size());
+    std::vector<SearchResult> expected(variants.size());
+    std::vector<uint64_t> hashes(variants.size());
+    std::vector<float> scores(d.n);
+    std::vector<Entry> scratch(d.n);
+    std::vector<std::pair<double,size_t>> oracle_scratch(d.n);
+    std::vector<uint8_t> encoded(d.qstride);
+    std::vector<size_t> order(variants.size());
+    std::iota(order.begin(),order.end(),0);
+    for (auto& s : stats) s.times.reserve(product(d.nq,repeats));
+    std::mt19937 rng(20261227u);
+    double oracle_ms=0;
+    for (size_t q=0; q<d.nq; ++q) {
+        auto start=Clock::now();
+        const auto truth=oracle_top(d,q,k,oracle_scratch);
+        oracle_ms+=ms(start);
+        // Oracle and every preflight are outside all reported search timings.
+        // Preflight also warms up each policy once for the current query.
+        std::shuffle(order.begin(),order.end(),rng);
+        for (size_t i : order) {
+            expected[i]=search_once(d,q,variants[i],k,c,encoded,scores,scratch,true);
+            hashes[i]=check_and_hash(scores);
+        }
+        for (size_t i=0; i<variants.size(); ++i) {
+            auto& s=stats[i];
+            s.ceiling+=overlap(expected[i].candidates,truth);
+            s.recall+=overlap(expected[i].final,truth);
+            s.coarse_overlap+=overlap(expected[i].candidates,expected[0].candidates);
+            s.refined_overlap+=overlap(expected[i].final,expected[0].final);
+        }
+        for (size_t rep=0; rep<repeats; ++rep) {
+            std::shuffle(order.begin(),order.end(),rng);
+            for (size_t i : order) {
+                const auto result=search_once(d,q,variants[i],k,c,encoded,scores,scratch,false);
+                // Result consumption and full finite checks remain outside
+                // the measured search interval. Verify every repetition.
+                if (check_and_hash(scores)!=hashes[i] ||
+                    result.candidates!=expected[i].candidates ||
+                    result.final!=expected[i].final)
+                    throw std::runtime_error("end-to-end result changed after preflight");
+                auto& s=stats[i];
+                s.encode+=result.encode_ms;
+                s.prep+=result.prep_ms;
+                s.scan+=result.scan_ms;
+                s.select+=result.select_ms;
+                s.fine+=result.fine_ms;
+                s.total+=result.total_ms;
+                s.times.push_back(result.total_ms);
+            }
+        }
+        if (!smoke && ((q+1)%10==0 || q+1==d.nq))
+            std::cerr << "end-to-end queries " << q+1 << "/" << d.nq << '\n';
+    }
+    const double samples=double(d.nq)*repeats;
+    const double positions=double(k)*d.nq;
+    out << "kernel,policy,N,Q,D,k,C,repeats,query_encode_ms_mean,prep_ms_mean,"
+           "scan_ms_mean,select_ms_mean,rerank_ms_mean,total_ms_mean,total_p95_pooled_ms,"
+           "oracle_ceiling,oracle_recall_at_k,shortlist_overlap,refined_overlap\n";
+    out << std::setprecision(10);
+    for (size_t i=0; i<variants.size(); ++i) {
+        const auto& v=variants[i]; const auto& s=stats[i];
+        out << v.name << ',' << v.policy << ',' << d.n << ',' << d.nq << ',' << d.dim
+            << ',' << k << ',' << c << ',' << repeats << ',' << s.encode/samples << ','
+            << s.prep/samples << ',' << s.scan/samples << ',' << s.select/samples << ','
+            << s.fine/samples << ',' << s.total/samples << ',' << p95(s.times) << ','
+            << s.ceiling/positions << ',' << s.recall/positions << ','
+            << s.coarse_overlap/(double(c)*d.nq) << ',' << s.refined_overlap/positions << '\n';
+    }
+    std::cerr << "Untimed FP32 exact oracle total ms=" << oracle_ms
+              << "; oracle input payload bytes=" << (d.raw_base.size()+d.raw_queries.size())*sizeof(float)
+              << "; normalized input; warm query preflight; C=" << c << '\n'
+              << "End-to-end search includes query encoding, table construction, scan, selection and reranking.\n"
+              << "Excludes model inference, input normalization, corpus encoding, oracle and post-timing verification.\n"
+              << "FP32 reference vectors and scratch are benchmark-only, not encoded sidecar storage.\n";
+    if (!out) throw std::runtime_error("end-to-end output failed");
+}
 } // namespace
 } // namespace hare_lab
 
@@ -631,15 +789,23 @@ int main(int argc, char** argv) {
             std::uniform_real_distribution<float> dist(-1,1);
             auto generate=[&](std::vector<float>& row) { for (float& x:row) x=dist(rng); };
             for (size_t dim : {size_t(8),size_t(32),size_t(1024)}) {
-                Data d(35,3,dim);
+                Data d(35,3,dim,true);
                 d.encode(generate,generate);
                 run(d,5,12,2,std::cout,true);
+                run(d,5,12,2,std::cout,true,true);
+                run_end_to_end(d,5,12,2,std::cout,true);
             }
             std::cout << "HARE coarse lab self-test passed\n";
             return 0;
         }
+        bool specialize=false, end_to_end=false;
+        if (argc>1 && std::string(argv[1])=="--specialize") {
+            specialize=true; ++argv; --argc;
+        } else if (argc>1 && std::string(argv[1])=="--e2e") {
+            end_to_end=true; ++argv; --argc;
+        }
         if (argc!=8 && argc!=9)
-            throw std::invalid_argument("usage: hare_coarse_lab N Q k C repeats base.fvecs query.fvecs [new.csv]");
+            throw std::invalid_argument("usage: hare_coarse_lab [--specialize|--e2e] N Q k C repeats base.fvecs query.fvecs [new.csv]");
         const size_t n=positive(argv[1]), nq=positive(argv[2]), k=positive(argv[3]),
                      c=positive(argv[4]), repeats=positive(argv[5]);
         if (n>std::numeric_limits<uint32_t>::max() || k>c || c>n)
@@ -661,7 +827,7 @@ int main(int argc, char** argv) {
                   << " C=" << c << " k=" << k << " repeats=" << repeats
                   << "; seed=20261223; randomized case order seed=20261227\n";
         const auto start=Clock::now();
-        Data d(n,nq,dim);
+        Data d(n,nq,dim,end_to_end);
         d.encode([&](std::vector<float>& row){read_row(base,row);},
                  [&](std::vector<float>& row){read_row(queries,row);});
         std::cerr << "Encoding ms=" << ms(start) << "; coarse bytes=" << d.coarse.size()
@@ -669,11 +835,13 @@ int main(int argc, char** argv) {
         if (argc==9) {
             std::ofstream out(argv[8]);
             if (!out) throw std::runtime_error("cannot create CSV");
-            run(d,k,c,repeats,out);
+            if (end_to_end) run_end_to_end(d,k,c,repeats,out);
+            else run(d,k,c,repeats,out,false,specialize);
             out.close();
             if (!out) throw std::runtime_error("CSV close failed");
             std::cerr << "CSV: " << argv[8] << '\n';
-        } else run(d,k,c,repeats,std::cout);
+        } else if (end_to_end) run_end_to_end(d,k,c,repeats,std::cout);
+        else run(d,k,c,repeats,std::cout,false,specialize);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "hare_coarse_lab: " << e.what() << '\n';
