@@ -1250,3 +1250,35 @@ All aggregate counts match the adversarial protocol. This confirms the native-pl
 Operator reported completion of all 1000 development queries with C200, CSV bench/hare-neon-audit-dev1000-20261227.csv and explicit "NEON E2E: all score buffers validated from poisoned preflight; QU8 checked against independent scalar scores." Under the hardened driver this confirms preflight coverage/finite scores, scalar QU8 comparison within specified tolerance and deterministic repeated score hashes and ordered results, for the completed matrix. Untimed exact FP32 oracle total 89252.5 ms; reference input payload 413696000 bytes, consistent with (100000+1000)*1024*4. Oracle time and diagnostic reference payload are excluded from measured search time and production codec payload respectively.
 
 Sorted CSV data rows (including development recall, mean and pooled p95), separate scan-mode quantization-bound/checksum logs, full self-test output, awkward real-data N runs and reproducibility manifest have not yet been supplied. No claim of full-development latency, recall or independent acceptance yet. No code change. Keep the 100-query 1.389862793 ms result provisional until the full CSV is reviewed.
+
+
+#### Hardened 1000-query development result: 1.405 ms mean, 98.8% recall@10 (2026-12-27)
+
+Operator supplied all ten sorted data rows of bench/hare-neon-audit-dev1000-20261227.csv after the successful native audit, Apple register-lookup instruction excerpts and completed poisoned-preflight run recorded above. N100000, Q1000 (full tuning prefix, includes the prior Q100), D1024, k10, C200, repeats3, warm single-thread research laboratory. No independent holdout claim.
+
+| Kernel | Policy | Encode ms | Prep ms | Scan ms | Select ms | Rerank ms | Total mean ms | Pooled p95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| LUT4-QU8-T16-NEON | relaxed | .002556413667 | .011869039 | .9937279307 | .151907769 | .244856543 | 1.405024557 | 1.479208 |
+| LUT4-QU8-T16-NEON | precise | .002569818333 | .01189760467 | 1.079169184 | .1514525167 | .2444329423 | 1.4896265 | 1.574458 |
+| LUT8-S8-U8 | relaxed | .002551357667 | .07387034367 | 2.854296094 | .165918295 | .2428810127 | 3.339562251 | 3.51025 |
+| LUT8-S16-U4 | relaxed | .002550783667 | .074523733 | 2.908089003 | .1604485103 | .2437907623 | 3.389712928 | 3.572958 |
+| LUT8-F32-D1024-U4 | precise | .002555826 | .1138376927 | 3.0542629 | .1589593503 | .2433909153 | 3.573321762 | 3.7615 |
+| LUT8-F64-U4-checked | precise | .002547697 | .115246727 | 4.119823884 | .158961474 | .2436130403 | 4.640529731 | 4.868042 |
+| LUT4-QU8-pair | relaxed | .002570309667 | .01169444 | 5.752953164 | .152355738 | .244151261 | 6.163875023 | 6.435667 |
+| LUT4-QU8-T16-loop | relaxed | .002577457 | .01178464367 | 5.849446857 | .1521311643 | .2456643367 | 6.261729127 | 6.565542 |
+| LUT4-QU8-T16-loop | precise | .00257063 | .011808363 | 5.864869921 | .1522164203 | .245970836 | 6.27755893 | 6.580542 |
+| LUT4-QU8-pair | precise | .002589320333 | .01173590633 | 5.888530923 | .15243549 | .244230373 | 6.299663456 | 6.615416 |
+
+| Kernel family | Oracle ceiling | Oracle recall@10 | Shortlist overlap | Refined overlap |
+|---|---:|---:|---:|---:|
+| All six QU8 cases | .9992 | .988 | .995 | .9999 |
+| S8-U8 | .9993 | .988 | .99388 | 1 |
+| S16-U4 | .9993 | .988 | .999975 | 1 |
+| FP32 D1024 U4 | .9993 | .988 | .999995 | 1 |
+| Checked FP64 U4 | .9993 | .988 | 1 | 1 |
+
+All ten cases recover 9880 of 10000 exact top-10 positions. QU8 includes 9992 of these positions in its C200 shortlists, versus 9993 for LUT8 controls. QU8 shortlist overlap with checked FP64 is .995 (1000 missing common-reference positions out of 200000); final refined overlap .9999 (one missing common-reference top-10 position out of 10000). Thus aggregate exact recall is unchanged, but QU8 final result sets are not strictly identical to the FP64 control on the complete development set. The identical QU8 aggregate metrics across six scalar/NEON cases do not establish cross-kernel ordered-rank or bitwise-score identity. Hardened preflight checks scalar QU8 score tolerance and within-kernel repeat determinism. The QU8 quality results are also consistent with the earlier full development-prefix scalar QU8 study (.9992 ceiling, .988 recall). FP32 shortlist overlap is now .999995, not exactly 1; S16 .999975; S8 .99388.
+
+Same-run relaxed QU8-T16 scalar to NEON: 5.886x scan speedup (5.849446857 -> .9937279307 ms), 4.457x retrieval speedup (6.261729127 -> 1.405024557 ms), with same query table, T16 layout, arithmetic policy and unchanged residual rerank. Against the portable S8-U8 incumbent: 2.377x complete retrieval speedup, 57.93% lower mean latency; checked FP64 control 3.303x slower. Precise NEON also stays below 1.5 ms mean, relaxed saves .084601943 ms (5.68%). Full-development relaxed NEON mean is only 1.09% higher than the original 100-query result; the larger set contains those original queries and the validation protocol was hardened, so this is not an independent replication or confidence interval. Pooled p95 1.479208 ms over 3000 timing samples of 1000 distinct queries. Reciprocal mean 711.73 serial searches/s, mean coarse rate 100.63M vector scores/s, not measured concurrent QPS. Scan 70.73% of total, remaining .4112966263 ms. Original 920 B/vector R6 codec unchanged; packed T16 view remains diagnostic and built outside timings, not a measured production RSS result.
+
+Conclusion: retain relaxed NEON as leading development candidate and precise NEON as control; stop performance changes pending validation. Full-development result strongly supports the original breakthrough. Separate native scan-mode error-bound/checksum CSV, awkward real-data N scaling, full reproducibility manifest and new independent acceptance remain outstanding. Prior acceptance partitions have already been inspected and must not be relabeled fresh. Historical FAISS acceptance 2.48799 ms is not a matched comparison. No production promotion, no new kernel changes in this documentation commit.
