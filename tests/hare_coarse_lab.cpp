@@ -7,11 +7,14 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace hare_lab {
 
 enum class Kernel {
-    U4Checked, U4, U4F32, U4F32Rank, L4Single, L4Pair, L4PairF32, L4PairU8
+    U4Checked, U4, U4F32, U4F32Rank, L4Single, L4Pair, L4PairF32, L4PairU8,
+    F32D1024U2, F32D1024U4, F32D1024U8, F32D1024U16,
+    F32D1024B2, F32D1024B4, F32D1024B8
 };
 struct TableView {
     const double* f64 = nullptr;
@@ -61,6 +64,90 @@ T lut8_u4(const T* table, const uint8_t* signs, size_t bytes) {
     for (unsigned j = 0; j < 4; ++j) dot += a[j];
     for (; g < bytes; ++g) dot += table[g * 256 + signs[g]];
     return dot;
+}
+
+// Static byte count for the production-sized research corpus, generic
+// fallback for other dimensions. No assumed alignment or vector intrinsics.
+// Keep the independent lanes explicit even in the precise FP32 object.
+template <size_t... I>
+void add_lut8_lanes(float* sums, const float* table, const uint8_t* signs,
+                    std::index_sequence<I...>) {
+    ((sums[I] += table[I * 256 + signs[I]]), ...);
+}
+
+template <size_t FixedBytes, size_t U>
+float lut8_f32_specialized(const float* table, const uint8_t* signs,
+                          size_t runtime_bytes) {
+    const size_t bytes = FixedBytes ? FixedBytes : runtime_bytes;
+    float sums[U] = {};
+    size_t g = 0;
+    for (; bytes - g >= U; g += U)
+        add_lut8_lanes(sums, table + g * 256, signs + g,
+                       std::make_index_sequence<U>{});
+    float dot = 0;
+    for (size_t j = 0; j < U; ++j) dot += sums[j];
+    for (; g < bytes; ++g) dot += table[g * 256 + signs[g]];
+    return dot;
+}
+
+inline float reconstruct_f32(const uint8_t* signs, size_t bytes,
+                             float query_norm, float dot) {
+    const float alpha = read_float(signs + bytes + 4);
+    return read_float(signs + bytes) + query_norm - 2.0f * (alpha * dot);
+}
+
+template <size_t FixedBytes, size_t U>
+void scan_f32_specialized(const uint8_t* base, size_t n, size_t runtime_bytes,
+                          TableView t, float* out) {
+    const size_t bytes = FixedBytes ? FixedBytes : runtime_bytes;
+    const size_t stride = bytes + 16;
+    for (size_t i = 0; i < n; ++i) {
+        const auto* signs = base + i * stride + 8;
+        out[i] = reconstruct_f32(signs, bytes, t.query_norm,
+                     lut8_f32_specialized<FixedBytes,U>(t.f32, signs, bytes));
+    }
+}
+
+// Reuse each query table row across B adjacent vector-major records.
+// Each vector's accumulator is independent. No transpose or extra storage;
+// the incomplete block takes the ordinary FP32 U4 path.
+template <size_t... I>
+void add_block_lanes(float* sums, const float* row, const uint8_t* signs,
+                     size_t stride, std::index_sequence<I...>) {
+    ((sums[I] += row[signs[I * stride]]), ...);
+}
+
+template <size_t FixedBytes, size_t B>
+void scan_f32_blocks(const uint8_t* base, size_t n, size_t runtime_bytes,
+                     TableView t, float* out) {
+    const size_t bytes = FixedBytes ? FixedBytes : runtime_bytes;
+    const size_t stride = bytes + 16;
+    size_t i = 0;
+    for (; n - i >= B; i += B) {
+        const auto* signs = base + i * stride + 8;
+        float sums[B] = {};
+        for (size_t g = 0; g < bytes; ++g)
+            add_block_lanes(sums, t.f32 + g * 256, signs + g, stride,
+                            std::make_index_sequence<B>{});
+        for (size_t j = 0; j < B; ++j)
+            out[i+j] = reconstruct_f32(signs+j*stride, bytes, t.query_norm, sums[j]);
+    }
+    if (i < n)
+        scan_f32_specialized<FixedBytes,4>(base+i*stride, n-i, bytes, t, out+i);
+}
+
+template <size_t U>
+void dispatch_f32_specialized(const uint8_t* base, size_t n, size_t bytes,
+                              TableView t, float* out) {
+    if (bytes == 128) scan_f32_specialized<128,U>(base,n,bytes,t,out);
+    else scan_f32_specialized<0,U>(base,n,bytes,t,out);
+}
+
+template <size_t B>
+void dispatch_f32_blocks(const uint8_t* base, size_t n, size_t bytes,
+                         TableView t, float* out) {
+    if (bytes == 128) scan_f32_blocks<128,B>(base,n,bytes,t,out);
+    else scan_f32_blocks<0,B>(base,n,bytes,t,out);
 }
 
 template <class T, class Sum>
@@ -133,6 +220,13 @@ void HARE_LAB_SCAN(Kernel k, const uint8_t* base, size_t n, size_t bytes,
         HARE_CASE(L4Pair);
         HARE_CASE(L4PairF32);
         HARE_CASE(L4PairU8);
+        case Kernel::F32D1024U2: return dispatch_f32_specialized<2>(base,n,bytes,t,out);
+        case Kernel::F32D1024U4: return dispatch_f32_specialized<4>(base,n,bytes,t,out);
+        case Kernel::F32D1024U8: return dispatch_f32_specialized<8>(base,n,bytes,t,out);
+        case Kernel::F32D1024U16: return dispatch_f32_specialized<16>(base,n,bytes,t,out);
+        case Kernel::F32D1024B2: return dispatch_f32_blocks<2>(base,n,bytes,t,out);
+        case Kernel::F32D1024B4: return dispatch_f32_blocks<4>(base,n,bytes,t,out);
+        case Kernel::F32D1024B8: return dispatch_f32_blocks<8>(base,n,bytes,t,out);
     }
 #undef HARE_CASE
     throw std::invalid_argument("invalid lab kernel");
@@ -215,8 +309,10 @@ struct Data {
     size_t n, nq, dim, stride, residual_stride, qstride;
     hnswlib::SpaceRaBitQDense codec;
     std::vector<uint8_t> coarse, residual, queries;
+    // Raw normalized reference vectors are retained ONLY in oracle mode.
+    std::vector<float> raw_base, raw_queries;
     double max_norm_error = 0.0;
-    Data(size_t n_, size_t nq_, size_t d)
+    Data(size_t n_, size_t nq_, size_t d, bool retain_oracle=false)
         : n(n_), nq(nq_), dim(d), codec(d,false,6,true,20261223u) {
         stride = codec.coarse_data_size();
         residual_stride = codec.get_data_size() - stride;
@@ -226,6 +322,10 @@ struct Data {
         coarse.resize(product(n,stride));
         residual.resize(product(n,residual_stride));
         queries.resize(product(nq,qstride));
+        if (retain_oracle) {
+            raw_base.resize(product(n,dim));
+            raw_queries.resize(product(nq,dim));
+        }
     }
     template <class Base, class Query>
     void encode(Base get_base, Query get_query) {
@@ -234,6 +334,7 @@ struct Data {
         for (size_t i = 0; i < n; ++i) {
             get_base(row);
             normalize(row);
+            if (!raw_base.empty()) std::copy(row.begin(),row.end(),raw_base.data()+i*dim);
             codec.quantize(row.data(),record.data());
             std::memcpy(coarse.data()+i*stride,record.data(),stride);
             std::memcpy(residual.data()+i*residual_stride,record.data()+stride,residual_stride);
@@ -244,6 +345,7 @@ struct Data {
         for (size_t q = 0; q < nq; ++q) {
             get_query(row);
             normalize(row);
+            if (!raw_queries.empty()) std::copy(row.begin(),row.end(),raw_queries.data()+q*dim);
             auto* p = queries.data()+q*qstride;
             codec.quantize_query(row.data(),p);
             check_norm(read_float(p+4));
@@ -295,7 +397,11 @@ struct Prepared {
         v.query_norm=norm;
         switch (k) {
             case Kernel::U4Checked: case Kernel::U4: v.f64=d8.data(); return {v,t8d};
-            case Kernel::U4F32: case Kernel::U4F32Rank: v.f32=f8.data(); return {v,t8f};
+            case Kernel::U4F32: case Kernel::U4F32Rank:
+            case Kernel::F32D1024U2: case Kernel::F32D1024U4:
+            case Kernel::F32D1024U8: case Kernel::F32D1024U16:
+            case Kernel::F32D1024B2: case Kernel::F32D1024B4: case Kernel::F32D1024B8:
+                v.f32=f8.data(); return {v,t8f};
             case Kernel::L4Single: case Kernel::L4Pair: v.f64=d4.data(); return {v,t4d};
             case Kernel::L4PairF32: v.f32=f4.data(); return {v,t4f};
             case Kernel::L4PairU8:
@@ -337,6 +443,30 @@ std::vector<Case> cases() {
         {"LUT4-QU8-pair","relaxed",Kernel::L4PairU8,scan_relaxed},
         {"LUT4-QU8-pair","fast",Kernel::L4PairU8,scan_fast}
     };
+}
+std::vector<Case> specialized_cases() {
+    std::vector<Case> v = {
+        {"LUT8-F64-U4-checked","precise",Kernel::U4Checked,scan_precise},
+        {"LUT8-F64-U4","precise",Kernel::U4,scan_precise},
+        {"LUT8-F32-U4","precise",Kernel::U4F32,scan_precise},
+        {"LUT8-F32-U4","relaxed",Kernel::U4F32,scan_relaxed},
+        {"LUT8-F32-U4-rank","precise",Kernel::U4F32Rank,scan_precise}
+    };
+    v.push_back({"LUT8-F32-D1024-U2","precise",Kernel::F32D1024U2,scan_precise});
+    v.push_back({"LUT8-F32-D1024-U2","relaxed",Kernel::F32D1024U2,scan_relaxed});
+    v.push_back({"LUT8-F32-D1024-U4","precise",Kernel::F32D1024U4,scan_precise});
+    v.push_back({"LUT8-F32-D1024-U4","relaxed",Kernel::F32D1024U4,scan_relaxed});
+    v.push_back({"LUT8-F32-D1024-U8","precise",Kernel::F32D1024U8,scan_precise});
+    v.push_back({"LUT8-F32-D1024-U8","relaxed",Kernel::F32D1024U8,scan_relaxed});
+    v.push_back({"LUT8-F32-D1024-U16","precise",Kernel::F32D1024U16,scan_precise});
+    v.push_back({"LUT8-F32-D1024-U16","relaxed",Kernel::F32D1024U16,scan_relaxed});
+    v.push_back({"LUT8-F32-D1024-B2","precise",Kernel::F32D1024B2,scan_precise});
+    v.push_back({"LUT8-F32-D1024-B2","relaxed",Kernel::F32D1024B2,scan_relaxed});
+    v.push_back({"LUT8-F32-D1024-B4","precise",Kernel::F32D1024B4,scan_precise});
+    v.push_back({"LUT8-F32-D1024-B4","relaxed",Kernel::F32D1024B4,scan_relaxed});
+    v.push_back({"LUT8-F32-D1024-B8","precise",Kernel::F32D1024B8,scan_precise});
+    v.push_back({"LUT8-F32-D1024-B8","relaxed",Kernel::F32D1024B8,scan_relaxed});
+    return v;
 }
 struct Stats {
     std::vector<double> times;
@@ -388,10 +518,10 @@ uint64_t check_and_hash(const std::vector<float>& scores) {
 }
 
 void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
-         bool smoke=false) {
+         bool smoke=false, bool specialize=false) {
     if (!k || k>c || c>d.n || !repeats)
         throw std::invalid_argument("require 1<=k<=C<=N and repeats>=1");
-    const auto variants=cases();
+    const auto variants=specialize ? specialized_cases() : cases();
     std::vector<Stats> stats(variants.size());
     for (auto& s : stats) s.times.reserve(product(d.nq,repeats));
     std::vector<float> reference(d.n), scores(d.n);
@@ -456,6 +586,9 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
                     if (v.kernel==Kernel::L4PairU8 &&
                         error>tables.u4->distance_error_bound(d.coarse.data()+j*d.stride)+tol)
                         throw std::runtime_error("QU8 kernel exceeds quantization allowance");
+                    if (specialize && v.kernel!=Kernel::U4Checked && v.kernel!=Kernel::U4 &&
+                        error > 1e-4*(1.0+std::abs(double(reference[j]))))
+                        throw std::runtime_error("FP32 specialized kernel exceeds sanity tolerance");
                     s.abs_error+=error;
                     s.squared_error+=error*error;
                     s.max_error=std::max(s.max_error,error);
