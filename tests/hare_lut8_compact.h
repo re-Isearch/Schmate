@@ -24,6 +24,8 @@ inline float load_f32(const uint8_t* p) {
     return x;
 }
 
+#ifndef HARE_LAB_SCAN
+// Never compile table construction or its validation under relaxed policies.
 inline void check_dim(size_t dim) {
     if (dim<8 || dim>32768 || dim%8)
         throw std::invalid_argument("compact LUT8 requires D in [8,32768], divisible by 8");
@@ -105,6 +107,8 @@ SignedLut<T> prepare_signed(const uint8_t* q, size_t dim) {
     }
     return result;
 }
+
+#endif // !HARE_LAB_SCAN
 
 template <bool Xor>
 inline float folded_lookup(const float* row, unsigned b) {
