@@ -187,10 +187,14 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
             endif()
         endforeach()
         add_library(hare_coarse_kernels STATIC
+            src/hare_scoring.cpp
             $<TARGET_OBJECTS:hare_coarse_precise>
             $<TARGET_OBJECTS:hare_coarse_fma>
             $<TARGET_OBJECTS:hare_coarse_relaxed>
             $<TARGET_OBJECTS:hare_coarse_fast>)
+        # Only the adapter source is compiled here; policy objects keep their own flags.
+        target_compile_options(hare_coarse_kernels PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
         target_include_directories(hare_coarse_kernels PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
         set_target_properties(hare_coarse_kernels PROPERTIES
                               LINKER_LANGUAGE CXX INTERPROCEDURAL_OPTIMIZATION FALSE)
@@ -257,6 +261,12 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                                -O3 -fno-fast-math -ffp-contract=off -fno-lto)
         set_target_properties(hare_kernel_library_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
         add_test(NAME hare_kernel_library COMMAND hare_kernel_library_test)
+        add_executable(hare_scoring_test tests/hare_scoring.cpp)
+        target_link_libraries(hare_scoring_test PRIVATE hare_coarse_kernels)
+        target_compile_options(hare_scoring_test PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_scoring_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_test(NAME hare_scoring COMMAND hare_scoring_test)
     endif()
 
     # Standalone measured configuration selector; no model/codec dependencies.
