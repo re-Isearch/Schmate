@@ -1,0 +1,523 @@
+// Coarse-kernel laboratory, development only. Compile this source separately
+// for each arithmetic policy; the driver, encoder and verifier remain precise.
+// No full-corpus FP32 oracle, graph, production changes, or hand-written SIMD.
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+
+namespace hare_lab {
+
+enum class Kernel {
+    U4Checked, U4, U4F32, U4F32Rank, L4Single, L4Pair, L4PairF32, L4PairU8
+};
+struct TableView {
+    const double* f64 = nullptr;
+    const float* f32 = nullptr;
+    const uint8_t* u8 = nullptr;
+    double offset = 0.0, step = 0.0;
+    float query_norm = 0.0f;
+};
+using Scan = void (*)(Kernel, const uint8_t*, size_t, size_t, TableView, float*);
+void scan_precise(Kernel, const uint8_t*, size_t, size_t, TableView, float*);
+void scan_fma(Kernel, const uint8_t*, size_t, size_t, TableView, float*);
+void scan_relaxed(Kernel, const uint8_t*, size_t, size_t, TableView, float*);
+
+namespace {
+float read_float(const uint8_t* p) {
+    float x;
+    std::memcpy(&x, p, sizeof(x));
+    return x;
+}
+} // namespace
+
+#ifdef HARE_LAB_SCAN
+
+// Internal linkage is intentional: no ODR coalescing of differently
+// compiled template instantiations between arithmetic policies.
+namespace {
+template <class T>
+T lut8_u4(const T* table, const uint8_t* signs, size_t bytes) {
+    T a[4] = {};
+    size_t g = 0;
+    for (; bytes - g >= 4; g += 4) {
+        a[0] += table[(g + 0) * 256 + signs[g + 0]];
+        a[1] += table[(g + 1) * 256 + signs[g + 1]];
+        a[2] += table[(g + 2) * 256 + signs[g + 2]];
+        a[3] += table[(g + 3) * 256 + signs[g + 3]];
+    }
+    T dot = 0;
+    for (unsigned j = 0; j < 4; ++j) dot += a[j];
+    for (; g < bytes; ++g) dot += table[g * 256 + signs[g]];
+    return dot;
+}
+
+template <class T, class Sum>
+Sum lut4_pair(const T* table, const uint8_t* signs, size_t bytes) {
+    Sum low = 0, high = 0;
+    for (size_t b = 0; b < bytes; ++b) {
+        const unsigned v = signs[b];
+        const T* row = table + b * 32;
+        low += row[v & 15u];
+        high += row[16 + (v >> 4)];
+    }
+    return low + high;
+}
+
+template <Kernel K>
+void scan_impl(const uint8_t* base, size_t n, size_t bytes,
+               TableView t, float* out) {
+    const size_t stride = bytes + 16;
+    const uint8_t* signs = base + 8;
+    for (size_t i = 0; i < n; ++i, signs += stride) {
+        const float alpha = read_float(signs + bytes + 4);
+        float score;
+        if constexpr (K == Kernel::U4F32 || K == Kernel::U4F32Rank ||
+                      K == Kernel::L4PairF32) {
+            const float dot = K == Kernel::L4PairF32
+                ? lut4_pair<float, float>(t.f32, signs, bytes)
+                : lut8_u4(t.f32, signs, bytes);
+            if constexpr (K == Kernel::U4F32Rank)
+                score = -(alpha * dot); // normalized vectors: ranking only
+            else
+                score = read_float(signs + bytes) + t.query_norm - 2.0f * (alpha * dot);
+        } else {
+            double dot = 0.0;
+            if constexpr (K == Kernel::L4Single) {
+                for (size_t g = 0; g < 2 * bytes; ++g)
+                    dot += t.f64[g * 16 + ((signs[g / 2] >> (4 * (g % 2))) & 15u)];
+            } else if constexpr (K == Kernel::L4Pair) {
+                dot = lut4_pair<double, double>(t.f64, signs, bytes);
+            } else if constexpr (K == Kernel::L4PairU8) {
+                // uint32 covers all supported D (<=32768).
+                dot = t.offset + t.step * lut4_pair<uint8_t, uint32_t>(t.u8, signs, bytes);
+            } else {
+                dot = lut8_u4(t.f64, signs, bytes);
+            }
+            score = static_cast<float>(double(read_float(signs + bytes)) +
+                t.query_norm - 2.0 * (double(alpha) * dot));
+        }
+        if constexpr (K == Kernel::U4Checked)
+            if (!std::isfinite(score)) throw std::runtime_error("nonfinite coarse score");
+        out[i] = score;
+    }
+}
+} // namespace
+
+void HARE_LAB_SCAN(Kernel k, const uint8_t* base, size_t n, size_t bytes,
+                   TableView t, float* out) {
+    // One dispatch per complete scan, not per vector.
+#define HARE_CASE(K) case Kernel::K: return scan_impl<Kernel::K>(base,n,bytes,t,out)
+    switch (k) {
+        HARE_CASE(U4Checked);
+        HARE_CASE(U4);
+        HARE_CASE(U4F32);
+        HARE_CASE(U4F32Rank);
+        HARE_CASE(L4Single);
+        HARE_CASE(L4Pair);
+        HARE_CASE(L4PairF32);
+        HARE_CASE(L4PairU8);
+    }
+#undef HARE_CASE
+    throw std::invalid_argument("invalid lab kernel");
+}
+
+#endif // HARE_LAB_SCAN
+} // namespace hare_lab
+
+#ifndef HARE_LAB_SCAN
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+#error The HARE lab driver must retain finite-value checks and precise arithmetic
+#endif
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "hnswlib/hnswlib.h"
+#include "hnswlib/space_rabitq_dense.h"
+#include "hare_lut4_u8.h"
+
+namespace hare_lab {
+namespace {
+using Clock = std::chrono::steady_clock;
+using Entry = std::pair<float, size_t>;
+
+double ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+size_t product(size_t a, size_t b) {
+    if (b && a > std::numeric_limits<size_t>::max() / b)
+        throw std::length_error("lab allocation size overflow");
+    return a * b;
+}
+size_t positive(const char* arg) {
+    const std::string s(arg);
+    if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument("expected positive integer");
+    const auto v = std::stoull(s);
+    if (!v || v > std::numeric_limits<size_t>::max())
+        throw std::invalid_argument("invalid positive integer");
+    return static_cast<size_t>(v);
+}
+size_t dimension(std::istream& in) {
+    int32_t d = 0;
+    if (!in.read(reinterpret_cast<char*>(&d), sizeof(d)) ||
+        d < 8 || d > 32768 || (d & (d-1)))
+        throw std::invalid_argument("lab requires power-of-two fvecs D in [8,32768]");
+    return static_cast<size_t>(d);
+}
+void read_row(std::istream& in, std::vector<float>& row) {
+    if (dimension(in) != row.size() ||
+        !in.read(reinterpret_cast<char*>(row.data()), row.size()*sizeof(float)))
+        throw std::runtime_error("truncated or inconsistent fvecs row");
+}
+void normalize(std::vector<float>& row) {
+    double squared = 0.0;
+    for (float x : row) {
+        if (!std::isfinite(x)) throw std::invalid_argument("nonfinite embedding");
+        squared += double(x)*x;
+    }
+    if (!(squared > 0) || !std::isfinite(squared))
+        throw std::invalid_argument("zero/nonfinite embedding norm");
+    const double inv = 1.0/std::sqrt(squared);
+    for (float& x : row) x = static_cast<float>(double(x)*inv);
+}
+
+// Streaming encoding: one temporary FP32 row and one dense record.
+// This is the same codec, residual depth, normalization and seed as
+// the full native-split probe, not an independently implemented encoder.
+struct Data {
+    size_t n, nq, dim, stride, residual_stride, qstride;
+    hnswlib::SpaceRaBitQDense codec;
+    std::vector<uint8_t> coarse, residual, queries;
+    double max_norm_error = 0.0;
+    Data(size_t n_, size_t nq_, size_t d)
+        : n(n_), nq(nq_), dim(d), codec(d,false,6,true,20261223u) {
+        stride = codec.coarse_data_size();
+        residual_stride = codec.get_data_size() - stride;
+        qstride = codec.get_query_data_size();
+        if (stride != 16 + dim/8 || qstride != 8 + dim*sizeof(float))
+            throw std::logic_error("unexpected codec record layout");
+        coarse.resize(product(n,stride));
+        residual.resize(product(n,residual_stride));
+        queries.resize(product(nq,qstride));
+    }
+    template <class Base, class Query>
+    void encode(Base get_base, Query get_query) {
+        std::vector<float> row(dim);
+        std::vector<uint8_t> record(stride + residual_stride);
+        for (size_t i = 0; i < n; ++i) {
+            get_base(row);
+            normalize(row);
+            codec.quantize(row.data(),record.data());
+            std::memcpy(coarse.data()+i*stride,record.data(),stride);
+            std::memcpy(residual.data()+i*residual_stride,record.data()+stride,residual_stride);
+            check_norm(read_float(record.data()+8+dim/8));
+            if (!std::isfinite(read_float(record.data()+12+dim/8)))
+                throw std::runtime_error("nonfinite stored alpha");
+        }
+        for (size_t q = 0; q < nq; ++q) {
+            get_query(row);
+            normalize(row);
+            auto* p = queries.data()+q*qstride;
+            codec.quantize_query(row.data(),p);
+            check_norm(read_float(p+4));
+            for (size_t d=0; d<dim; ++d)
+                if (!std::isfinite(read_float(p+8+d*sizeof(float))))
+                    throw std::runtime_error("nonfinite encoded query");
+        }
+    }
+    void check_norm(float value) {
+        if (!std::isfinite(value) || std::abs(double(value)-1.0)>1e-5)
+            throw std::runtime_error("lab ranking proxy requires normalized vectors");
+        max_norm_error = std::max(max_norm_error,std::abs(double(value)-1.0));
+    }
+};
+
+template <class T>
+std::vector<T> prepare_lut(const uint8_t* q, size_t dim, unsigned width) {
+    const size_t groups = dim/width, stride = size_t(1)<<width;
+    std::vector<T> table(groups*stride);
+    for (size_t g=0; g<groups; ++g) {
+        double values[8] = {}, row[256], negative = 0;
+        for (unsigned j=0; j<width; ++j) {
+            values[j]=read_float(q+8+(g*width+j)*sizeof(float));
+            negative -= values[j];
+        }
+        row[0]=negative;
+        for (size_t m=1; m<stride; ++m)
+            row[m]=row[m & (m-1)]+2.0*values[__builtin_ctz(static_cast<unsigned>(m))];
+        for (size_t m=0; m<stride; ++m)
+            table[g*stride+m]=static_cast<T>(row[m]);
+    }
+    return table;
+}
+struct Prepared {
+    std::vector<double> d8,d4;
+    std::vector<float> f8,f4;
+    std::unique_ptr<hare_probe::CoarseLut4U8> u4;
+    double t8d,t4d,t8f,t4f,t4u;
+    float norm;
+    Prepared(const uint8_t* q, size_t dim) : norm(read_float(q+4)) {
+        auto start=Clock::now(); d8=prepare_lut<double>(q,dim,8); t8d=ms(start);
+        start=Clock::now(); d4=prepare_lut<double>(q,dim,4); t4d=ms(start);
+        start=Clock::now(); f8=prepare_lut<float>(q,dim,8); t8f=ms(start);
+        start=Clock::now(); f4=prepare_lut<float>(q,dim,4); t4f=ms(start);
+        start=Clock::now(); u4=std::make_unique<hare_probe::CoarseLut4U8>(q,dim); t4u=ms(start);
+    }
+    std::pair<TableView,double> view(Kernel k) const {
+        TableView v;
+        v.query_norm=norm;
+        switch (k) {
+            case Kernel::U4Checked: case Kernel::U4: v.f64=d8.data(); return {v,t8d};
+            case Kernel::U4F32: case Kernel::U4F32Rank: v.f32=f8.data(); return {v,t8f};
+            case Kernel::L4Single: case Kernel::L4Pair: v.f64=d4.data(); return {v,t4d};
+            case Kernel::L4PairF32: v.f32=f4.data(); return {v,t4f};
+            case Kernel::L4PairU8:
+                v.u8=u4->entries(); v.offset=u4->offset(); v.step=u4->step(); return {v,t4u};
+        }
+        throw std::logic_error("invalid table request");
+    }
+};
+struct Case {
+    const char* name;
+    const char* policy;
+    Kernel kernel;
+    Scan scan;
+};
+std::vector<Case> cases() {
+    return {
+        {"LUT8-F64-U4-checked","precise",Kernel::U4Checked,scan_precise},
+        {"LUT8-F64-U4","precise",Kernel::U4,scan_precise},
+        {"LUT8-F64-U4","fma",Kernel::U4,scan_fma},
+        {"LUT8-F64-U4","relaxed",Kernel::U4,scan_relaxed},
+        {"LUT8-F32-U4","precise",Kernel::U4F32,scan_precise},
+        {"LUT8-F32-U4","fma",Kernel::U4F32,scan_fma},
+        {"LUT8-F32-U4","relaxed",Kernel::U4F32,scan_relaxed},
+        {"LUT8-F32-U4-rank","precise",Kernel::U4F32Rank,scan_precise},
+        {"LUT8-F32-U4-rank","relaxed",Kernel::U4F32Rank,scan_relaxed},
+        {"LUT4-F64-single","precise",Kernel::L4Single,scan_precise},
+        {"LUT4-F64-single","relaxed",Kernel::L4Single,scan_relaxed},
+        {"LUT4-F64-pair","precise",Kernel::L4Pair,scan_precise},
+        {"LUT4-F64-pair","relaxed",Kernel::L4Pair,scan_relaxed},
+        {"LUT4-F32-pair","precise",Kernel::L4PairF32,scan_precise},
+        {"LUT4-F32-pair","relaxed",Kernel::L4PairF32,scan_relaxed},
+        {"LUT4-QU8-pair","precise",Kernel::L4PairU8,scan_precise},
+        {"LUT4-QU8-pair","relaxed",Kernel::L4PairU8,scan_relaxed}
+    };
+}
+struct Stats {
+    std::vector<double> times;
+    double prep=0, abs_error=0, squared_error=0, max_error=0;
+    size_t shortlist=0, refined=0;
+    uint64_t checksum=0;
+};
+std::vector<size_t> top(const std::vector<float>& scores, size_t count,
+                        std::vector<Entry>& scratch) {
+    for (size_t i=0; i<scores.size(); ++i) scratch[i]={scores[i],i};
+    std::partial_sort(scratch.begin(),scratch.begin()+count,scratch.end());
+    std::vector<size_t> ids(count);
+    for (size_t i=0; i<count; ++i) ids[i]=scratch[i].second;
+    return ids;
+}
+std::vector<size_t> refine(Data& d, const uint8_t* query,
+                            const std::vector<size_t>& ids, size_t k) {
+    std::vector<Entry> ranked;
+    ranked.reserve(ids.size());
+    for (size_t id : ids) {
+        const float s=d.codec.split_query_distance(query,d.coarse.data()+id*d.stride,
+                                                     d.residual.data()+id*d.residual_stride);
+        if (!std::isfinite(s)) throw std::runtime_error("nonfinite refined score");
+        ranked.emplace_back(s,id);
+    }
+    std::partial_sort(ranked.begin(),ranked.begin()+k,ranked.end());
+    std::vector<size_t> out(k);
+    for (size_t i=0; i<k; ++i) out[i]=ranked[i].second;
+    return out;
+}
+size_t overlap(const std::vector<size_t>& a, const std::vector<size_t>& b) {
+    size_t n=0;
+    for (size_t x : a) n += std::find(b.begin(),b.end(),x)!=b.end();
+    return n;
+}
+double p95(std::vector<double> times) {
+    std::sort(times.begin(),times.end());
+    return times[static_cast<size_t>(std::ceil(0.95*times.size()))-1];
+}
+uint64_t check_and_hash(const std::vector<float>& scores) {
+    uint64_t h=14695981039346656037ull;
+    for (float x : scores) {
+        if (!std::isfinite(x)) throw std::runtime_error("nonfinite scan result");
+        uint32_t bits;
+        std::memcpy(&bits,&x,sizeof(bits));
+        h=(h^bits)*1099511628211ull;
+    }
+    return h;
+}
+
+void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
+         bool smoke=false) {
+    if (!k || k>c || c>d.n || !repeats)
+        throw std::invalid_argument("require 1<=k<=C<=N and repeats>=1");
+    const auto variants=cases();
+    std::vector<Stats> stats(variants.size());
+    for (auto& s : stats) s.times.reserve(product(d.nq,repeats));
+    std::vector<float> reference(d.n), scores(d.n);
+    std::vector<Entry> scratch(d.n);
+    std::vector<size_t> order(variants.size());
+    std::iota(order.begin(),order.end(),0);
+    std::vector<uint64_t> hashes(variants.size());
+    std::mt19937 rng(20261227u);
+    size_t scalar_checks=0;
+    for (size_t q=0; q<d.nq; ++q) {
+        const auto* query=d.queries.data()+q*d.qstride;
+        const Prepared tables(query,d.dim);
+        const auto [vref,ignored]=tables.view(Kernel::U4Checked);
+        scan_precise(Kernel::U4Checked,d.coarse.data(),d.n,d.dim/8,vref,reference.data());
+        check_and_hash(reference);
+        // Independent original scalar codec reference: evenly spaced rows,
+        // varying offset by query. Full scalar N*Q verification is deliberately
+        // omitted from this hot-loop laboratory.
+        const size_t samples=std::min(d.n,size_t(64));
+        for (size_t j=0; j<samples; ++j) {
+            const size_t id=(j*(d.n/samples)+q%d.n)%d.n;
+            const float exact=d.codec.coarse_query_distance(query,d.coarse.data()+id*d.stride);
+            if (!std::isfinite(exact) ||
+                std::abs(double(exact)-reference[id])>1e-6*(1+std::abs(double(exact))))
+                throw std::runtime_error("FP64 laboratory reference disagrees with codec");
+            ++scalar_checks;
+        }
+        const auto ref_ids=top(reference,c,scratch);
+        const auto ref_fine=refine(d,query,ref_ids,k);
+        // One untimed warmup per case before collecting samples.
+        if (q==0)
+            for (const auto& v : variants) {
+                v.scan(v.kernel,d.coarse.data(),d.n,d.dim/8,tables.view(v.kernel).first,scores.data());
+                check_and_hash(scores);
+            }
+        for (size_t rep=0; rep<repeats; ++rep) {
+            std::shuffle(order.begin(),order.end(),rng);
+            for (size_t i : order) {
+                const auto& v=variants[i];
+                auto& s=stats[i];
+                const auto [table,prep]=tables.view(v.kernel);
+                const auto start=Clock::now();
+                v.scan(v.kernel,d.coarse.data(),d.n,d.dim/8,table,scores.data());
+                s.times.push_back(ms(start));
+                // All validation and result consumption occur in the precise
+                // driver outside the timed interval, including unchecked scans.
+                const uint64_t hash=check_and_hash(scores);
+                if (rep!=0) {
+                    if (hash!=hashes[i]) throw std::runtime_error("nondeterministic repeated scores");
+                    continue;
+                }
+                hashes[i]=hash;
+                s.checksum ^= hash + 0x9e3779b97f4a7c15ull + (s.checksum<<6) + (s.checksum>>2);
+                s.prep+=prep;
+                for (size_t j=0; j<d.n; ++j) {
+                    const double mapped=v.kernel==Kernel::U4F32Rank ? 2.0+2.0*scores[j] : scores[j];
+                    const double error=std::abs(mapped-reference[j]);
+                    const double tol=1e-6*(1+std::abs(double(reference[j])));
+                    if ((v.kernel==Kernel::U4Checked || v.kernel==Kernel::U4 ||
+                         v.kernel==Kernel::L4Single || v.kernel==Kernel::L4Pair) && error>tol)
+                        throw std::runtime_error("FP64 kernel exceeds rounding tolerance");
+                    if (v.kernel==Kernel::L4PairU8 &&
+                        error>tables.u4->distance_error_bound(d.coarse.data()+j*d.stride)+tol)
+                        throw std::runtime_error("QU8 kernel exceeds quantization allowance");
+                    s.abs_error+=error;
+                    s.squared_error+=error*error;
+                    s.max_error=std::max(s.max_error,error);
+                }
+                const auto ids=top(scores,c,scratch);
+                s.shortlist+=overlap(ids,ref_ids);
+                s.refined+=overlap(refine(d,query,ids,k),ref_fine);
+            }
+        }
+        if (!smoke && ((q+1)%10==0 || q+1==d.nq))
+            std::cerr << "lab queries " << q+1 << "/" << d.nq << '\n';
+    }
+    out << "kernel,policy,N,Q,D,k,C,repeats,prep_ms_mean,scan_ms_mean,scan_p95_pooled_ms,"
+           "shortlist_overlap,refined_overlap,coarse_mae,coarse_rmse,coarse_max_abs,checksum\n";
+    out << std::setprecision(10);
+    for (size_t i=0; i<variants.size(); ++i) {
+        const auto& v=variants[i]; const auto& s=stats[i];
+        const double pairs=double(d.n)*d.nq;
+        out << v.name << ',' << v.policy << ',' << d.n << ',' << d.nq << ',' << d.dim
+            << ',' << k << ',' << c << ',' << repeats << ',' << s.prep/d.nq << ','
+            << std::accumulate(s.times.begin(),s.times.end(),0.0)/s.times.size() << ','
+            << p95(s.times) << ',' << s.shortlist/(double(c)*d.nq) << ','
+            << s.refined/(double(k)*d.nq) << ',' << s.abs_error/pairs << ','
+            << std::sqrt(s.squared_error/pairs) << ',' << s.max_error << ',' << s.checksum << '\n';
+    }
+    std::cerr << "Scalar reference checks=" << scalar_checks
+              << "; max encoded norm deviation=" << d.max_norm_error << '\n'
+              << "Overlap is against precise coarse U4 and its residual rerank, NOT FP32 oracle recall.\n"
+              << "Scan-only: float output array; preparation separate, no shortlist/rerank/encoding time.\n";
+    if (!out) throw std::runtime_error("lab output failed");
+}
+} // namespace
+} // namespace hare_lab
+
+int main(int argc, char** argv) {
+    using namespace hare_lab;
+    try {
+        if (argc==2 && std::string(argv[1])=="--self-test") {
+            std::mt19937 rng(20261227u);
+            std::uniform_real_distribution<float> dist(-1,1);
+            auto generate=[&](std::vector<float>& row) { for (float& x:row) x=dist(rng); };
+            for (size_t dim : {size_t(8),size_t(32),size_t(1024)}) {
+                Data d(35,3,dim);
+                d.encode(generate,generate);
+                run(d,5,12,2,std::cout,true);
+            }
+            std::cout << "HARE coarse lab self-test passed\n";
+            return 0;
+        }
+        if (argc!=8 && argc!=9)
+            throw std::invalid_argument("usage: hare_coarse_lab N Q k C repeats base.fvecs query.fvecs [new.csv]");
+        const size_t n=positive(argv[1]), nq=positive(argv[2]), k=positive(argv[3]),
+                     c=positive(argv[4]), repeats=positive(argv[5]);
+        if (n>std::numeric_limits<uint32_t>::max() || k>c || c>n)
+            throw std::invalid_argument("require k<=C<=N<=2^32-1");
+        if (argc==9 && (std::filesystem::exists(argv[8]) || std::filesystem::is_symlink(argv[8])))
+            throw std::invalid_argument("output CSV must be a new path");
+        std::ifstream base(argv[6],std::ios::binary), queries(argv[7],std::ios::binary);
+        if (!base || !queries) throw std::runtime_error("cannot open fvecs");
+        const size_t dim=dimension(base);
+        if (dimension(queries)!=dim) throw std::invalid_argument("query dimension differs");
+        base.seekg(0); queries.seekg(0);
+        std::cerr << "HARE R6 native split, N=" << n << " Q=" << nq << " D=" << dim
+                  << " C=" << c << " k=" << k << " repeats=" << repeats
+                  << "; seed=20261223; randomized case order seed=20261227\n";
+        const auto start=Clock::now();
+        Data d(n,nq,dim);
+        d.encode([&](std::vector<float>& row){read_row(base,row);},
+                 [&](std::vector<float>& row){read_row(queries,row);});
+        std::cerr << "Encoding ms=" << ms(start) << "; coarse bytes=" << d.coarse.size()
+                  << "; residual bytes=" << d.residual.size() << '\n';
+        if (argc==9) {
+            std::ofstream out(argv[8]);
+            if (!out) throw std::runtime_error("cannot create CSV");
+            run(d,k,c,repeats,out);
+            out.close();
+            if (!out) throw std::runtime_error("CSV close failed");
+            std::cerr << "CSV: " << argv[8] << '\n';
+        } else run(d,k,c,repeats,std::cout);
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "hare_coarse_lab: " << e.what() << '\n';
+        return 1;
+    }
+}
+#endif // !HARE_LAB_SCAN
