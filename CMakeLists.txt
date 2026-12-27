@@ -208,7 +208,12 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                     return a[0];
                 }
             ]=])
-            set(CMAKE_REQUIRED_FLAGS "-fopenmp-simd -Werror=unknown-pragmas -Werror=ignored-pragmas")
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                set(_hare_pragma_warning -Werror=pragmas)
+            else()
+                set(_hare_pragma_warning -Werror=ignored-pragmas)
+            endif()
+            set(CMAKE_REQUIRED_FLAGS "-fopenmp-simd -Werror=unknown-pragmas ${_hare_pragma_warning}")
             check_cxx_source_compiles("${_hare_simd_source}" SCHMATE_HARE_OMP_SIMD_DIRECT)
             if(SCHMATE_HARE_OMP_SIMD_DIRECT)
                 set(_hare_simd_flags -fopenmp-simd)
@@ -229,7 +234,7 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
             target_compile_options(hare_coarse_omp PRIVATE
                 -O3 -fno-lto -fno-fast-math -fno-signed-zeros -fno-trapping-math
                 -fassociative-math -ffp-contract=fast ${_hare_simd_flags}
-                -Werror=unknown-pragmas -Werror=ignored-pragmas)
+                -Werror=unknown-pragmas ${_hare_pragma_warning})
             set_target_properties(hare_coarse_omp PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
             if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                 target_compile_options(hare_coarse_omp PRIVATE
