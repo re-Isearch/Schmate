@@ -4,7 +4,7 @@ author: |-
   Edward C. Zimmermann  
   NONMONOTONIC Networks  
   <edz@nonmonotonic.net>
-date: "27 December 2026 | Preliminary research note, v0.1"
+date: "27 December 2026 | Preliminary research note, v0.2"
 geometry: "a4paper,margin=20mm"
 fontsize: 10pt
 lang: en
@@ -12,7 +12,7 @@ lang: en
 
 ## Abstract
 
-We investigate HARE (Hadamard-Accelerated Residual Estimation), a graph-independent, progressively refined representation for dense vector retrieval. A seeded Walsh-Hadamard transform produces a one-bit sign sketch; a separately stored low-bit dense residual provides a higher-precision estimator for shortlisted candidates. We examine how the organization and execution of the coarse scan affect latency without changing the stored embedding representation. On an Apple M1 Pro, a 100,000-vector, 1,024-dimensional, relevance-enriched BEIR MS MARCO development subset with 1,000 queries yields a mean single-threaded search latency of **1.405 ms** (pooled p95 1.479 ms), including query encoding, table construction, full coarse scan, selection of 200 candidates and residual reranking to top 10. Exact numerical recall@10 is 98.8%. An explicit AArch64 NEON register-lookup kernel accelerates the coarse scan by 5.89 times relative to the matched scalar kernel, with identical aggregate recall. A native correctness audit and independent scalar score comparisons support the result. These are preliminary development measurements, not an independent acceptance study or a claim of superiority over other retrieval systems.
+We investigate HARE (Hadamard-Accelerated Residual Estimation), a graph-independent, progressively refined representation for dense vector retrieval. A seeded Walsh-Hadamard transform produces a one-bit sign sketch; a separately stored low-bit dense residual provides a higher-precision estimator for shortlisted candidates. We examine how the organization and execution of the coarse scan affect latency without changing the stored embedding representation. On an Apple M1 Pro, a 100,000-vector, 1,024-dimensional, relevance-enriched BEIR MS MARCO development subset with 1,000 queries yields a mean single-threaded search latency of **1.405 ms** (pooled p95 1.479 ms), including query encoding, table construction, full coarse scan, selection of 200 candidates and residual reranking to top 10. Exact numerical recall@10 is 98.8%. An explicit AArch64 NEON register-lookup kernel accelerates the coarse scan by 5.89 times relative to the matched scalar kernel, with identical aggregate recall. A native correctness audit and independent scalar score comparisons support the result. On the same hardware, corpus and development queries, an earlier CPU-only Faiss RaBitQ FastScan study reported 2.658–2.881 ms mean latency at 98.85–99.50% numerical recall@10. These are preliminary, separate-run comparisons, not a matched-recall or independent acceptance claim.
 
 ## 1. Motivation and related work
 
@@ -88,11 +88,34 @@ The matched relaxed scalar-to-NEON T16 comparison gives a **5.89-fold scan speed
 
 QU8 captures 9,992 of 10,000 exact top-10 positions in its C200 shortlists, one fewer than LUT8. Its final top-10 sets differ by one reference position in 10,000 relative to checked FP64; recall is unchanged. The relaxed NEON mean includes approximately 0.152 ms selection and 0.245 ms residual reranking, so these steps now merit attention. The scan rate is 100.63 million coarse scores per second. The reciprocal of mean search latency is 712 serial searches/s, not a concurrent throughput measurement.
 
+### 5.1. External reference: Faiss RaBitQ FastScan
+
+Faiss is a strong contemporary baseline for graph-free compressed retrieval. Before the NEON work, we evaluated Faiss 1.16.1 on the same M1 Pro, 100,000 normalized D1024 corpus vectors and 1,000 development queries, with the same exact-neighbor reference. The strict CPU-only build was compiled from source with GPU and Metal support disabled; the harness checks build capabilities and limits CPU threading to one. Each configuration used three repetitions of single-query top-10 search. Table 3 gives the complete CPU-only development comparison, including the current HARE result.
+
+**Table 3.** Same-data, same-hardware development comparison from separate runs. Recall is the minimum reported across repetitions for Faiss and the deterministic development result for HARE. Storage is serialized Faiss index size versus HARE codec payload; neither measures process memory.
+
+| Configuration | Recall@10 (%) | Mean ms | Reported MiB |
+|:--------------|--------------:|--------:|-------------:|
+| Faiss Flat | 100.00 | 8.459 | 390.63 |
+| Faiss SQ4 | 93.60 | 46.093 | 48.84 |
+| Faiss SQ8 | 99.49 | 9.700 | 97.66 |
+| Faiss HR,RaBitQ7 | 99.27 | 5.647 | 87.36 |
+| Faiss HR,RaBitQfs6 | 98.85 | 2.881 | 75.15 |
+| Faiss HR,RaBitQfs7 | 99.29 | 2.698 | 87.36 |
+| Faiss HR,RaBitQfs8 | 99.50 | 2.658 | 99.57 |
+| HARE R6 NEON, relaxed | 98.80 | **1.405** | 87.74 |
+
+FastScan6 is the closest observed quality match: HARE's mean is 51.2% lower (2.05x ratio), with five fewer net exact top-10 positions out of 10,000. FastScan6 also has the smaller nominal code width (788 versus 920 B/vector). FastScan7 is the near-width reference (916 B/vector); it and FastScan8 attain higher recall, so the latency ratios are not matched-recall comparisons. HARE's reported payload excludes the additional 136 B/vector T16 execution view and other laboratory allocations. Faiss's serialized index size is not directly equivalent to HARE's codec payload.
+
+This comparison is important to the research history. The earlier portable HARE tuning reference took 4.902 ms at 98.8% recall, substantially slower than all three FastScan configurations. On a previously frozen, separate 1,000-query acceptance partition, the old HARE kernel took 4.799 ms at 98.94% recall, versus FastScan6's 2.488 ms at 98.91%. Those acceptance results predate the NEON kernel and must not be treated as its acceptance test. The FastScan approach was therefore a useful external reference and motivation for the subsequent optimization.
+
+The new measurements suggest a reversal in the development-set latency comparison, not a universal ranking of systems. Faiss uses trained centering, a different rotation, quantization and adaptive heap-based refinement; HARE uses a zero centroid and fixed C200 reranking. Faiss timing is through a Python binding around native search; HARE timing is native C++. Runs were not interleaved, and warmup and timing boundaries are not identical. Raw per-query timing files and full build manifests have not yet been independently reviewed. A new disjoint holdout, native-to-native interleaved timings, matched quality and memory accounting are needed for a definitive comparison. No claim is made that any one method is universally state of the art.
+
 ## 6. Validation, limitations and next steps
 
 The native audit executed 2,736 calls, 72,720 exact synthetic score comparisons, 21,222,120 packed sign-byte checks, 72,720 factor checks and 5,472 output guards. These counts include native NEON and larger-dimension fallback paths. It covers every T16 remainder, empty inputs, multiple blocks, extreme LUT values and the integer-width transition. The full development E2E run checked 100 million coarse scores per QU8 case against a scalar method within the stated rounding tolerance before timing, with poisoned output coverage and repeat consistency. Native disassembly excerpts confirm register lookup and widening adds. Full native loop instruction counts and the separate scan-mode error-bound CSV have not yet been reviewed.
 
-The central threats to validity are development-set selection, a single embedding model and hardware platform, warm cache conditions, and exclusion of packing/maintenance costs. The 100k enriched subset is not representative of the full MS MARCO corpus by construction. Three repeats of the same queries do not triple the number of independent quality observations. The new NEON kernel has not been evaluated on a fresh holdout, for top-100 retrieval, or against matched external baselines. Earlier FAISS FastScan and HARE measurements use other protocols and are not used to claim superiority here. Formal guarantees for a structured Hadamard transform and the refined estimator require separate analysis.
+The central threats to validity are development-set selection, a single embedding model and hardware platform, warm cache conditions, and exclusion of packing/maintenance costs. The 100k enriched subset is not representative of the full MS MARCO corpus by construction. Three repeats of the same queries do not triple the number of independent quality observations. The new NEON kernel has not been evaluated on a fresh holdout or for top-100 retrieval. The same-data Faiss development comparison in Section 5.1 uses separate runs and different timing protocols, rather than a fully matched native-to-native benchmark. Formal guarantees for a structured Hadamard transform and the refined estimator require separate analysis.
 
 We propose freezing the candidate, checking real-data partial-block sizes and larger corpora, recording compiler, binary and data hashes, and evaluating a new disjoint query partition with predeclared quality and latency gates. Matched CPU-only baselines, judged relevance, memory footprint, cold/warm conditions and heterogeneous hardware including AGX Orin should follow. The already inspected acceptance partition cannot serve as new independent evidence.
 
@@ -102,7 +125,7 @@ The preliminary result supports treating representation and execution as distinc
 
 ## Reproducibility
 
-The research code and chronological notebook are in [Schmate draft PR 15](https://github.com/re-Isearch/Schmate/pull/15). Evidence snapshot: [0241f1e](https://github.com/re-Isearch/Schmate/commit/0241f1e3cb49514bd131fcbfc2d895610de0f459). See the research notebook `docs/HARE-research.md`; the codec is in `include/hnswlib`, the scoring lab and audit in `tests`, and the dataset preparation and export scripts in `tools`. The reported results derive from operator console output; raw CSV and the complete reproducibility manifest must be archived before public release. With the prepared embeddings and configured energy-test build, run:
+The research code and chronological notebook are in [Schmate draft PR 15](https://github.com/re-Isearch/Schmate/pull/15). Evidence snapshot: [0241f1e](https://github.com/re-Isearch/Schmate/commit/0241f1e3cb49514bd131fcbfc2d895610de0f459). See the research notebook `docs/HARE-research.md`; the codec is in `include/hnswlib`, the scoring lab and audit in `tests`, and the dataset preparation and export scripts in `tools`. The earlier CPU-only Faiss benchmark uses `tools/hare_faiss.py` with the source-built v1.16.1 library, the GPU/Metal-disabled admission check and the original tuning ranks. Its full configuration, results and commands are recorded in the notebook under “Strict CPU-only FAISS comparison” and the subsequent tuning and acceptance sections. The reported results derive from operator console output; raw CSV and the complete reproducibility manifest must be archived before public release. With the prepared embeddings and configured energy-test build, run:
 
 ```sh
 ./hare_coarse_lab --audit-neon
@@ -126,6 +149,6 @@ The research code and chronological notebook are in [Schmate draft PR 15](https:
 
 [6] BAAI. BGE-large-en-v1.5 model card. [Model documentation](https://huggingface.co/BAAI/bge-large-en-v1.5).
 
-[7] Faiss contributors. The index factory (RaBitQfs) and fast accumulation of PQ and AQ codes. [Index factory](https://github.com/facebookresearch/faiss/wiki/The-index-factory); [FastScan documentation](https://github.com/facebookresearch/faiss/wiki/Fast-accumulation-of-PQ-and-AQ-codes-%28FastScan%29).
+[7] Faiss contributors. The index factory (RaBitQfs) and fast accumulation of PQ and AQ codes. Version 1.16.1 used for the comparative experiment. [Index factory](https://github.com/facebookresearch/faiss/wiki/The-index-factory); [FastScan documentation](https://github.com/facebookresearch/faiss/wiki/Fast-accumulation-of-PQ-and-AQ-codes-%28FastScan%29).
 
 [8] N. Ailon and B. Chazelle. The Fast Johnson–Lindenstrauss Transform and Approximate Nearest Neighbors. *SIAM J. Comput.*, 39(1), 302–322, 2009. [doi:10.1137/060673096](https://doi.org/10.1137/060673096).
