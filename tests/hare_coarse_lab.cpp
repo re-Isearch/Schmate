@@ -11,6 +11,9 @@
 #include "hare_lut8_blocks.h"
 #include "hare_omp_simd.h"
 #include "hare_neon_lut4.h"
+#ifndef HARE_LAB_SCAN
+#include "hare_neon_audit.h"
+#endif
 
 namespace hare_lab {
 
@@ -717,6 +720,23 @@ uint64_t check_and_hash(const std::vector<float>& scores) {
     return h;
 }
 
+void run_qu8_audit() {
+    const auto counts=hare_audit::verify_qu8(
+        hare_blocks::pack<16>,
+        [](bool relaxed, hare_blocks::View view, size_t n, size_t bytes,
+           const uint8_t* table, double offset, double step, float qnorm, float* out) {
+            TableView t;
+            t.packed=view; t.u8=table; t.offset=offset; t.step=step; t.query_norm=qnorm;
+            // Deliberately pass no original record buffer to the packed scan.
+            (relaxed ? scan_relaxed : scan_precise)(Kernel::QU8T16Neon,nullptr,n,bytes,t,out);
+        });
+    std::cerr << "HARE QU8 audit passed; path="
+              << (HARE_LAB_HAS_NEON ? "native NEON + large-D fallback" : "portable fallback only")
+              << "; scans=" << counts.scans << "; exact scores=" << counts.scores
+              << "; packed sign bytes=" << counts.sign_bytes
+              << "; packed factors=" << counts.factors << "; guards=" << counts.guards << '\n';
+}
+
 void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
          bool smoke=false, bool specialize=false, bool compact=false, bool blocks=false, bool omp=false, bool neon=false) {
     if (!k || k>c || c>d.n || !repeats)
@@ -737,9 +757,12 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
         const auto* query=d.queries.data()+q*d.qstride;
         const Prepared tables(query,d.dim,compact || blocks);
         const auto [vref,ignored]=tables.view(Kernel::U4Checked);
+        hare_audit::poison(reference);
         scan_precise(Kernel::U4Checked,d.coarse.data(),d.n,d.dim/8,vref,reference.data());
         check_and_hash(reference);
         if (blocks) {
+            hare_audit::poison(signed8_reference);
+            hare_audit::poison(signed16_reference);
             scan_precise(Kernel::S8U4,d.coarse.data(),d.n,d.dim/8,
                          tables.view(Kernel::S8U4).first,signed8_reference.data());
             scan_precise(Kernel::S16U4,d.coarse.data(),d.n,d.dim/8,
@@ -747,7 +770,13 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
             check_and_hash(signed8_reference);
             check_and_hash(signed16_reference);
         }
-        if (omp || neon) {
+        if (neon) {
+            // Independent row-major scalar method, not the lab dispatch.
+            for (size_t j=0; j<d.n; ++j)
+                qu8_reference[j]=tables.u4->distance(d.coarse.data()+j*d.stride);
+            check_and_hash(qu8_reference);
+        } else if (omp) {
+            hare_audit::poison(qu8_reference);
             scan_precise(Kernel::L4PairU8,d.coarse.data(),d.n,d.dim/8,
                          tables.view(Kernel::L4PairU8).first,qu8_reference.data());
             check_and_hash(qu8_reference);
@@ -766,11 +795,15 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
         }
         const auto ref_ids=top(reference,c,scratch);
         const auto ref_fine=refine(d,query,ref_ids,k);
-        // One untimed warmup per case before collecting samples.
-        if (q==0)
-            for (const auto& v : variants) {
+        // Original warmup plus an untimed, poisoned coverage preflight on
+        // every query of the NEON matrix. Timed scans are not preceded by
+        // poison writes, preserving the existing timed scan boundaries.
+        if (q==0 || neon)
+            for (size_t i=0; i<variants.size(); ++i) {
+                const auto& v=variants[i];
+                hare_audit::poison(scores);
                 v.scan(v.kernel,d.coarse.data(),d.n,d.dim/8,d.scan_view(v.kernel,tables.view(v.kernel).first),scores.data());
-                check_and_hash(scores);
+                hashes[i]=check_and_hash(scores);
             }
         for (size_t rep=0; rep<repeats; ++rep) {
             std::shuffle(order.begin(),order.end(),rng);
@@ -785,9 +818,9 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
                 // All validation and result consumption occur in the precise
                 // driver outside the timed interval, including unchecked scans.
                 const uint64_t hash=check_and_hash(scores);
-                if (rep!=0) {
-                    if (hash!=hashes[i]) throw std::runtime_error("nondeterministic repeated scores");
-                    continue;
+                if (rep!=0 || neon) {
+                    if (hash!=hashes[i]) throw std::runtime_error("scan score differs from verified preflight/repeat");
+                    if (rep!=0) continue;
                 }
                 hashes[i]=hash;
                 s.checksum ^= hash + 0x9e3779b97f4a7c15ull + (s.checksum<<6) + (s.checksum>>2);
@@ -856,6 +889,7 @@ void run(Data& d, size_t k, size_t c, size_t repeats, std::ostream& out,
               << "; max encoded norm deviation=" << d.max_norm_error << '\n'
               << "Overlap is against precise coarse U4 and its residual rerank, NOT FP32 oracle recall.\n"
               << "Scan-only: float output array; preparation separate, no shortlist/rerank/encoding time.\n";
+    if (neon) std::cerr << "NEON scan: all timed score hashes matched poisoned preflight; QU8 checked against independent scalar scores and quantization bounds.\n";
     if (!out) throw std::runtime_error("lab output failed");
 }
 // Separate end-to-end search measurement, with an independent FP32
@@ -895,6 +929,8 @@ SearchResult search_once(Data& d, size_t q, const Case& v, size_t k, size_t c,
     hare_compact::SignedLut<int16_t> s16;
     hare_compact::SignedLut<int8_t> s8;
     std::unique_ptr<hare_probe::CoarseLut4U8> qu8;
+    // Coverage validation outside timing: an omitted score remains nonfinite.
+    if (preflight) hare_audit::poison(scores);
     const auto t0=Clock::now();
     d.codec.quantize_query(d.raw_queries.data()+q*d.dim,encoded.data());
     const auto t1=Clock::now();
@@ -978,9 +1014,8 @@ void run_end_to_end(Data& d, size_t k, size_t c, size_t repeats, std::ostream& o
         if (neon) {
             const auto* query=d.queries.data()+q*d.qstride;
             const hare_probe::CoarseLut4U8 lut(query,d.dim);
-            TableView t; t.u8=lut.entries(); t.step=lut.step(); t.offset=lut.offset();
-            t.query_norm=read_float(query+4);
-            scan_precise(Kernel::L4PairU8,d.coarse.data(),d.n,d.dim/8,t,qu8_reference.data());
+            for (size_t j=0; j<d.n; ++j)
+                qu8_reference[j]=lut.distance(d.coarse.data()+j*d.stride);
             check_and_hash(qu8_reference);
         }
         // Oracle and every preflight are outside all reported search timings.
@@ -1046,6 +1081,7 @@ void run_end_to_end(Data& d, size_t k, size_t c, size_t repeats, std::ostream& o
               << "End-to-end search includes query encoding, table construction, scan, selection and reranking.\n"
               << "Excludes model inference, input normalization, corpus encoding, oracle and post-timing verification.\n"
               << "FP32 reference vectors and scratch are benchmark-only, not encoded sidecar storage.\n";
+    if (neon) std::cerr << "NEON E2E: all score buffers validated from poisoned preflight; QU8 checked against independent scalar scores.\n";
     if (!out) throw std::runtime_error("end-to-end output failed");
 }
 } // namespace
@@ -1054,7 +1090,12 @@ void run_end_to_end(Data& d, size_t k, size_t c, size_t repeats, std::ostream& o
 int main(int argc, char** argv) {
     using namespace hare_lab;
     try {
+        if (argc==2 && std::string(argv[1])=="--audit-neon") {
+            run_qu8_audit();
+            return 0;
+        }
         if (argc==2 && std::string(argv[1])=="--self-test") {
+            run_qu8_audit();
             std::mt19937 rng(20261227u);
             std::uniform_real_distribution<float> dist(-1,1);
             auto generate=[&](std::vector<float>& row) { for (float& x:row) x=dist(rng); };
@@ -1110,7 +1151,7 @@ int main(int argc, char** argv) {
         if (omp) throw std::invalid_argument("configure with -DSCHMATE_HARE_OMP_SIMD=ON");
 #endif
         if (argc!=8 && argc!=9)
-            throw std::invalid_argument("usage: hare_coarse_lab [--specialize|--e2e|--compact|--compact-e2e|--blocks|--blocks-e2e|--omp|--omp-e2e|--neon|--neon-e2e] N Q k C repeats base.fvecs query.fvecs [new.csv]");
+            throw std::invalid_argument("usage: hare_coarse_lab --audit-neon | [--specialize|--e2e|--compact|--compact-e2e|--blocks|--blocks-e2e|--omp|--omp-e2e|--neon|--neon-e2e] N Q k C repeats base.fvecs query.fvecs [new.csv]");
         const size_t n=positive(argv[1]), nq=positive(argv[2]), k=positive(argv[3]),
                      c=positive(argv[4]), repeats=positive(argv[5]);
         if (n>std::numeric_limits<uint32_t>::max() || k>c || c>n)
