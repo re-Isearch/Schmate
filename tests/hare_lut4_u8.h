@@ -66,6 +66,11 @@ public:
         }
     }
     size_t table_bytes() const { return table_.size(); }
+    // Read-only view for separately compiled arithmetic research kernels.
+    const uint8_t* entries() const { return table_.data(); }
+    double offset() const { return offset_; }
+    double step() const { return step_; }
+
     double distance_error_bound(const uint8_t* data) const {
         const double alpha = read(data + 8 + sign_bytes_ + sizeof(float));
         return 2.0 * std::abs(alpha) * dot_error_bound_;
