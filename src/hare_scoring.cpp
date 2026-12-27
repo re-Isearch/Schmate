@@ -64,6 +64,25 @@ CoarseBatch::CoarseBatch(size_t dim, std::span<const uint8_t> prefixes)
     alphas_ = std::move(packed.alphas);
 }
 
+void CoarseBatch::copy_prefix(size_t row, std::span<uint8_t> out) const {
+    const size_t bytes=dim_/8, n=size();
+    if (out.size()!=bytes+16 || alphas_.size()!=n || signs_.size()!=n*bytes)
+        throw std::invalid_argument("HARE coarse prefix output shape mismatch");
+    if (row>=n) throw std::out_of_range("HARE coarse row out of range");
+    std::memcpy(out.data(),&coarse_marker,sizeof(coarse_marker));
+    std::memcpy(out.data()+4,&base_marker,sizeof(base_marker));
+    const size_t full=n/16*16;
+    if (row<full) {
+        const size_t start=(row/16)*16*bytes;
+        for (size_t g=0;g<bytes;++g)
+            out[8+g]=signs_[start+16*g+row%16];
+    } else {
+        std::memcpy(out.data()+8,signs_.data()+row*bytes,bytes);
+    }
+    std::memcpy(out.data()+8+bytes,&norms_[row],sizeof(float));
+    std::memcpy(out.data()+12+bytes,&alphas_[row],sizeof(float));
+}
+
 PreparedQuery::PreparedQuery(size_t dim, std::span<const uint8_t> query)
     : dim_(checked_dimension(dim)),
       lut_(checked_query(dim_,query),dim_),

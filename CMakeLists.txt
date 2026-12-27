@@ -267,6 +267,19 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                                -O3 -fno-fast-math -ffp-contract=off -fno-lto)
         set_target_properties(hare_scoring_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
         add_test(NAME hare_scoring COMMAND hare_scoring_test)
+
+        # Immutable graph-free reference consumer, separate from the kernels.
+        add_library(hare_memory_index STATIC src/hare_memory_index.cpp)
+        target_link_libraries(hare_memory_index PUBLIC hare_coarse_kernels)
+        target_compile_options(hare_memory_index PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_memory_index PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_executable(hare_memory_index_test tests/hare_memory_index.cpp)
+        target_link_libraries(hare_memory_index_test PRIVATE hare_memory_index Threads::Threads)
+        target_compile_options(hare_memory_index_test PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_memory_index_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_test(NAME hare_memory_index COMMAND hare_memory_index_test)
     endif()
 
     # Standalone measured configuration selector; no model/codec dependencies.

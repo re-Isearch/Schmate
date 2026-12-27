@@ -71,6 +71,12 @@ size_t audit() {
                 std::vector<float> expected(n);
                 for (size_t i=0;i<n;++i)
                     expected[i]=reference.distance(r.data()+i*(dim/8+16));
+                std::vector<uint8_t> prefix(dim/8+16);
+                for (size_t i=0;i<n;++i) {
+                    batch.copy_prefix(i,prefix);
+                    require(std::memcmp(prefix.data(),r.data()+i*prefix.size(),prefix.size())==0,
+                            "coarse prefix reconstruction mismatch");
+                }
                 std::fill(r.begin(),r.end(),0); // no dependency on original records
                 for (ScorePolicy policy : {ScorePolicy::Precise,ScorePolicy::Relaxed}) {
                     std::vector<float> out(n+2,std::numeric_limits<float>::quiet_NaN());
@@ -116,6 +122,12 @@ void invalid_inputs() {
     reject([&]{ auto bad=r; put(bad.data()+12+bytes,nan); CoarseBatch x(d,bad); });
     reject([&]{ auto bad=r; put(bad.data()+12+bytes,-1.0f); CoarseBatch x(d,bad); });
     reject([&]{ auto bad=r; bad[16*(bytes+16)]^=1; CoarseBatch x(d,bad); });
+    std::vector<uint8_t> prefix(bytes+16);
+    reject([&]{ batch.copy_prefix(0,std::span<uint8_t>(prefix).first(prefix.size()-1)); });
+    bool out_of_range=false;
+    try { batch.copy_prefix(batch.size(),prefix); }
+    catch (const std::out_of_range&) { out_of_range=true; }
+    require(out_of_range,"out-of-range prefix row accepted");
     std::vector<float> out(batch.size());
     reject([&]{ prepared.score(batch,std::span<float>(out).first(out.size()-1)); });
     reject([&]{ prepared.score(batch,out,static_cast<ScorePolicy>(99)); });

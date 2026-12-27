@@ -24,6 +24,9 @@ public:
     CoarseBatch(size_t dim, std::span<const uint8_t> prefixes);
     size_t dimension() const noexcept { return dim_; }
     size_t size() const noexcept { return norms_.size(); }
+    // Recover one original RDH2 prefix for the existing residual estimator.
+    // Caller owns scratch of exactly dimension()/8 + 16 bytes.
+    void copy_prefix(size_t row, std::span<uint8_t> out) const;
     size_t payload_bytes() const noexcept {
         return signs_.size() + (norms_.size() + alphas_.size()) * sizeof(float);
     }
