@@ -179,40 +179,105 @@ static void check_shard_rollover_and_merge_guard(FakeEmbedder& embedder) {
     }
 }
 
-static void check_config_backwards_compat() {
+static void check_config_v5() {
     auto cfg = config();
     cfg.rabitq_centroid_k = 23;
     cfg.rabitq_training_sample = 128;
-    require(cfg.save_to_file("centroid_v4.hyp"),
-            "cannot write config with RaBitQ training parameters");
-    HnswConfig loaded;
-    require(loaded.load_from_file("centroid_v4.hyp"),
-            "cannot read current RaBitQ tuning config");
-    require(loaded.rabitq_centroid_k == 23 &&
-            loaded.rabitq_training_sample == 128,
-            "current config lost RaBitQ training parameters");
+    cfg.hare = HareConfig{HareResidual::R6, HareLayout::Transposed16,
+                          HareKernel::LUT8_B16, HarePrecision::FP32,
+                          HareSearch::TwoStage, 37, 1234567u};
 
-    // Simulate the end of the old v3 serializer: same prior fields, no appended
-    // K/sample, and an older version marker. Its values must default safely.
-    std::ifstream stream("centroid_v4.hyp", std::ios::binary);
-    std::string bytes((std::istreambuf_iterator<char>(stream)),
-                       std::istreambuf_iterator<char>());
-    require(bytes.size() > 2 + 2 * sizeof(size_t),
-            "serialized config too short for v3 fixture");
-    bytes.resize(bytes.size() - 2 * sizeof(size_t));
-    const uint16_t old_version = 3;
-    std::memcpy(bytes.data(), &old_version, sizeof(old_version));
-    {
-        std::ofstream out("centroid_v3.hyp", std::ios::binary);
-        out.write(bytes.data(), bytes.size());
-        require(bool(out), "cannot produce old-config fixture");
+    // Exercise the binary HnswConfig serializer, not just the enum validator.
+    auto round_trip = [&] (const char* path) {
+        require(cfg.validate(), "invalid v5 fixture settings");
+        require(cfg.save_to_file(path), "cannot write v5 config");
+        HnswConfig loaded;
+        require(loaded.load_from_file(path), "cannot read current v5 config");
+        require(loaded.mode() == cfg.mode() && loaded.metric() == cfg.metric(),
+                "v5 config changed the active centroid codec");
+        require(loaded.rabitq_centroid_k == cfg.rabitq_centroid_k &&
+                loaded.rabitq_training_sample == cfg.rabitq_training_sample,
+                "v5 config lost RaBitQ training parameters");
+        require(loaded.hare.residual == cfg.hare.residual &&
+                loaded.hare.layout == cfg.hare.layout &&
+                loaded.hare.kernel == cfg.hare.kernel &&
+                loaded.hare.precision == cfg.hare.precision &&
+                loaded.hare.search == cfg.hare.search &&
+                loaded.hare.candidates == cfg.hare.candidates &&
+                loaded.hare.seed == cfg.hare.seed,
+                "v5 config lost HARE preferences");
+    };
+    round_trip("centroid_v5.hyp");
+    // A second valid bundle exercises the non-default search strategy.
+    cfg.hare = HareConfig{HareResidual::R4, HareLayout::Interleaved,
+                          HareKernel::Scalar, HarePrecision::FP64,
+                          HareSearch::Exhaustive, 19, 7654321u};
+    round_trip("centroid_v5_exhaustive.hyp");
+
+    std::ifstream stream("centroid_v5.hyp", std::ios::binary);
+    require(bool(stream), "cannot open v5 fixture");
+    const std::string bytes((std::istreambuf_iterator<char>(stream)),
+                            std::istreambuf_iterator<char>());
+    // V5 appends five u8 enums, one u64 candidate count, and one u32 seed.
+    // V4 added two size_t centroid controls; v2 added policy and cache size.
+    constexpr size_t hare_suffix = 5 * sizeof(uint8_t) +
+                                   sizeof(uint64_t) + sizeof(uint32_t);
+    constexpr size_t centroid_suffix = 2 * sizeof(size_t);
+    constexpr size_t policy_suffix = sizeof(uint8_t) + sizeof(size_t);
+    require(bytes.size() > sizeof(uint16_t) + hare_suffix +
+                           centroid_suffix + policy_suffix,
+            "serialized config too short for legacy fixtures");
+    uint16_t version = 0;
+    std::memcpy(&version, bytes.data(), sizeof(version));
+    require(version == 5, "current config did not write version 5");
+
+    auto write_fixture = [](const std::string& path, const std::string& contents) {
+        std::ofstream out(path, std::ios::binary);
+        require(bool(out), "cannot open config fixture for writing");
+        out.write(contents.data(), contents.size());
+        out.close();
+        require(bool(out), "cannot write config fixture");
+    };
+
+    // V5 intentionally rejects v1-v4 rather than silently migrating them.
+    // Reconstruct their serialized field lengths, not merely a corrupt v5
+    // file, and check that the rejection is specifically at the version gate.
+    for (uint16_t old_version : {1, 2, 3, 4}) {
+        auto old_bytes = bytes;
+        size_t remove = hare_suffix;
+        if (old_version < 4) remove += centroid_suffix;
+        if (old_version < 2) remove += policy_suffix;
+        old_bytes.resize(old_bytes.size() - remove);
+        std::memcpy(old_bytes.data(), &old_version, sizeof(old_version));
+        const auto path = "centroid_v" + std::to_string(old_version) + ".hyp";
+        write_fixture(path, old_bytes);
+        HnswConfig old;
+        std::ifstream in(path, std::ios::binary);
+        require(bool(in), "cannot open legacy config fixture");
+        bool rejected = false;
+        try {
+            old.load(in);
+        } catch (const std::runtime_error& e) {
+            require(std::string(e.what()) == "Unsupported config version",
+                    "legacy config rejected for the wrong reason");
+            rejected = true;
+        }
+        require(rejected, "legacy config accepted by v5 loader");
+        require(!old.load_from_file(path), "legacy config accepted by file loader");
     }
-    HnswConfig old;
-    require(old.load_from_file("centroid_v3.hyp"),
-            "previous v3 config should remain readable");
-    require(old.rabitq_centroid_k == 10 &&
-            old.rabitq_training_sample == 4096,
-            "old config did not restore safe default RaBitQ training controls");
+
+    auto truncated = bytes;
+    truncated.pop_back();
+    write_fixture("centroid_v5_truncated.hyp", truncated);
+    HnswConfig bad;
+    require(!bad.load_from_file("centroid_v5_truncated.hyp"),
+            "truncated v5 HARE preferences accepted");
+
+    auto invalid = bytes;
+    invalid[invalid.size() - hare_suffix] = char(7);
+    write_fixture("centroid_v5_invalid.hyp", invalid);
+    require(!bad.load_from_file("centroid_v5_invalid.hyp"),
+            "invalid v5 HARE residual depth accepted");
 }
 
 int main() {
@@ -224,7 +289,7 @@ int main() {
     fs::current_path(temp);
 
     FakeEmbedder embedder;
-    check_config_backwards_compat();
+    check_config_v5();
     check_immediate_and_reopen(embedder);
     check_deferred_and_small_corpus(embedder);
     check_shard_rollover_and_merge_guard(embedder);
