@@ -37,6 +37,7 @@ class PinnedGeneration {
 public:
     PinnedGeneration(const PinnedGeneration&) = delete;
     PinnedGeneration& operator=(const PinnedGeneration&) = delete;
+    const std::filesystem::path& root() const noexcept { return root_; }
     const SegmentManifest& manifest() const noexcept { return manifest_; }
     std::span<const BoundSegment* const> segments() const noexcept { return segments_; }
 };
@@ -59,6 +60,13 @@ public:
     SegmentManifest initialize(IndexSpec spec) const;
     // Lock-free read of a single immutable manifest inode.
     SegmentManifest read() const;
+
+    // Traverse the given manifest's checked label/offset companions in
+    // admission order, without mapping numerical files. As with pin,
+    // the caller retains referenced immutable bundles during traversal.
+    // All callback effects are provisional until this call returns.
+    void visit_metadata(const SegmentManifest& manifest,
+        const std::function<void(size_t,const OffsetEntry&)>& visit) const;
 
     // Admit the already published bundle outside the writer lock, then
     // reread the current manifest under flock and append its descriptor.

@@ -98,9 +98,10 @@ struct ReadMetadata {
     std::vector<size_t> labels;
     uint64_t checksum;
 };
-ReadMetadata read_metadata(const std::filesystem::path& path,
-                           const MemoryIndex& index,size_t limit) {
-    const size_t bytes=metadata_bytes(index.size(),limit);
+uint64_t visit_metadata(const std::filesystem::path& path,size_t rows,
+    uint64_t numerical_checksum,size_t limit,
+    const std::function<void(size_t,const OffsetEntry&)>& visit) {
+    const size_t bytes=metadata_bytes(rows,limit);
     if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path)) ||
         std::filesystem::file_size(path)!=header_size+bytes+trailer_size)
         throw std::invalid_argument("HARE bundle metadata file length or type mismatch");
@@ -112,17 +113,15 @@ ReadMetadata read_metadata(const std::filesystem::path& path,
     if (!std::equal(magic.begin(),magic.end(),header.begin()) ||
         get_le(header.data()+8,4)!=version ||
         get_le(header.data()+12,4)!=header_size ||
-        get_le(header.data()+16,8)!=index.size() ||
-        get_le(header.data()+24,8)!=index.mapped_snapshot_checksum() ||
+        get_le(header.data()+16,8)!=rows ||
+        get_le(header.data()+24,8)!=numerical_checksum ||
         get_le(header.data()+32,4)!=entry_size ||
         get_le(header.data()+36,4)!=0 ||
         get_le(header.data()+40,8)!=bytes)
         throw std::invalid_argument("HARE bundle metadata header or numerical binding mismatch");
-    std::vector<OffsetEntry> result(index.size());
-    std::vector<size_t> labels(index.size());
     std::array<uint8_t,entry_size> row{};
-    for (size_t i=0;i<result.size();++i) {
-        auto& entry=result[i];
+    for (size_t i=0;i<rows;++i) {
+        OffsetEntry entry{};
         read_bytes(in,row.data(),row.size(),&hash);
         entry.sid=std::bit_cast<int64_t>(get_le(row.data(),8));
         entry.file_start=std::bit_cast<int64_t>(get_le(row.data()+8,8));
@@ -133,14 +132,28 @@ ReadMetadata read_metadata(const std::filesystem::path& path,
         const auto label=get_le(row.data()+36,8);
         if (label>std::numeric_limits<size_t>::max())
             throw std::invalid_argument("HARE bundle label exceeds host range");
-        labels[i]=static_cast<size_t>(label);
+        visit(static_cast<size_t>(label),entry);
     }
     std::array<uint8_t,trailer_size> trailer{};
     read_bytes(in,trailer.data(),trailer.size());
     if (get_le(trailer.data(),trailer.size())!=hash.value ||
         in.peek()!=std::char_traits<char>::eof() || in.bad())
         throw std::invalid_argument("HARE bundle metadata checksum or length mismatch");
-    return {std::move(result),std::move(labels),hash.value};
+    return hash.value;
+}
+
+ReadMetadata read_metadata(const std::filesystem::path& path,
+                           const MemoryIndex& index,size_t limit) {
+    (void)metadata_bytes(index.size(),limit);
+    ReadMetadata result;
+    result.offsets.reserve(index.size());
+    result.labels.reserve(index.size());
+    result.checksum=visit_metadata(path,index.size(),index.mapped_snapshot_checksum(),limit,
+        [&](size_t label,const OffsetEntry& entry) {
+            result.offsets.push_back(entry);
+            result.labels.push_back(label);
+        });
+    return result;
 }
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -187,6 +200,17 @@ void sync_metadata(const std::filesystem::path& path) {
 }
 #endif
 } // namespace
+
+void BoundSegment::visit_bundle_metadata(const std::filesystem::path& directory,
+    size_t rows,uint64_t numerical_checksum,uint64_t metadata_checksum,
+    const std::function<void(size_t,const OffsetEntry&)>& visit) {
+    if (!visit || !std::filesystem::is_directory(std::filesystem::symlink_status(directory)))
+        throw std::invalid_argument("HARE metadata traversal requires a stable bundle and visitor");
+    const auto checksum=visit_metadata(directory/"offsets.hoff",rows,numerical_checksum,
+                                      std::numeric_limits<size_t>::max(),visit);
+    if (checksum!=metadata_checksum)
+        throw std::invalid_argument("HARE manifest metadata identity mismatch");
+}
 
 BoundSegment BoundSegment::map_bundle(const std::filesystem::path& directory,
                                       size_t max_payload_bytes,size_t max_metadata_bytes,

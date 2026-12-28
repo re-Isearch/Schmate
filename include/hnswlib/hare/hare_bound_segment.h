@@ -4,6 +4,7 @@
 #include "hare_memory_index.h"
 #include "OffsetFile.hpp"
 #include <optional>
+#include <functional>
 
 namespace hnswlib::hare {
 
@@ -81,6 +82,14 @@ public:
                                    size_t max_payload_bytes,size_t max_metadata_bytes,
                                    ResidencyPolicy residency = ResidencyPolicy::LockCoarse,
                                    ValidationPolicy validation = ValidationPolicy::Structural);
+
+    // Metadata-only traversal of a previously admitted immutable bundle.
+    // Bind to the manifest's expected checksums and row count; do not
+    // open or validate the numerical file. Callback side effects must be
+    // provisional until the entire metadata checksum has been verified.
+    static void visit_bundle_metadata(const std::filesystem::path& directory,
+        size_t rows,uint64_t numerical_checksum,uint64_t metadata_checksum,
+        const std::function<void(size_t,const OffsetEntry&)>& visit);
 
     // Same compatibility, lifetime, visibility and ordering as MemoryIndex.
     // Hits retain physical locators as well as a copy of the metadata.

@@ -14,6 +14,8 @@
 #include "SearchResult.hpp"
 
 #include <unordered_map>
+#include <unordered_set>
+#include <functional>
 #include <string>
 #include <fstream>
 #include <iostream>
@@ -23,7 +25,7 @@
 #include <optional>
 #include <fstream>
 
-namespace hnswlib::hare { class SourceView; class DurableAppend; }
+namespace hnswlib::hare { class SourceView; class DurableAppend; class PinnedGeneration; }
 
 struct Chunk {
     std::string text;
@@ -55,6 +57,7 @@ friend class ShardedIndex;
     std::shared_ptr<hnswlib::hare::DurableAppend> hare_queue_;
     bool hare_batch_finished_=false;
     bool hare_batch_poisoned_=false;
+    std::unordered_set<size_t> hare_pending_labels_;
     void require_graph_operation() const;
     size_t allocate_label_internal();
     void validate_hare_pending();
@@ -116,10 +119,11 @@ public:
     BertIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& n,
               HareReadOnly reader,void* ptr=nullptr);
     bool is_hare_reader() const noexcept { return bool(hare_view_); }
-    // Explicit, append-only deferred batch, in a dedicated name+".hare"
-    // root already initialized by ManifestStore. nullopt resumes a pending
-    // batch. One owner until destruction; flush finishes the batch.
-    // No implicit destructor flush, deletion, recycling or writer search.
+    // Explicit deferred batch in a dedicated name+".hare" root already
+    // initialized by ManifestStore. nullopt resumes a pending batch.
+    // One owner until destruction; flush finishes the batch.
+    // Published slots may be cleared/recycled; pending slots are protected.
+    // No implicit destructor flush, undelete or writer search.
     struct HareWriteBatch {
         size_t max_staged_bytes;
         size_t max_metadata_bytes;
@@ -128,6 +132,15 @@ public:
     BertIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& n,
               HareWriteBatch batch,void* ptr=nullptr);
     bool is_hare_writer() const noexcept { return bool(hare_queue_); }
+
+    // Capture a current numerical pin and OBN visibility at a safe point
+    // of this single-writer batch (no concurrent operations on it).
+    // Pending, not-yet-published labels are suppressed even when their
+    // replacement has identical source coordinates. The caller supplies
+    // source-level visibility and guarantees source lifetime as before.
+    std::shared_ptr<const hnswlib::hare::SourceView> capture_hare_view(
+        std::shared_ptr<const hnswlib::hare::PinnedGeneration> pin,
+        const std::function<bool(size_t,const OffsetEntry&)>& visible) const;
     ~BertIndex();
 
     const std::string      model_ident() const;

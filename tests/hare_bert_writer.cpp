@@ -1,6 +1,7 @@
-// Explicit append-only BertIndex route; model-free and graph-free.
+// Explicit deferred BertIndex route; model-free and graph-free.
 #include "BertIndex.hpp"
 #include "hnswlib/hare/hare_source_view.h"
+#include "hnswlib/hare/hare_durable_append.h"
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
@@ -59,10 +60,13 @@ void exact_obn(const std::string& name,size_t count) {
     require(std::filesystem::file_size(name+".obn")==16+count*sizeof(OffsetEntry),
             "HARE OBN reserved unused capacity or shrank");
 }
-std::shared_ptr<const SourceView> view(ManifestStore& store,const std::string& name,size_t n) {
-    auto pin=std::shared_ptr<const PinnedGeneration>(new PinnedGeneration(
+std::shared_ptr<const PinnedGeneration> pin_at(ManifestStore& store,size_t n) {
+    return std::shared_ptr<const PinnedGeneration>(new PinnedGeneration(
         store.pin(n*stride,n*bound_metadata_bytes,ResidencyPolicy::Pageable,
                   ValidationPolicy::Full)));
+}
+std::shared_ptr<const SourceView> view(ManifestStore& store,const std::string& name,size_t n) {
+    auto pin=pin_at(store,n);
     OffsetFile offsets(name+".obn",0,true);
     return std::make_shared<const SourceView>(pin,[&](size_t label,const OffsetEntry& e) {
         OffsetEntry current{};
@@ -193,12 +197,134 @@ void audit() {
     exact_obn(name,6);
     require(store.read().generation==4 && view(store,name,6)->size()==6,
             "recovered generation");
+
+    const auto all=[](size_t,const OffsetEntry&){return true;};
+    const auto before=pin_at(store,6);
+    const auto old_view=view(store,name,6);
+    BertIndex prior(model,cfg,name,BertIndex::HareReadOnly{old_view});
+    {
+        BertIndex writer(model,cfg,name,fresh(2,"seg-dq-recycle"));
+        writer.remove(0);
+        writer.remove(0); // idempotent; not two free-list entries
+        writer.remove(4);
+        require(writer.size()==4 && writer.label_count()==6,"cleared slot accounting");
+        require(writer.append("right recycled",10000)==0,"free-list front not reused");
+        require(writer.pending_vectors()==1 && writer.size()==4 &&
+                writer.label_count()==6,"recycled pending accounting");
+        exact_obn(name,6);
+        reject([&]{ writer.remove(0); });
+        reject([&]{ writer.remove(6); });
+        const auto during=writer.capture_hare_view(before,all);
+        require(during->size()==4 && !during->find_offset(0) && !during->find_offset(4),
+                "uncommitted replacement or deleted slot exposed");
+        require(prior.get_text_by_label(0)=="left alpha beta gamma",
+                "old view re-resolved recycled label");
+    }
+    {
+        BertIndex writer(model,cfg,name,resume(2));
+        require(writer.size()==4 && writer.pending_vectors()==1 &&
+                writer.label_count()==6,"restart of recycled and free slots");
+        require(writer.append("left recycled",10001)==4,"free slot not recovered");
+        exact_obn(name,6);
+        writer.flush();
+        require(writer.size()==6 && writer.pending_vectors()==0 &&
+                writer.label_count()==6,"recycled publication live count");
+        const auto now=pin_at(store,8);
+        reject([&]{ (void)writer.capture_hare_view(before,all); });
+        const auto visible=writer.capture_hare_view(now,all);
+        BertIndex reader(model,cfg,name,BertIndex::HareReadOnly{visible});
+        require(reader.get_text_by_label(0)=="right recycled" &&
+                reader.get_text_by_label(4)=="left recycled" &&
+                reader.size()==6 && prior.get_text_by_label(0)=="left alpha beta gamma",
+                "published recycled label association");
+    }
+    require(store.read().generation==5,"recycled manifest generation");
+    {
+        BertIndex writer(model,cfg,name,fresh(0,"seg-dq-delete-only"));
+        writer.remove(4); // highest SID, but retain historical high water
+        writer.flush();
+        require(writer.size()==5 && writer.label_count()==6,"delete-only flush");
+        require(writer.capture_hare_view(pin_at(store,8),all)->size()==5,
+                "delete-only visibility");
+    }
+    exact_obn(name,6);
+    require(store.read().generation==5,"delete-only flush rewrote manifest");
+    {
+        BertIndex writer(model,cfg,name,fresh(1,"seg-dq-auto-sid"));
+        require(writer.size()==5 && writer.label_count()==6,"deleted slot reopen");
+        require(writer.append("right auto")==4 && writer.get_sentence_id(4)==10002,
+                "recycling regressed automatic SID high water");
+        writer.flush();
+    }
+    exact_obn(name,6);
+    require(store.read().generation==6 && view(store,name,9)->size()==6,
+            "recovered high-water generation");
+
+    // Reconstruct the interruption state after writing a queued
+    // replacement and overwriting a cleared OBN with IDENTICAL metadata
+    // (as can occur in an external source backend). No new identity.
+    OffsetEntry identical{};
+    {
+        OffsetFile offsets(name+".obn",0,true);
+        identical=offsets.get(2);
+    }
+    const auto replacement=MockEmbedder::make("left changed vector");
+    {
+        DurableAppend pending(root,width,bound_metadata_bytes,"seg-dq-identical");
+        pending.append(replacement,2,identical);
+        pending.sync();
+    }
+    const auto identical_base=pin_at(store,9);
+    {
+        BertIndex writer(model,cfg,name,resume(1));
+        require(writer.size()==5 && writer.pending_vectors()==1 &&
+                writer.label_count()==6,"identical pending replacement count");
+        const auto masked=writer.capture_hare_view(identical_base,all);
+        require(masked->size()==5 && !masked->find_offset(2),
+                "identical metadata exposed superseded vector");
+    }
+    // Simulate process death after the manifest commit but before the
+    // pending file's removal. The writer must not count this slot twice.
+    {
+        auto numerical=std::make_shared<const MemoryIndex>(spec,replacement);
+        BoundSegment segment(numerical,{identical},{2});
+        segment.publish_bundle(std::filesystem::path(root)/"seg-dq-identical");
+        require(store.commit_pending("seg-dq-identical",stride,bound_metadata_bytes).generation==7,
+                "interrupted commit fixture");
+    }
+    {
+        BertIndex writer(model,cfg,name,resume(1));
+        require(writer.size()==6 && writer.pending_vectors()==1 &&
+                writer.label_count()==6,"already committed recycled slot counted twice");
+        const auto committed=pin_at(store,10);
+        const auto visible=writer.capture_hare_view(committed,all);
+        require(visible->size()==6 && visible->find_offset(2) &&
+                same(*visible->find_offset(2),identical) &&
+                visible->visibility().back()[0]==1,"committed replacement not visible");
+        writer.flush();
+        require(writer.size()==6 && writer.pending_vectors()==0 &&
+                store.read().generation==7,"committed recycling replay duplicated rows");
+    }
+    exact_obn(name,6);
+
+    // Metadata-only traversal binds to the manifest descriptor, not just
+    // a locally self-consistent companion. No numerical admission needed.
+    const auto active=store.read();
+    size_t visited=0;
+    store.visit_metadata(active,[&](size_t label,const OffsetEntry&) {
+        require(label<6,"historical metadata label");
+        ++visited;
+    });
+    require(visited==10,"metadata-only historical row count");
+    auto bad=active;
+    bad.entries[0].metadata_checksum^=1;
+    reject([&]{ store.visit_metadata(bad,[](size_t,const OffsetEntry&){}); });
 }
 }
 int main() {
     try {
         audit();
-        std::cout << "HARE BertIndex writer: exact grow-only OBN, no HNSW capacity reservation, chunking, encoded recovery, publication and old readers passed\n";
+        std::cout << "HARE BertIndex writer: grow-only OBN, chunking, recycled slots, pending/committed recovery, source visibility and old readers passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "HARE BertIndex writer: " << e.what() << '\n';

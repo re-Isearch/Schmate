@@ -479,49 +479,56 @@ BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
     const auto manifest=store.read();
     bool already_committed=false;
     for (const auto& entry : manifest.entries) {
-        if (entry.rows>std::numeric_limits<size_t>::max()-persisted_count)
-            throw std::length_error("HARE writer label range exhausted");
-        persisted_count+=entry.rows;
-        if (entry.name==hare_queue_->name()) {
-            if (entry.rows!=hare_queue_->size() || &entry!=&manifest.entries.back())
-                throw std::invalid_argument("HARE append-only recovery batch mismatch");
-            already_committed=true;
-        }
+        if (entry.name!=hare_queue_->name()) continue;
+        if (entry.rows!=hare_queue_->size() || &entry!=&manifest.entries.back())
+            throw std::invalid_argument("HARE recovery batch mismatch");
+        already_committed=true;
     }
-    const size_t extra=already_committed?0:hare_queue_->size();
-    if (extra>std::numeric_limits<size_t>::max()-persisted_count)
-        throw std::length_error("HARE writer label range exhausted");
-    const size_t expected=persisted_count+extra;
     const auto bytes=file_size(offsets_path);
-    // Dedicated append-only namespace from creation: slots 0..expected-1,
-    // no holes, reuse or independent append writers. No graph reservation.
-    if (bytes>0) {
+    // Retained OBN length is the slot high-water mark, including cleared
+    // slots. A manifest can have more physical rows than there are labels.
+    if (bytes>=0) {
         OffsetFile probe(offsets_path,0,true);
-        size_t count=0;
-        probe.for_each([&](size_t label,const OffsetEntry& e) {
-            if (label!=count || !e.is_valid())
-                throw std::invalid_argument("HARE append-only OBN has holes");
-            ++count;
+        next_label=OffsetFile::current_capacity(static_cast<size_t>(bytes));
+        std::vector<bool> matches(next_label,false);
+        // Only metadata companions: do not open, lock or scan the vectors.
+        // Later occurrences overwrite earlier matches for the same label.
+        // Preserve the auto SID high water even when a slot was deleted.
+        store.visit_metadata(manifest,[&](size_t slot,const OffsetEntry& e) {
+            OffsetEntry current{};
+            if (!probe.try_get(slot,current) || !e.is_valid())
+                throw std::invalid_argument("HARE committed row/OBN label mismatch");
+            matches[slot]=current.is_valid() && same_hare_offset(e,current);
             auto_sentence_id=std::max(auto_sentence_id.load(),e.sid);
         });
-        if (count!=expected)
-            throw std::invalid_argument("HARE OBN/manifest/pending row count mismatch");
-        size_t label=expected-hare_queue_->size();
         hare_queue_->visit_pending([&](size_t slot,const OffsetEntry& e) {
             OffsetEntry current{};
-            if (slot!=label++ || !probe.try_get(slot,current) || !same_hare_offset(e,current))
+            if (!e.is_valid() || !probe.try_get(slot,current) ||
+                !same_hare_offset(e,current) ||
+                !hare_pending_labels_.insert(slot).second)
                 throw std::invalid_argument("HARE pending row/OBN association mismatch");
+            auto_sentence_id=std::max(auto_sentence_id.load(),e.sid);
         });
-    } else if (expected) {
-        throw std::invalid_argument("HARE writer missing populated OBN");
+        size_t cursor=0;
+        probe.for_each([&](size_t slot,const OffsetEntry& e) {
+            while (cursor<slot) free_labels.push(cursor++);
+            cursor=slot+1;
+            const bool pending=hare_pending_labels_.count(slot)!=0;
+            if ((!pending || already_committed) && !matches[slot])
+                throw std::invalid_argument("HARE occupied OBN slot has no matching current row");
+            if (!pending || already_committed) ++persisted_count;
+            auto_sentence_id=std::max(auto_sentence_id.load(),e.sid);
+        });
+        while (cursor<next_label) free_labels.push(cursor++);
+    } else {
+        // Even a completely deleted corpus retains its OBN header/slots.
+        if (!manifest.entries.empty() || hare_queue_->size())
+            throw std::invalid_argument("HARE writer missing retained OBN");
     }
-    next_label=expected;
     deferred_count=hare_queue_->size();
     if (!open_sentences())
         throw std::runtime_error("Cannot open HARE writable sentence store");
-    // Open only the existing/required slots, never cfg.max_elements.
-    // The retained OBN grows exactly on demand and is never shrunk on close.
-    offsets=std::make_unique<OffsetFile>(offsets_path,expected,false,true);
+    offsets=std::make_unique<OffsetFile>(offsets_path,next_label,false,true);
     validate_hare_pending();
 #else
     (void)batch;
@@ -534,14 +541,16 @@ void BertIndex::validate_hare_pending() {
     if (!hare_queue_ || hare_batch_finished_ || hare_batch_poisoned_)
         throw std::logic_error("HARE batch closed or requires recovery");
     check_hare_codec_config(cfg,embedder.embedding_dim(),hare_queue_->spec());
-    if (hare_queue_->size()>next_label)
-        throw std::logic_error("HARE pending row count exceeds label range");
+    if (hare_pending_labels_.size()!=hare_queue_->size())
+        throw std::logic_error("HARE pending label count mismatch");
     const bool local=sentences->backend_id()=="file";
     const auto source_bytes=local?sentences->size():0;
-    size_t expected=next_label-hare_queue_->size();
+    std::unordered_set<size_t> seen;
     hare_queue_->visit_pending([&](size_t slot,const OffsetEntry& e) {
         OffsetEntry current{};
-        if (slot!=expected++ || !offsets->try_get(slot,current) || !same_hare_offset(e,current))
+        if (slot>=next_label || !hare_pending_labels_.count(slot) ||
+            !seen.insert(slot).second || !e.is_valid() ||
+            !offsets->try_get(slot,current) || !same_hare_offset(e,current))
             throw std::invalid_argument("HARE pending row/OBN association mismatch");
         if (local && (e.file_start<0 || e.file_end<=e.file_start ||
                       static_cast<uint64_t>(e.file_end)>source_bytes))
@@ -562,33 +571,79 @@ size_t BertIndex::append_hare_chunk(const Chunk& chunk,const std::vector<float>&
         std::any_of(emb.begin(),emb.end(),[](float v){return !std::isfinite(v);}) ||
         std::all_of(emb.begin(),emb.end(),[](float v){return v==0.0f;}))
         throw std::invalid_argument("Invalid HARE append input");
-    const size_t label=allocate_label_internal();
-    bool offset_attempted=false;
+    const bool recycled=!free_labels.empty();
+    if (!recycled && next_label==std::numeric_limits<size_t>::max())
+        throw std::length_error("HARE label range exhausted");
+    // Reserve the existing free-list front (or next slot) without
+    // consuming it until the queue and offset write have both succeeded.
+    const size_t label=recycled?free_labels.front():next_label;
+    if (!hare_pending_labels_.insert(label).second)
+        throw std::logic_error("HARE allocator selected a pending label");
+    bool queued=false;
     try {
+        OffsetEntry current{};
+        if (offsets->try_get(label,current) && current.is_valid())
+            throw std::logic_error("HARE allocator selected an occupied label");
         const int64_t start=sentences->append(chunk.text);
         if (start<0 || chunk.text.size()>static_cast<size_t>(std::numeric_limits<int64_t>::max()-start))
             throw std::runtime_error("Cannot append HARE source chunk");
         const OffsetEntry e{sid,start,start+static_cast<int64_t>(chunk.text.size()),
             static_cast<uint32_t>(chunk.start_token),static_cast<uint32_t>(chunk.end_token),span};
-        offset_attempted=true;
-        offsets->set(label,e);
+        // Leave the OBN slot cleared until the replacement is encoded
+        // in the queue. Otherwise death before queue append could expose
+        // an old vector whose source coordinates happen to be identical.
         hare_queue_->append(emb,label,e);
+        queued=true;
+        deferred_count=hare_queue_->size();
+        offsets->set(label,e);
     } catch (...) {
-        // Ordinary queue write failure rolls back the slot. Unused source
-        // bytes may remain. Process interruption here is detected on open.
-        if (offset_attempted) {
-            try { offsets->set(label,{}); }
-            catch (...) { hare_batch_poisoned_=true; }
-        }
-        if (!hare_batch_poisoned_) --next_label;
+        // If a checked queue record was written but its slot write failed,
+        // keep the evidence and refuse further operations until recovery.
+        // Failed encoding/source writes leave the free slot unconsumed.
+        if (queued) hare_batch_poisoned_=true;
+        else hare_pending_labels_.erase(label);
         throw;
     }
-    deferred_count=hare_queue_->size();
+    (void)allocate_label_internal();
     ++dirty_count;
     if (cfg.flush_offsets_each) offsets->flush(label);
     return label;
 #else
     (void)chunk; (void)emb; (void)sid; (void)span;
+    throw std::logic_error("HARE writer disabled");
+#endif
+}
+
+std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view(
+    std::shared_ptr<const hare::PinnedGeneration> pin,
+    const std::function<bool(size_t,const OffsetEntry&)>& visible) const {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!hare_queue_ || hare_batch_poisoned_ || !pin || !visible)
+        throw std::invalid_argument("HARE capture requires an intact writer, pin and visibility predicate");
+    const auto root=std::filesystem::absolute(name+".hare");
+    if (pin->root()!=root)
+        throw std::invalid_argument("HARE capture pin belongs to another root");
+    hare::ManifestStore store(root);
+    const auto active=store.read();
+    const auto& m=pin->manifest();
+    if (m.generation!=active.generation || m.entries!=active.entries ||
+        m.spec.dimension!=active.spec.dimension ||
+        m.spec.residual_bits!=active.spec.residual_bits ||
+        m.spec.transform_seed!=active.spec.transform_seed)
+        throw std::invalid_argument("HARE capture requires the current manifest pin");
+    const bool committed=std::any_of(active.entries.begin(),active.entries.end(),
+        [&](const auto& entry){ return entry.name==hare_queue_->name(); });
+    return std::make_shared<const hare::SourceView>(std::move(pin),
+        [&](size_t label,const OffsetEntry& e) {
+            // Merely comparing OBN coordinates is insufficient when
+            // an unpublished replacement has identical metadata.
+            if (!committed && hare_pending_labels_.count(label)) return false;
+            OffsetEntry current{};
+            return offsets->try_get(label,current) && current.is_valid() &&
+                   same_hare_offset(current,e) && visible(label,e);
+        });
+#else
+    (void)pin; (void)visible;
     throw std::logic_error("HARE writer disabled");
 #endif
 }
@@ -1183,8 +1238,10 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
     if (hare_queue_) {
         // Capacity belongs to this batch, not the HNSW configuration.
         // Preflight all chunks before writing source bytes or offsets.
+        const size_t new_slots=chunks.size()>free_labels.size()
+            ? chunks.size()-free_labels.size():0;
         if (chunks.size()>hare_queue_->remaining_rows() ||
-            chunks.size()>std::numeric_limits<size_t>::max()-next_label)
+            new_slots>std::numeric_limits<size_t>::max()-next_label)
             throw std::length_error("HARE batch capacity exhausted");
         if (insert_raw) {
             std::vector<float> emb;
@@ -1470,6 +1527,26 @@ std::vector<size_t> BertIndex::find_labels_by_sid(int64_t sid) const
 
 
 void BertIndex::remove(size_t label) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_queue_) {
+        if (hare_batch_finished_ || hare_batch_poisoned_)
+            throw std::logic_error("HARE batch closed or requires recovery");
+        if (hare_pending_labels_.count(label))
+            throw std::logic_error("Cannot recycle a pending HARE label; publish its batch first");
+        OffsetEntry current{};
+        if (label>=next_label || !offsets->try_get(label,current))
+            throw std::out_of_range("HARE remove label out of range");
+        if (!current.is_valid()) return; // already cleared, no duplicate free slot
+        if (!persisted_count) throw std::logic_error("HARE live row count underflow");
+        offsets->set(label,{});
+        --persisted_count;
+        try { free_labels.push(label); }
+        catch (...) { hare_batch_poisoned_=true; throw; }
+        ++dirty_count;
+        if (cfg.flush_offsets_each) offsets->flush(label);
+        return;
+    }
+#endif
     require_graph_operation();
     if (deferred_count) flush(); // A queued label must exist before it can be deleted.
     ensure_graph(true, std::max<size_t>(1, next_label));
@@ -1823,9 +1900,11 @@ void BertIndex::flush() {
         offsets->sync();
         validate_hare_pending();
         (void)hare_queue_->flush();
-        // On recovery after manifest commit, next_label already includes
-        // the committed pending rows. Do not count them twice.
-        persisted_count=next_label;
+        // All occupied slots now have a committed row, including a
+        // recovered already-published pending batch. Physical row count
+        // can exceed this live count after slot recycling.
+        persisted_count=next_label-free_labels.size();
+        hare_pending_labels_.clear();
         deferred_count=0;
         dirty_count=0;
         hare_batch_finished_=true;
@@ -2309,20 +2388,17 @@ size_t BertIndex::allocate_label() {
 }
 
 size_t BertIndex::allocate_label_internal() {
-    if (is_hare_writer()) {
-        // No HNSW max_elements reservation or limit. This first writer is
-        // append-only; recycling remains a separate integration step.
-        if (next_label==std::numeric_limits<size_t>::max())
-            throw std::length_error("HARE label range exhausted");
-        return next_label++;
-    }
     if (!free_labels.empty()) {
         size_t lbl = free_labels.front();
         free_labels.pop();
         return lbl;
     }
 
-    if (next_label >= cfg.max_elements) {
+    if (is_hare_writer()) {
+        // No graph reservation. Reuse the same free-label queue first.
+        if (next_label==std::numeric_limits<size_t>::max())
+            throw std::length_error("HARE label range exhausted");
+    } else if (next_label >= cfg.max_elements) {
         throw std::runtime_error("allocate_label: HNSW capacity exceeded");
     }
 

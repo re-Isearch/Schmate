@@ -289,6 +289,15 @@ SegmentManifest ManifestStore::initialize(IndexSpec spec) const {
 SegmentManifest ManifestStore::read() const {
     return read_manifest(root_);
 }
+
+void ManifestStore::visit_metadata(const SegmentManifest& manifest,
+    const std::function<void(size_t,const OffsetEntry&)>& visit) const {
+    (void)check_manifest(manifest);
+    if (!visit) throw std::invalid_argument("missing HARE metadata visitor");
+    for (const auto& entry : manifest.entries)
+        BoundSegment::visit_bundle_metadata(root_/entry.name,entry.rows,
+            entry.numerical_checksum,entry.metadata_checksum,visit);
+}
 SegmentManifest ManifestStore::append(const std::string& name,size_t max_payload_bytes,
                                       size_t max_metadata_bytes) const {
     if (detail::durable_name(name))
