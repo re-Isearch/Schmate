@@ -296,6 +296,16 @@ SegmentManifest ManifestStore::append(const std::string& name,size_t max_payload
     publish_manifest(root_,m);
     return m;
 }
+SegmentManifest ManifestStore::publish_append(const std::string& name,
+    const BoundSegment& segment,ValidationPolicy validation) const {
+    check_name(name);
+    if (!same_spec(read().spec,segment.index().spec()))
+        throw std::invalid_argument("incompatible HARE append codec");
+    if (segment.size()>std::numeric_limits<size_t>::max()/36)
+        throw std::length_error("HARE append metadata size overflow");
+    segment.publish_bundle(root_/name,validation);
+    return append(name,segment.index().payload_bytes(),segment.size()*36);
+}
 std::optional<SegmentManifest> ManifestStore::replace_prefix(
     const SegmentManifest& base,size_t prefix_count,const std::string& name,
     size_t max_payload_bytes,size_t max_metadata_bytes) const {

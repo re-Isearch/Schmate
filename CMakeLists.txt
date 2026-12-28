@@ -311,6 +311,17 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
             set_target_properties(hare_manifest_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
             add_test(NAME hare_manifest COMMAND hare_manifest_test)
             set_tests_properties(hare_manifest PROPERTIES TIMEOUT 60)
+            add_library(hare_deferred_append STATIC src/hare_deferred_append.cpp)
+            target_link_libraries(hare_deferred_append PUBLIC hare_manifest)
+            target_compile_options(hare_deferred_append PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_deferred_append PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_executable(hare_deferred_append_test tests/hare_deferred_append.cpp)
+            target_link_libraries(hare_deferred_append_test PRIVATE hare_deferred_append Threads::Threads)
+            target_compile_options(hare_deferred_append_test PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_deferred_append_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_test(NAME hare_deferred_append COMMAND hare_deferred_append_test)
             add_executable(hare_check tools/hare_check.cpp)
             target_link_libraries(hare_check PRIVATE hare_memory_index)
             target_compile_options(hare_check PRIVATE

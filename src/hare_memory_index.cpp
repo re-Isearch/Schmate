@@ -473,6 +473,71 @@ void copy_t16_signs(CoarseView source,std::span<uint8_t> target,
 
 } // namespace
 
+struct EncodedBatchBuilder::Impl {
+    const IndexSpec spec;
+    SpaceRaBitQDense codec;
+    const size_t coarse_stride, residual_stride, row_width, budget;
+    std::vector<uint8_t> prefixes, residuals, scratch;
+
+    Impl(IndexSpec s,size_t limit)
+        : spec(checked_spec(s)),
+          codec(spec.dimension,false,spec.residual_bits,true,spec.transform_seed),
+          coarse_stride(codec.coarse_data_size()),
+          residual_stride(codec.get_data_size()-coarse_stride),
+          row_width(coarse_stride+residual_stride),budget(limit),scratch(row_width) {}
+};
+
+EncodedBatchBuilder::EncodedBatchBuilder(IndexSpec spec,size_t max_staged_bytes)
+    : impl_(std::make_unique<Impl>(spec,max_staged_bytes)) {}
+EncodedBatchBuilder::~EncodedBatchBuilder() = default;
+IndexSpec EncodedBatchBuilder::spec() const noexcept { return impl_->spec; }
+size_t EncodedBatchBuilder::size() const noexcept {
+    return impl_->prefixes.size()/impl_->coarse_stride;
+}
+size_t EncodedBatchBuilder::staged_bytes() const noexcept {
+    return impl_->prefixes.size()+impl_->residuals.size();
+}
+bool EncodedBatchBuilder::can_append() const noexcept {
+    return impl_->row_width<=impl_->budget-staged_bytes();
+}
+void EncodedBatchBuilder::append(std::span<const float> row) {
+    auto& d=*impl_;
+    if (row.size()!=d.spec.dimension)
+        throw std::invalid_argument("HARE append row dimension mismatch");
+    if (!can_append())
+        throw std::length_error("HARE encoded staging budget exhausted");
+    // Encoding can throw, but it touches only the one-row scratch buffer.
+    d.codec.quantize(row.data(),d.scratch.data());
+    const size_t bytes=d.spec.dimension/8;
+    if (!nonnegative_finite(read_f32(d.scratch.data()+8+bytes)) ||
+        !nonnegative_finite(read_f32(d.scratch.data()+12+bytes)))
+        throw std::invalid_argument("invalid HARE staged coarse factor");
+    check_residual(d.scratch.data()+d.coarse_stride);
+
+    const size_t previous=d.prefixes.size();
+    d.prefixes.insert(d.prefixes.end(),d.scratch.begin(),
+                      d.scratch.begin()+d.coarse_stride);
+    try {
+        d.residuals.insert(d.residuals.end(),d.scratch.begin()+d.coarse_stride,
+                           d.scratch.end());
+    } catch (...) {
+        // uint8_t vector insertion has the strong guarantee. Shrinking
+        // the first vector restores the prior complete-row association.
+        d.prefixes.resize(previous);
+        throw;
+    }
+}
+MemoryIndex EncodedBatchBuilder::build() const {
+    const auto& d=*impl_;
+    CoarseBatch coarse(d.spec.dimension,d.prefixes);
+    return MemoryIndex(std::make_unique<MemoryIndex::Impl>(
+        d.spec,std::move(coarse),d.residuals));
+}
+void EncodedBatchBuilder::clear() noexcept {
+    std::vector<uint8_t>().swap(impl_->prefixes);
+    std::vector<uint8_t>().swap(impl_->residuals);
+}
+
 MemoryIndex MemoryIndex::merge_segments(
     std::span<const MemoryIndex* const> segments,size_t max_payload_bytes,
     std::span<const VisibilityMask> visibility) {

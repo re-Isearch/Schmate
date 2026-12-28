@@ -52,6 +52,7 @@ class MemoryIndex {
     struct Impl;
     std::unique_ptr<const Impl> impl_;
     explicit MemoryIndex(std::unique_ptr<const Impl> impl);
+    friend class EncodedBatchBuilder;
 public:
     MemoryIndex(IndexSpec spec, std::span<const float> rows);
     ~MemoryIndex();
@@ -134,6 +135,33 @@ public:
     static MemoryIndex merge_segments(
         std::span<const MemoryIndex* const> segments, size_t max_payload_bytes,
         std::span<const VisibilityMask> visibility = {});
+};
+
+// Single-writer, bounded staging of already encoded rows. Append encodes
+// once using a reusable codec; build packs the stored prefixes and copies
+// residuals, never re-encodes FP32. Not a durable queue or search index.
+// The byte budget counts the logical pending native code bytes (including
+// the two prefix markers), NOT allocator capacity, scratch or peak RSS.
+class EncodedBatchBuilder {
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+public:
+    EncodedBatchBuilder(IndexSpec spec,size_t max_staged_bytes);
+    ~EncodedBatchBuilder();
+    EncodedBatchBuilder(const EncodedBatchBuilder&) = delete;
+    EncodedBatchBuilder& operator=(const EncodedBatchBuilder&) = delete;
+
+    IndexSpec spec() const noexcept;
+    size_t size() const noexcept;
+    size_t staged_bytes() const noexcept;
+    bool can_append() const noexcept;
+    // Bad shape, nonfinite/overflowing coordinates, budget exhaustion or
+    // allocation failure leave the previously staged rows unchanged.
+    void append(std::span<const float> row);
+    // Keep staging intact, including on failure, for a later flush retry.
+    MemoryIndex build() const;
+    // Release staged buffers; retain the codec and one-row scratch.
+    void clear() noexcept;
 };
 
 } // namespace hnswlib::hare

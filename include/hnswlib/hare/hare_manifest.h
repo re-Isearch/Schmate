@@ -60,6 +60,13 @@ public:
     SegmentManifest append(const std::string& name,size_t max_payload_bytes,
                            size_t max_metadata_bytes) const;
 
+    // Validate the fresh name/codec before writing the immutable bundle,
+    // then append its descriptor. No existing segment is opened. Failure
+    // before manifest commit may leave an inactive completed bundle;
+    // callers retain staged data and retry using a NEW unique name.
+    SegmentManifest publish_append(const std::string& name,const BoundSegment& segment,
+        ValidationPolicy validation=ValidationPolicy::Structural) const;
+
     // Publish an unfiltered consolidation of the first prefix_count
     // entries of base, previously read from THIS store. Caller built and
     // published the replacement outside the lock. Its row count must
