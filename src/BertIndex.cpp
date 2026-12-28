@@ -8,6 +8,9 @@
 #include "Logger.hpp"
 #include "StringUtils.hpp"
 #include "StringEmbedding.hpp"
+#if defined(SCHMATE_ENABLE_HARE_READER)
+#include "hnswlib/hare/hare_source_view.h"
+#endif
 
 #include <sstream>
 #include <chrono>
@@ -67,7 +70,7 @@ const std::string   BertIndex::model_ident() const {
    val += "-";
    val += embedder.model_name();
    val += ":";
-   val += index->storage_name();
+   val += is_hare_reader() ? std::string("HARE") : index->storage_name();
    return val;
 }
 
@@ -375,6 +378,71 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
 #endif
 }
 
+void BertIndex::require_graph_operation() const {
+    if (is_hare_reader())
+        throw std::logic_error("Operation is not supported by the read-only HARE route");
+}
+
+#if defined(SCHMATE_ENABLE_HARE_READER)
+namespace {
+// The current numerical backend is fixed QU8/T16 and precise scoring.
+// Research layout/kernel/table-precision settings are not runtime selectors.
+void check_hare_reader_config(const HnswConfig& cfg,size_t dimension,
+                              const hare::SourceView& view) {
+    const auto spec=view.pin().manifest().spec;
+    if (cfg.metric()!=Metric::L2 || cfg.enable_rescoring() ||
+        cfg.normalize_embeddings || cfg.matryoshka_dim)
+        throw std::invalid_argument("HARE reader requires L2 without extra normalization, truncation or original-vector rescoring");
+    if (spec.dimension!=dimension ||
+        spec.residual_bits!=static_cast<unsigned>(cfg.hare.residual) ||
+        spec.transform_seed!=cfg.hare.seed)
+        throw std::invalid_argument("HARE reader configuration/manifest codec mismatch");
+    if ((cfg.hare.search!=HareSearch::TwoStage && cfg.hare.search!=HareSearch::Exhaustive) ||
+        (cfg.hare.search==HareSearch::TwoStage && !cfg.hare.candidates))
+        throw std::invalid_argument("invalid HARE reader candidate policy");
+}
+hare::SearchOptions hare_search_options(const HnswConfig& cfg,size_t k,size_t eligible) {
+    if (!k) throw std::invalid_argument("HARE reader requires positive k");
+    if (cfg.hare.search==HareSearch::Exhaustive)
+        return {k,std::max(k,eligible),hare::ScorePolicy::Precise};
+    if (cfg.hare.candidates<k)
+        throw std::invalid_argument("HARE candidate budget is smaller than k");
+    return {k,cfg.hare.candidates,hare::ScorePolicy::Precise};
+}
+}
+#endif
+
+BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
+                     HareReadOnly reader,void* ptr)
+    : embedder(emb),cfg(c),hare_view_(std::move(reader.view)),name(n),
+      opaque_ptr(ptr),searchOnly(true) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!hare_view_)
+        throw std::invalid_argument("HARE reader requires a pinned source view");
+    check_hare_reader_config(cfg,embedder.embedding_dim(),*hare_view_);
+    if (cfg.default_search_mode!=SearchModes::Knn)
+        throw std::invalid_argument("HARE reader currently supports kNN only");
+    initialize_model_profile();
+    metric=Metric::L2;
+    sentences_path=full_storage_path(name+IndexFileExtensions::sentences);
+    offsets_path=full_storage_path(name+IndexFileExtensions::offsets);
+    index_path=full_storage_path(name+IndexFileExtensions::hnsw);
+    // Do not reopen mutable OBN or load/create an HNSW graph.
+    persisted_count=hare_view_->size();
+    for (const auto* segment : hare_view_->pin().segments()) {
+        for (size_t label : segment->labels()) {
+            if (label==std::numeric_limits<size_t>::max())
+                throw std::length_error("HARE label exceeds label_count range");
+            next_label=std::max(next_label,label+1);
+        }
+    }
+    if (!open_sentences())
+        throw std::runtime_error("Cannot open HARE read-only sentence store");
+#else
+    throw std::logic_error("HARE BertIndex reader was not enabled at build time");
+#endif
+}
+
 // TODO: add a reset_search_ctrl()
 //
 // This would reset the epsilon and ef to the values in the main
@@ -382,6 +450,7 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
 //
 
 void BertIndex::clear() {
+    require_graph_operation();
     if (searchOnly) {
        LOG_INFO_S() << "[clear] Can't clear  " << name << " as its set searchOnly";
        return;
@@ -725,6 +794,7 @@ std::vector<Chunk> BertIndex::chunk_tokens(const std::string &sentence) {
 // Append (auto generate sentence_id) -> returns label
 
 size_t BertIndex::append(const string_view sentence) {
+    require_graph_operation();
    if (auto_sentence_id == 0) {
      // compute max SID
      offsets->for_each([&](size_t, const OffsetEntry &e) {
@@ -1199,11 +1269,15 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
 
 std::vector<size_t> BertIndex::find_labels_by_sid(int64_t sid) const
 {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+  if (hare_view_) return hare_view_->find_labels_by_sid(sid);
+#endif
   return offsets->find_labels_by_sid(sid);
 }
 
 
 void BertIndex::remove(size_t label) {
+    require_graph_operation();
     if (deferred_count) flush(); // A queued label must exist before it can be deleted.
     ensure_graph(true, std::max<size_t>(1, next_label));
     index->markDelete(label);
@@ -1220,6 +1294,7 @@ void BertIndex::remove(size_t label) {
 
 
 size_t BertIndex::removeDeletedElements(std::function<bool(size_t)>isDeleted) {
+    require_graph_operation();
   if (deferred_count) flush();
   ensure_graph(true, std::max<size_t>(1, next_label));
   const size_t deleted = index->updateDeletedElements(isDeleted);
@@ -1234,6 +1309,7 @@ size_t BertIndex::removeDeletedElements(std::function<bool(size_t)>isDeleted) {
 
 
 void BertIndex::undelete(size_t label, const OffsetEntry &entry) {
+    require_graph_operation();
     if (deferred_count) flush();
     ensure_graph(true, std::max<size_t>(1, next_label));
     // restore offset entry
@@ -1352,6 +1428,7 @@ void BertIndex::ensure_graph(bool for_insert, size_t capacity) {
 }
 
 void BertIndex::set_insertion_policy(InsertionPolicy policy) {
+    require_graph_operation();
     if (searchOnly && policy != InsertionPolicy::Immediate)
         throw std::logic_error("Cannot defer insertions in a search-only index");
     if (policy != insertion_policy && deferred_count)
@@ -1364,6 +1441,7 @@ void BertIndex::set_insertion_policy(InsertionPolicy policy) {
 }
 
 void BertIndex::set_adaptive_defer(bool defer) {
+    require_graph_operation();
     if (insertion_policy != InsertionPolicy::Adaptive)
         throw std::logic_error("Adaptive admission is not enabled");
     if (!defer && deferred_count)
@@ -1542,6 +1620,7 @@ void BertIndex::drop_deferred() {
 void BertIndex::flush_deferred() { flush(); }
 
 void BertIndex::flush() {
+    require_graph_operation();
   if (dirty_count || deferred_count) {
     // Flush offsets ONLY if not already sync'd 
     if (!cfg.flush_offsets_each && offsets)
@@ -1557,6 +1636,7 @@ void BertIndex::flush() {
 }
 
 void BertIndex::save() {
+    require_graph_operation();
   if (deferred_count) replay_deferred();
   const bool deferred = insertion_policy == InsertionPolicy::Deferred ||
                         (insertion_policy == InsertionPolicy::Adaptive && adaptive_defer);
@@ -1606,6 +1686,7 @@ std::vector<SearchResult> BertIndex::filter_knn_results(const std::string &query
 
 std::vector<std::pair<float, hnswlib::labeltype>> BertIndex::search_candidates(
     const std::string& query, size_t max_k, size_t ef_override) {
+    require_graph_operation();
     if (size() == 0 || !is_valid_query(query))
         return {}; // Nothing to do
     ensure_graph(false); 
@@ -1675,6 +1756,8 @@ std::vector<SearchResult> BertIndex::format_knn_results(
 
 
 std::vector<SearchResult> BertIndex::search(const std::string &query, size_t ef_override) {
+  if (is_hare_reader() && cfg.default_search_mode!=SearchModes::Knn)
+      throw std::logic_error("HARE reader currently supports kNN only");
   switch(cfg.default_search_mode) {
 	case SearchModes::Knn:      return knn(query, 0, ef_override);
         case SearchModes::Radius:   return radius(query, -1.0f, ef_override);
@@ -1689,6 +1772,21 @@ std::vector<SearchResult> BertIndex::search(const std::string &query, size_t ef_
 
 std::vector<SearchResult> BertIndex::knn(const std::string &query, size_t k, size_t ef_override) {
     if (k <= 0) k = cfg.default_k;
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_view_) {
+        if (ef_override) throw std::invalid_argument("HNSW ef override is not a HARE candidate budget");
+        check_hare_reader_config(cfg,embedder.embedding_dim(),*hare_view_);
+        const auto options=hare_search_options(cfg,k,hare_view_->size());
+        if (!hare_view_->size() || !is_valid_query(query)) return {};
+        const auto emb=encode_text(query,/*search=*/true);
+        if (emb.size()!=embedder.embedding_dim() || emb.empty()) return {};
+        // Clamp negative estimator noise only at the public score boundary.
+        // Numerical ranking retains the original approximate squared L2.
+        return hare_view_->search_results(emb,options,*sentences,[this](float dist) {
+            return score_from_dist(std::max(0.0f,dist));
+        });
+    }
+#endif
     return filter_knn_results(query, k, [](float) { return true; }, ef_override);
 }
 
@@ -1765,6 +1863,7 @@ In epsilon search we don't tune the ef_search!
 
 
 std::vector<SearchResult> BertIndex::epsilon_search(const std::string &query, float epsilon) {
+    require_graph_operation();
 
     BaseFilterFunctor* isIdAllowed = nullptr; // No filter at this time
 
@@ -1889,6 +1988,9 @@ TYPICAL USE CASES:
 // assembles persisted chunks; the IB backend retrieves the original field.
 std::string BertIndex::reconstruct_sentence(int64_t sid) const {
     if (!sentences) return "";
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_view_) return hare_view_->reconstruct_source(sid,*sentences);
+#endif
     auto matches = offsets->find_by_sid(sid);
     if (matches.empty()) return "";
 
@@ -1900,6 +2002,9 @@ std::string BertIndex::reconstruct_sentence(int64_t sid) const {
 
 
 std::string BertIndex::get_text_by_label(size_t label) const {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_view_) return hare_view_->get_text_by_label(label,*sentences);
+#endif
     OffsetEntry entry{};
     if (sentences && offsets && offsets->try_get(label, entry))
         return sentences->get(entry);
@@ -1944,6 +2049,12 @@ std::string BertIndex::get_text_by_label(size_t label) const {
 
 
 int64_t BertIndex::get_sentence_id(size_t label) const {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_view_) {
+        const auto e=hare_view_->find_offset(label);
+        return e ? e->sid : -1;
+    }
+#endif
     // The active append path stores SIDs in the mmap-backed OffsetFile.
     // chunk_sentence_map belongs to the older, inactive append implementation.
     OffsetEntry entry{};
@@ -1953,6 +2064,18 @@ int64_t BertIndex::get_sentence_id(size_t label) const {
 
 
 std::string BertIndex::get_text(const SearchResult &r, bool full_sentence) const {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_view_) {
+        const auto e=hare_view_->find_offset(r.label);
+        if (!e || e->sid!=r.sentence_id || e->file_start!=r.file_start ||
+            e->file_end!=r.file_end || r.span<0 || e->span!=uint32_t(r.span) ||
+            r.token_start<0 || r.token_end<0 ||
+            e->start_tok!=uint32_t(r.token_start) || e->end_tok!=uint32_t(r.token_end))
+            return ""; // not a result of this source view
+        return full_sentence ? hare_view_->reconstruct_source(e->sid,e->span,*sentences)
+                             : sentences->get(*e);
+    }
+#endif
     if (full_sentence && r.sentence_id >= 0) {
         return reconstruct_sentence(r.sentence_id);
     }
@@ -1968,6 +2091,7 @@ std::string BertIndex::get_text(const SearchResult &r, bool full_sentence) const
 }
 
 size_t BertIndex::allocate_label() {
+    require_graph_operation();
     if (!free_labels.empty()) {
         size_t lbl = free_labels.front();
         free_labels.pop();
@@ -2001,6 +2125,7 @@ result.file_end    = e.file_end;
 
 
 bool BertIndex::set_storage_path_dir(const std::string new_path) {
+    require_graph_operation();
     namespace fs = std::filesystem;
 
     // --- Guard: reject relative "escape" paths ---

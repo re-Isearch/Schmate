@@ -14,6 +14,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(USE_THREADPOOL "Use cached thread pool for parallel_search" OFF)
 option(SCHMATE_BUILD_ENERGY_TESTS "Build focused vector and search regression tests" OFF)
 option(SCHMATE_HARE_OMP_SIMD "Enable isolated HARE OpenMP SIMD research experiment" OFF)
+option(SCHMATE_ENABLE_HARE_READER "Enable explicit experimental read-only BertIndex HARE route" OFF)
 
 
 # ====================================================================
@@ -549,4 +550,20 @@ if(APPLE)
     # 4. Accelerate framework binding
     target_link_libraries(sbert_core PUBLIC "-framework Accelerate")
     target_link_libraries(sbert_shared PUBLIC "-framework Accelerate")
+endif()
+
+# Explicit experimental dispatch; default builds remain HNSW-only.
+# The HARE archive is currently built by the energy-test configuration.
+if(SCHMATE_ENABLE_HARE_READER)
+    if(NOT TARGET hare_source_view)
+        message(FATAL_ERROR "SCHMATE_ENABLE_HARE_READER requires SCHMATE_BUILD_ENERGY_TESTS=ON and supported UNIX GNU/Clang")
+    endif()
+    foreach(target sbert_core sbert_shared sbert_extended)
+        target_compile_definitions(${target} PRIVATE SCHMATE_ENABLE_HARE_READER=1)
+        target_link_libraries(${target} PUBLIC hare_source_view)
+    endforeach()
+    add_executable(hare_bert_reader_test tests/hare_bert_reader.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(hare_bert_reader_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME hare_bert_reader COMMAND hare_bert_reader_test)
 endif()

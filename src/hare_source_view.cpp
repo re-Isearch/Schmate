@@ -136,9 +136,21 @@ std::string SourceView::get_text_by_label(size_t label,SentenceStore& source) co
 }
 std::string SourceView::reconstruct_source(int64_t sid,uint32_t span,
                                            SentenceStore& source) const {
+    return reconstruct_impl(sid,span,source);
+}
+std::string SourceView::reconstruct_source(int64_t sid,SentenceStore& source) const {
+    return reconstruct_impl(sid,std::nullopt,source);
+}
+std::string SourceView::reconstruct_impl(int64_t sid,std::optional<uint32_t> span,
+                                         SentenceStore& source) const {
     std::vector<std::pair<size_t,OffsetEntry>> found;
+    std::optional<uint32_t> field;
     visit_visible(pin_->segments(),masks_,[&](size_t label,const OffsetEntry& e) {
-        if (e.sid==sid && e.span==span) found.emplace_back(label,e);
+        if (e.sid!=sid || (span && e.span!=*span)) return true;
+        if (field && *field!=e.span)
+            throw std::invalid_argument("HARE SID has multiple spans; specify a field");
+        field=e.span;
+        found.emplace_back(label,e);
         return true;
     });
     if (found.empty()) return {};

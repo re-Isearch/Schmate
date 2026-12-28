@@ -59,6 +59,11 @@ public:
     // from the shortlist. Delegate reconstruction once to the store.
     std::string reconstruct_source(int64_t sid,uint32_t span,
                                    SentenceStore& source) const;
+    // Refuse ambiguous SID-only lookups across different spans.
+    std::string reconstruct_source(int64_t sid,SentenceStore& source) const;
+private:
+    std::string reconstruct_impl(int64_t sid,std::optional<uint32_t> span,
+                                 SentenceStore& source) const;
 };
 
 } // namespace hnswlib::hare

@@ -132,6 +132,8 @@ void audit() {
     require(old.reconstruct_source(42,0,*source)=="alpha beta gamma delta" &&
             old.reconstruct_source(42,99,*source)=="other field" &&
             old.reconstruct_source(42,9,*source).empty(),"existing chunk reconstruction");
+    reject([&]{ (void)old.reconstruct_source(42,*source); });
+    require(old.reconstruct_source(999,*source).empty(),"missing SID reconstruction");
     ExternalStore external;
     require(old.reconstruct_source(42,0,external)=="complete field" &&
             external.reconstructions==1 && external.gets==0,"external reconstruction contract");

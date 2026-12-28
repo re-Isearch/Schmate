@@ -22,6 +22,8 @@
 #include <vector>
 #include <fstream>
 
+namespace hnswlib::hare { class SourceView; }
+
 struct Chunk {
     std::string text;
     size_t start_token;
@@ -46,6 +48,9 @@ friend class ShardedIndex;
     hnswlib::Metric metric = hnswlib::Metric::L2;
 
     std::unique_ptr<hnswlib::UnifiedIndex> index;
+    // Identical class layout with or without the optional reader library.
+    std::shared_ptr<const hnswlib::hare::SourceView> hare_view_;
+    void require_graph_operation() const;
 
     std::string path_dir; // Directory
     std::string name;
@@ -93,6 +98,15 @@ public:
     BertIndex(SBertGGML & emb, hnswlib::HnswConfig & c, const std::string & n,
 	bool searchOnly = false, void *ptr = nullptr,
         InsertionPolicy policy = InsertionPolicy::Immediate);
+
+    // Explicit read-only route. Caller supplies a consistent source view
+    // and establishes model, preprocessing and source provenance.
+    struct HareReadOnly {
+        std::shared_ptr<const hnswlib::hare::SourceView> view;
+    };
+    BertIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& n,
+              HareReadOnly reader,void* ptr=nullptr);
+    bool is_hare_reader() const noexcept { return bool(hare_view_); }
     ~BertIndex();
 
     const std::string      model_ident() const;
@@ -125,6 +139,7 @@ public:
 
     void set_opaque_ptr(void *ptr) {
       if (ptr == opaque_ptr) return;
+      require_graph_operation();
       close_sentences();
       opaque_ptr = ptr; // Select the new backend before recreating the store.
       if (!open_sentences())
