@@ -217,14 +217,33 @@ void audit() {
     // Interleaving: C arrives after the merge starts but before publication.
     const auto appended=store.append("seg-c",15*stride,15*36);
     require(appended.generation==4,"append during merge");
-    const auto before=store.pin(63*stride,63*36,ResidencyPolicy::Pageable);
+    const auto before=store.refresh(old,63*stride,63*36);
+    require(before.segments()[0]==old.segments()[0] &&
+            before.segments()[1]==old.segments()[1],"append refreshed existing mappings");
+    reject([&]{ (void)store.refresh(old,63*stride-1,63*36); });
+    reject([&]{ (void)store.refresh(old,63*stride,63*36-1); });
+    {
+        const TempDir other;
+        ManifestStore different(other.path);
+        different.initialize(spec);
+        reject([&]{ (void)different.refresh(old,63*stride,63*36); });
+    }
     const auto expected=BoundSegment::search_segments(before.segments(),q,{10,30});
     reject([&]{ (void)store.replace_prefix(base,2,"seg-c",15*stride,15*36); });
     const auto replacement=store.replace_prefix(base,2,"seg-ab",48*stride,48*36);
     require(replacement && replacement->generation==5 &&
             names(*replacement)==std::vector<std::string>{"seg-ab","seg-c"},
             "merge lost appended suffix");
-    const auto now=store.pin(63*stride,63*36,ResidencyPolicy::Pageable,ValidationPolicy::Full);
+    const auto now=store.refresh(before,63*stride,63*36);
+    require(now.segments()[1]==before.segments()[2] &&
+            now.segments()[0]!=before.segments()[0] &&
+            now.segments()[0]!=before.segments()[1],"merge did not reuse only surviving bundle");
+    const auto unchanged=store.refresh(now,63*stride,63*36);
+    require(unchanged.segments()[0]==now.segments()[0] &&
+            unchanged.segments()[1]==now.segments()[1],"unchanged generation reopened bundles");
+    const auto fresh=store.pin(63*stride,63*36,ResidencyPolicy::Pageable,ValidationPolicy::Full);
+    require(fresh.segments()[0]!=now.segments()[0] &&
+            fresh.segments()[1]!=now.segments()[1],"explicit fresh pin reused a mapping");
     same_hits(expected,BoundSegment::search_segments(now.segments(),q,{10,30}));
     same_hits(old_hits,BoundSegment::search_segments(old.segments(),q,{5,13}));
     const auto bytes_before_stale=read_file(root/"active.hman");
@@ -270,6 +289,14 @@ void audit() {
     std::filesystem::remove_all(root/"seg-b");
     same_hits(old_hits,BoundSegment::search_segments(old.segments(),q,{5,13}));
     same_hits(expected,BoundSegment::search_segments(before.segments(),q,{10,30}));
+    // Release the previous pin immediately after refreshing: shared
+    // bundle ownership must survive destruction of the old pin object.
+    const auto reused=[&] {
+        const auto temporary=store.pin(68*stride,68*36,ResidencyPolicy::Pageable);
+        return store.refresh(temporary,68*stride,68*36);
+    }();
+    same_hits(BoundSegment::search_segments(final.segments(),q,{10,30}),
+              BoundSegment::search_segments(reused.segments(),q,{10,30}));
     for (const auto& file : std::filesystem::directory_iterator(root))
         require(file.path().filename().string().rfind(".hare-manifest-",0)!=0,
                 "abandoned manifest stage");
@@ -279,7 +306,7 @@ void audit() {
 int main() {
     try {
         audit();
-        std::cout << "HARE manifest: concurrent appends, prefix consolidation, stale merge rejection, lock-free pins, companion identities and process-exit lock release passed\n";
+        std::cout << "HARE manifest: concurrent appends, prefix consolidation, stale merge rejection, lock-free pins and incremental refresh, companion identities and process-exit lock release passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "HARE manifest test: " << e.what() << '\n';

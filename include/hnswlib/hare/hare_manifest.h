@@ -24,12 +24,16 @@ struct SegmentManifest {
 // Physical segment positions refer to this pin only. Empty list is valid;
 // callers handle an empty generation without invoking segmented search.
 class PinnedGeneration {
+    const std::filesystem::path root_;
     const SegmentManifest manifest_;
-    const std::vector<std::unique_ptr<const BoundSegment>> owners_;
+    const ResidencyPolicy residency_;
+    const ValidationPolicy validation_;
+    const std::vector<std::shared_ptr<const BoundSegment>> owners_;
     std::vector<const BoundSegment*> segments_;
     friend class ManifestStore;
-    PinnedGeneration(SegmentManifest manifest,
-                     std::vector<std::unique_ptr<const BoundSegment>> owners);
+    PinnedGeneration(std::filesystem::path root,SegmentManifest manifest,
+                     ResidencyPolicy residency,ValidationPolicy validation,
+                     std::vector<std::shared_ptr<const BoundSegment>> owners);
 public:
     PinnedGeneration(const PinnedGeneration&) = delete;
     PinnedGeneration& operator=(const PinnedGeneration&) = delete;
@@ -45,6 +49,9 @@ public:
 // The caller establishes common model, preprocessing and source provenance.
 class ManifestStore {
     const std::filesystem::path root_;
+    PinnedGeneration pin_impl(size_t max_payload_bytes,size_t max_metadata_bytes,
+        ResidencyPolicy residency,ValidationPolicy validation,
+        const PinnedGeneration* previous) const;
 public:
     explicit ManifestStore(const std::filesystem::path& root);
     // Explicit creation of an empty generation (number 1). Existing or
@@ -96,6 +103,17 @@ public:
     PinnedGeneration pin(size_t max_payload_bytes,size_t max_metadata_bytes,
                          ResidencyPolicy residency=ResidencyPolicy::LockCoarse,
                          ValidationPolicy validation=ValidationPolicy::Structural) const;
+
+    // Read one manifest, reuse exact immutable bundle descriptors from a
+    // previous pin of this same root, and admit only new descriptors.
+    // Inherit the previous residency/validation policy; use a fresh pin
+    // for a changed policy or an explicit full revalidation. Both pins
+    // remain independently valid, and budgets still cover ALL live rows.
+    // A changed identity under a reused name or generation rollback fails.
+    // Trust the existing immutability contract; reused mappings are not
+    // reopened or revalidated against their pathnames.
+    PinnedGeneration refresh(const PinnedGeneration& previous,
+        size_t max_payload_bytes,size_t max_metadata_bytes) const;
 };
 
 } // namespace hnswlib::hare

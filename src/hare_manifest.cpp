@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -262,9 +263,11 @@ void check_new_entry(const SegmentManifest& m,const Admitted& bundle) {
 }
 } // namespace
 
-PinnedGeneration::PinnedGeneration(SegmentManifest manifest,
-    std::vector<std::unique_ptr<const BoundSegment>> owners)
-    : manifest_(std::move(manifest)),owners_(std::move(owners)) {
+PinnedGeneration::PinnedGeneration(std::filesystem::path root,SegmentManifest manifest,
+    ResidencyPolicy residency,ValidationPolicy validation,
+    std::vector<std::shared_ptr<const BoundSegment>> owners)
+    : root_(std::move(root)),manifest_(std::move(manifest)),residency_(residency),
+      validation_(validation),owners_(std::move(owners)) {
     segments_.reserve(owners_.size());
     for (const auto& owner : owners_) segments_.push_back(owner.get());
 }
@@ -373,6 +376,17 @@ std::optional<SegmentManifest> ManifestStore::replace_prefix(
 }
 PinnedGeneration ManifestStore::pin(size_t max_payload_bytes,size_t max_metadata_bytes,
                                     ResidencyPolicy residency,ValidationPolicy validation) const {
+    return pin_impl(max_payload_bytes,max_metadata_bytes,residency,validation,nullptr);
+}
+PinnedGeneration ManifestStore::refresh(const PinnedGeneration& previous,
+    size_t max_payload_bytes,size_t max_metadata_bytes) const {
+    if (previous.root_!=root_)
+        throw std::invalid_argument("HARE refresh requires a pin of the same root");
+    return pin_impl(max_payload_bytes,max_metadata_bytes,
+                    previous.residency_,previous.validation_,&previous);
+}
+PinnedGeneration ManifestStore::pin_impl(size_t max_payload_bytes,size_t max_metadata_bytes,
+    ResidencyPolicy residency,ValidationPolicy validation,const PinnedGeneration* previous) const {
     if ((residency!=ResidencyPolicy::LockCoarse && residency!=ResidencyPolicy::LockAll &&
          residency!=ResidencyPolicy::Pageable) ||
         (validation!=ValidationPolicy::Structural && validation!=ValidationPolicy::Full))
@@ -382,17 +396,35 @@ PinnedGeneration ManifestStore::pin(size_t max_payload_bytes,size_t max_metadata
     const size_t rows=check_manifest(m);
     if (rows>max_payload_bytes/stride || rows>max_metadata_bytes/36)
         throw std::length_error("HARE generation exceeds aggregate payload budget");
-    std::vector<std::unique_ptr<const BoundSegment>> owners;
+    std::unordered_map<std::string,size_t> reusable;
+    if (previous) {
+        const auto& old=previous->manifest_;
+        if (!same_spec(m.spec,old.spec) || m.generation<old.generation ||
+            (m.generation==old.generation && m.entries!=old.entries))
+            throw std::invalid_argument("HARE refresh manifest generation or codec changed unexpectedly");
+        reusable.reserve(old.entries.size());
+        for (size_t i=0;i<old.entries.size();++i)
+            reusable.emplace(old.entries[i].name,i);
+    }
+    std::vector<std::shared_ptr<const BoundSegment>> owners;
     owners.reserve(m.entries.size());
     for (const auto& entry : m.entries) {
-        auto segment=std::unique_ptr<const BoundSegment>(new BoundSegment(
+        const auto it=reusable.find(entry.name);
+        if (it!=reusable.end()) {
+            const size_t i=it->second;
+            if (previous->manifest_.entries[i]!=entry)
+                throw std::invalid_argument("HARE refresh immutable bundle identity changed");
+            owners.push_back(previous->owners_[i]);
+            continue;
+        }
+        auto segment=std::shared_ptr<const BoundSegment>(new BoundSegment(
             BoundSegment::map_bundle(root_/entry.name,entry.rows*stride,entry.rows*36,
                                      residency,validation)));
         if (!same_spec(segment->index().spec(),m.spec) || describe(entry.name,*segment)!=entry)
             throw std::invalid_argument("HARE manifest/bundle identity mismatch");
         owners.push_back(std::move(segment));
     }
-    return PinnedGeneration(std::move(m),std::move(owners));
+    return PinnedGeneration(root_,std::move(m),residency,validation,std::move(owners));
 }
 
 } // namespace hnswlib::hare
