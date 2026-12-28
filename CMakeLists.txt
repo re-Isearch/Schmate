@@ -311,6 +311,19 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
             set_target_properties(hare_manifest_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
             add_test(NAME hare_manifest COMMAND hare_manifest_test)
             set_tests_properties(hare_manifest PROPERTIES TIMEOUT 60)
+            add_library(hare_source_view STATIC src/hare_source_view.cpp)
+            target_link_libraries(hare_source_view PUBLIC hare_manifest)
+            target_compile_options(hare_source_view PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_source_view PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_executable(hare_source_view_test tests/hare_source_view.cpp)
+            # Exercise the real OffsetFile and FileSentenceStore, with no
+            # model weights, graph construction or IB bridge required.
+            target_link_libraries(hare_source_view_test PRIVATE hare_source_view sbert_core Threads::Threads)
+            target_compile_options(hare_source_view_test PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_source_view_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_test(NAME hare_source_view COMMAND hare_source_view_test)
             add_library(hare_deferred_append STATIC src/hare_deferred_append.cpp)
             target_link_libraries(hare_deferred_append PUBLIC hare_manifest)
             target_compile_options(hare_deferred_append PRIVATE

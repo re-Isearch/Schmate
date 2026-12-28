@@ -1,0 +1,155 @@
+#include "hnswlib/hare/hare_source_view.h"
+#include "SentenceStore.hpp"
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace hnswlib::hare {
+namespace {
+
+// Visit only set bits. The callback may stop traversal by returning false.
+template<class Visit>
+void visit_visible(std::span<const BoundSegment* const> segments,
+                   std::span<const VisibilityMask> masks,Visit&& visit) {
+    for (size_t si=0;si<segments.size();++si) {
+        const auto& segment=*segments[si];
+        const auto labels=segment.labels();
+        const auto offsets=segment.offsets();
+        for (size_t w=0;w<masks[si].size();++w) {
+            uint64_t bits=masks[si][w];
+            while (bits) {
+                const size_t row=w*64+std::countr_zero(bits);
+                if (!visit(labels[row],offsets[row])) return;
+                bits&=bits-1;
+            }
+        }
+    }
+}
+
+std::vector<std::vector<uint64_t>> make_visibility(
+    const std::shared_ptr<const PinnedGeneration>& pin,
+    const SourceView::SourceVisible& visible) {
+    if (!pin || !visible)
+        throw std::invalid_argument("HARE source view requires a pin and visibility predicate");
+    // First claim newest label incarnations, then consult source visibility.
+    // Hiding a current occupant must never expose an older incarnation.
+    auto words=BoundSegment::current_label_masks(pin->segments());
+    for (size_t si=0;si<words.size();++si) {
+        const auto& segment=*pin->segments()[si];
+        for (size_t w=0;w<words[si].size();++w) {
+            uint64_t bits=words[si][w];
+            while (bits) {
+                const unsigned bit=std::countr_zero(bits);
+                const size_t row=w*64+bit;
+                if (!visible(segment.labels()[row],segment.offsets()[row]))
+                    words[si][w]&=~(uint64_t{1}<<bit);
+                bits&=bits-1;
+            }
+        }
+    }
+    return words;
+}
+
+void check_public_coordinates(const OffsetEntry& offset) {
+    if (uint64_t(offset.start_tok)>uint64_t(std::numeric_limits<int>::max()) ||
+        uint64_t(offset.end_tok)>uint64_t(std::numeric_limits<int>::max()) ||
+        uint64_t(offset.span)>uint64_t(std::numeric_limits<int32_t>::max()))
+        throw std::overflow_error("HARE offset cannot fit public SearchResult");
+}
+} // namespace
+
+SourceView::SourceView(std::shared_ptr<const PinnedGeneration> pin,
+                       const SourceVisible& visible)
+    : pin_(std::move(pin)),words_(make_visibility(pin_,visible)) {
+    masks_.reserve(words_.size());
+    for (const auto& words : words_) {
+        masks_.emplace_back(words);
+        for (uint64_t word : words) eligible_+=std::popcount(word);
+    }
+}
+
+std::vector<BoundSearchHit> SourceView::search(std::span<const float> query,
+                                                SearchOptions options) const {
+    // An initialized empty manifest has no codec instance. Retain the
+    // shape/policy/finite-input checks, but no transform is needed.
+    if (pin_->segments().empty()) {
+        if (query.size()!=pin_->manifest().spec.dimension || !options.k ||
+            options.candidates<options.k ||
+            (options.policy!=ScorePolicy::Precise && options.policy!=ScorePolicy::Relaxed))
+            throw std::invalid_argument("invalid HARE source search options");
+        for (float v : query)
+            if (!std::isfinite(v)) throw std::invalid_argument("nonfinite HARE input query");
+        return {};
+    }
+    return BoundSegment::search_segments(pin_->segments(),query,options,masks_);
+}
+
+std::vector<SearchResult> SourceView::search_results(std::span<const float> query,
+    SearchOptions options,SentenceStore& source,const DistanceToScore& score,
+    uint32_t shard) const {
+    if (!score) throw std::invalid_argument("HARE search requires a score conversion");
+    const auto hits=search(query,options);
+    std::vector<SearchResult> result;
+    result.reserve(hits.size());
+    for (const auto& hit : hits) {
+        const float value=score(hit.hit.distance);
+        if (!std::isfinite(value))
+            throw std::invalid_argument("nonfinite HARE public score");
+        check_public_coordinates(hit.offset);
+        auto text=source.get(hit.offset);
+        if (text.empty()) continue;
+        const auto& e=hit.offset;
+        result.push_back({value,e.file_start,e.file_end,hit.label,
+                          static_cast<int>(e.start_tok),static_cast<int>(e.end_tok),
+                          e.sid,static_cast<int32_t>(e.span),shard,std::move(text)});
+    }
+    std::stable_sort(result.begin(),result.end(),
+        [](const SearchResult& a,const SearchResult& b){ return a.score>b.score; });
+    return result;
+}
+
+std::optional<OffsetEntry> SourceView::find_offset(size_t label) const {
+    std::optional<OffsetEntry> result;
+    visit_visible(pin_->segments(),masks_,[&](size_t candidate,const OffsetEntry& e) {
+        if (candidate!=label) return true;
+        result=e;
+        return false;
+    });
+    return result;
+}
+std::vector<size_t> SourceView::find_labels_by_sid(int64_t sid,
+                                                  std::optional<uint32_t> span) const {
+    std::vector<size_t> result;
+    visit_visible(pin_->segments(),masks_,[&](size_t label,const OffsetEntry& e) {
+        if (e.sid==sid && (!span || e.span==*span)) result.push_back(label);
+        return true;
+    });
+    std::sort(result.begin(),result.end());
+    return result;
+}
+std::string SourceView::get_text_by_label(size_t label,SentenceStore& source) const {
+    const auto offset=find_offset(label);
+    return offset?source.get(*offset):std::string{};
+}
+std::string SourceView::reconstruct_source(int64_t sid,uint32_t span,
+                                           SentenceStore& source) const {
+    std::vector<std::pair<size_t,OffsetEntry>> found;
+    visit_visible(pin_->segments(),masks_,[&](size_t label,const OffsetEntry& e) {
+        if (e.sid==sid && e.span==span) found.emplace_back(label,e);
+        return true;
+    });
+    if (found.empty()) return {};
+    // Match OffsetFile's ascending-label enumeration before letting the
+    // existing backend apply its token-order/overlap reconstruction.
+    std::sort(found.begin(),found.end(),
+        [](const auto& a,const auto& b){return a.first<b.first;});
+    std::vector<OffsetEntry> chunks;
+    chunks.reserve(found.size());
+    for (const auto& match : found) chunks.push_back(match.second);
+    return source.get_source(sid,chunks);
+}
+
+} // namespace hnswlib::hare

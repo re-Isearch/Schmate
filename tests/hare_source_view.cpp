@@ -1,0 +1,227 @@
+// Reuse existing OBN and source-store contracts without an embedding model.
+#include "hnswlib/hare/hare_source_view.h"
+#include "SentenceStore.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <future>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace {
+using namespace hnswlib::hare;
+constexpr IndexSpec spec{32,6,42};
+constexpr size_t stride=32/8+16+32*6/8;
+void require(bool ok,const char* why) { if (!ok) throw std::runtime_error(why); }
+template<class F> void reject(F fn) {
+    try { fn(); }
+    catch (const std::logic_error&) { return; }
+    catch (const std::runtime_error&) { return; }
+    throw std::runtime_error("invalid source view operation accepted");
+}
+struct TempDir {
+    std::filesystem::path path;
+    TempDir() {
+        auto name=(std::filesystem::temp_directory_path()/"hare-source-test-XXXXXX").string();
+        if (!::mkdtemp(name.data())) throw std::runtime_error("mkdtemp failed");
+        path=name;
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path,ec);
+    }
+};
+bool same(const OffsetEntry& a,const OffsetEntry& b) {
+    return a.sid==b.sid && a.file_start==b.file_start && a.file_end==b.file_end &&
+           a.start_tok==b.start_tok && a.end_tok==b.end_tok && a.span==b.span;
+}
+OffsetEntry add(SentenceStore& source,int64_t sid,uint32_t span,uint32_t start,
+                uint32_t end,std::string_view text) {
+    const auto file=source.append(text);
+    require(file>=0,"source write failed");
+    return {sid,file,file+static_cast<int64_t>(text.size()),start,end,span};
+}
+void publish(ManifestStore& store,const std::string& name,
+             std::vector<OffsetEntry> entries,std::vector<size_t> labels) {
+    std::vector<float> rows(entries.size()*spec.dimension,0.25f);
+    auto index=std::make_shared<const MemoryIndex>(spec,rows);
+    BoundSegment segment(std::move(index),std::move(entries),std::move(labels));
+    store.publish_append(name,segment);
+}
+std::shared_ptr<const PinnedGeneration> pin(ManifestStore& store,size_t rows) {
+    return std::shared_ptr<const PinnedGeneration>(new PinnedGeneration(
+        store.pin(rows*stride,rows*bound_metadata_bytes,ResidencyPolicy::Pageable)));
+}
+std::shared_ptr<const PinnedGeneration> refresh(ManifestStore& store,
+                              const PinnedGeneration& previous,size_t rows) {
+    return std::shared_ptr<const PinnedGeneration>(new PinnedGeneration(
+        store.refresh(previous,rows*stride,rows*bound_metadata_bytes)));
+}
+
+// The IB-like backend owns source retrieval and ignores local file
+// coordinates. It gets an exact field once for all matching chunks.
+class ExternalStore final : public SentenceStore {
+public:
+    size_t gets=0,reconstructions=0;
+    bool empty=false;
+    std::string_view backend_id() const noexcept override { return "test-external"; }
+    bool open(StoreOpenMode) override { return true; }
+    void close() override {}
+    int64_t append(std::string_view) override { throw std::logic_error("unexpected write"); }
+    int64_t append_from(SentenceStore&) override { throw std::logic_error("unexpected merge"); }
+    std::string get(const OffsetEntry&) override {
+        ++gets;
+        return empty?"":"external content";
+    }
+    std::string get_source(int64_t sid,const std::vector<OffsetEntry>& chunks) override {
+        ++reconstructions;
+        require(sid==42 && chunks.size()==2,"external source not complete");
+        for (const auto& e : chunks)
+            require(e.sid==sid && e.span==0,"mixed external field coordinates");
+        return "complete field";
+    }
+    size_t size() const override { return 0; }
+    void flush() override {}
+};
+
+void audit() {
+    const TempDir tmp;
+    ManifestStore store(tmp.path);
+    store.initialize(spec);
+    const auto empty=pin(store,0);
+    const auto all=[](size_t,const OffsetEntry&){return true;};
+    const std::vector<float> q(spec.dimension,0.25f);
+    SourceView virgin(empty,all);
+    require(virgin.size()==0 && virgin.search(q,{1,1}).empty(),"empty manifest search");
+    reject([&]{ SourceView invalid({},all); });
+    reject([&]{ SourceView invalid(empty,{}); });
+    reject([&]{ (void)virgin.search(q,{2,1}); });
+    reject([&]{ (void)virgin.search(std::span<const float>(q).first(31),{1,1}); });
+    auto nan=q;
+    nan[0]=std::numeric_limits<float>::quiet_NaN();
+    reject([&]{ (void)virgin.search(nan,{1,1}); });
+
+    auto source=SentenceStoreFactory::CreateFileStore((tmp.path/"source.txt").string(),
+                                                      StoreOpenMode::Create);
+    OffsetFile obn((tmp.path/"source.obn").string(),64);
+    const auto a=add(*source,42,0,0,3,"alpha beta gamma");
+    const auto b=add(*source,42,0,2,4,"gamma delta");
+    const auto c=add(*source,42,99,0,2,"other field");
+    const auto deleted=add(*source,88,10,0,1,"deleted");
+    source->flush();
+    // Distinct labels sharing SID/span represent distinct chunks.
+    obn.set(7,a); obn.set(11,b); obn.set(13,c); obn.set(21,deleted);
+    publish(store,"seg-a",{a,b,c,deleted},{7,11,13,21});
+    const auto first=pin(store,4);
+    std::unordered_map<size_t,size_t> calls;
+    const auto visible=[&](size_t label,const OffsetEntry& e) {
+        ++calls[label];
+        const auto current=obn.get(label);
+        return label!=21 && current.is_valid() && same(current,e);
+    };
+    SourceView old(first,visible);
+    require(old.size()==3 && calls.size()==4 && calls[7]==1,"initial visibility snapshot");
+    require(old.find_labels_by_sid(42)==std::vector<size_t>({7,11,13}) &&
+            old.find_labels_by_sid(42,0)==std::vector<size_t>({7,11}),
+            "label/SID/span lookup");
+    require(old.get_text_by_label(7,*source)=="alpha beta gamma" &&
+            old.get_text_by_label(21,*source).empty() &&
+            old.get_text_by_label(999,*source).empty(),"label source lookup");
+    require(old.reconstruct_source(42,0,*source)=="alpha beta gamma delta" &&
+            old.reconstruct_source(42,99,*source)=="other field" &&
+            old.reconstruct_source(42,9,*source).empty(),"existing chunk reconstruction");
+    ExternalStore external;
+    require(old.reconstruct_source(42,0,external)=="complete field" &&
+            external.reconstructions==1 && external.gets==0,"external reconstruction contract");
+    const auto score=[](float d){return 1.0f/(1.0f+std::max(0.0f,d));};
+    const auto raw=old.search(q,{3,3});
+    const auto results=old.search_results(q,{3,3},*source,score,9);
+    require(results.size()==3 && raw.size()==3,"public result count");
+    for (size_t i=0;i<results.size();++i) {
+        const auto& r=results[i];
+        const auto& e=raw[i].offset;
+        require(r.label==raw[i].label && r.sentence_id==e.sid &&
+                r.span==int32_t(e.span) && r.file_start==e.file_start &&
+                r.file_end==e.file_end && r.token_start==int(e.start_tok) &&
+                r.token_end==int(e.end_tok) && r.shard==9 &&
+                r.score==score(raw[i].hit.distance) && r.text==source->get(e),
+                "public SearchResult association");
+    }
+    external.empty=true;
+    require(old.search_results(q,{2,2},external,score).empty() && external.gets==2,
+            "empty source result policy");
+    reject([&]{ (void)old.search_results(q,{1,1},*source,{}); });
+    reject([&]{ (void)old.search_results(q,{1,1},*source,[](float){
+        return std::numeric_limits<float>::infinity(); }); });
+    require(calls[7]==1,"search re-evaluated source visibility");
+
+    // Recycle label 7 in the real OBN. Old pinned readers must still fetch
+    // their previous chunk by copied coordinates, never the current slot.
+    const auto replacement=add(*source,99,20,0,2,"new source");
+    const auto other=add(*source,101,20,0,2,"new field");
+    source->flush();
+    obn.set(7,replacement); obn.set(25,other); obn.set(21,{});
+    publish(store,"seg-b",{replacement,other},{7,25});
+    const auto next=refresh(store,*first,6);
+    require(next->segments()[0]==first->segments()[0],"refresh reopened old bundle");
+    calls.clear();
+    SourceView current(next,visible);
+    require(calls.size()==5 && calls[7]==1 && current.size()==4,
+            "predicate evaluated superseded incarnation");
+    require(current.get_text_by_label(7,*source)=="new source" &&
+            old.get_text_by_label(7,*source)=="alpha beta gamma","recycled slot rebound old hit");
+    require(current.find_labels_by_sid(42,0)==std::vector<size_t>{11} &&
+            current.find_labels_by_sid(99,20)==std::vector<size_t>{7},
+            "recycled label metadata lookup");
+    // Suppress current label 7 without exposing its predecessor. Current
+    // and old views retain independent visibility snapshots.
+    obn.set(7,{});
+    SourceView removed(next,visible);
+    require(removed.size()==3 && !removed.find_offset(7) &&
+            removed.search(q,{1,1})[0].label==11,"deleted newest slot resurrected predecessor");
+    require(current.get_text_by_label(7,*source)=="new source",
+            "source mutation changed captured visibility");
+    auto read_old=std::async(std::launch::async,[&]{
+        return old.reconstruct_source(42,0,*source); });
+    auto read_now=std::async(std::launch::async,[&]{
+        return current.get_text_by_label(7,*source); });
+    require(read_old.get()=="alpha beta gamma delta" && read_now.get()=="new source",
+            "concurrent pinned source retrieval");
+
+    // An unfiltered prefix consolidation must leave the source selection
+    // and label semantics unchanged. No source bytes are rewritten.
+    const auto merged=BoundSegment::merge_segments(next->segments(),6*stride);
+    merged.publish_bundle(tmp.path/"seg-merged");
+    require(bool(store.replace_prefix(next->manifest(),2,"seg-merged",
+                                      6*stride,6*bound_metadata_bytes)),
+            "source view merge publication");
+    const auto consolidated=refresh(store,*next,6);
+    SourceView after(consolidated,visible);
+    require(after.size()==removed.size() && !after.find_offset(7) &&
+            after.find_labels_by_sid(42)==removed.find_labels_by_sid(42) &&
+            after.get_text_by_label(25,*source)=="new field","merge changed source view");
+
+    // Public coordinates are narrower than OffsetEntry. Preserve raw
+    // access but refuse silent overflow when forming a SearchResult.
+    const auto wide=OffsetEntry{600,0,1,UINT32_MAX,UINT32_MAX,UINT32_MAX};
+    publish(store,"seg-wide",{wide},{60});
+    const auto final=refresh(store,*consolidated,7);
+    SourceView narrow(final,[](size_t label,const OffsetEntry&){return label==60;});
+    require(narrow.search(q,{1,1})[0].offset.span==UINT32_MAX,"wide raw span");
+    reject([&]{ (void)narrow.search_results(q,{1,1},external,score); });
+}
+
+} // namespace
+
+int main() {
+    try {
+        audit();
+        std::cout << "HARE source view: OBN label recycling, cached visibility, public results, standalone reconstruction, external field delegation and pinned readers passed\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "HARE source view test: " << e.what() << '\n';
+        return 1;
+    }
+}
