@@ -20,9 +20,11 @@
 #include <atomic>
 #include <cstdint>
 #include <vector>
+#include <optional>
+#include <span>
 #include <fstream>
 
-namespace hnswlib::hare { class SourceView; }
+namespace hnswlib::hare { class SourceView; class DurableAppend; }
 
 struct Chunk {
     std::string text;
@@ -50,7 +52,15 @@ friend class ShardedIndex;
     std::unique_ptr<hnswlib::UnifiedIndex> index;
     // Identical class layout with or without the optional reader library.
     std::shared_ptr<const hnswlib::hare::SourceView> hare_view_;
+    // Queue ownership outlives the source/offset handles declared below.
+    std::shared_ptr<hnswlib::hare::DurableAppend> hare_queue_;
+    bool hare_batch_finished_=false;
+    bool hare_batch_poisoned_=false;
     void require_graph_operation() const;
+    size_t allocate_label_internal();
+    void validate_hare_pending();
+    size_t append_hare_chunk(const Chunk& chunk,std::span<const float> embedding,
+                            int64_t sid,uint32_t span);
 
     std::string path_dir; // Directory
     std::string name;
@@ -107,6 +117,18 @@ public:
     BertIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& n,
               HareReadOnly reader,void* ptr=nullptr);
     bool is_hare_reader() const noexcept { return bool(hare_view_); }
+    // Explicit, append-only deferred batch, in a dedicated name+".hare"
+    // root already initialized by ManifestStore. nullopt resumes a pending
+    // batch. One owner until destruction; flush finishes the batch.
+    // No implicit destructor flush, deletion, recycling or writer search.
+    struct HareWriteBatch {
+        size_t max_staged_bytes;
+        size_t max_metadata_bytes;
+        std::optional<std::string> new_name;
+    };
+    BertIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& n,
+              HareWriteBatch batch,void* ptr=nullptr);
+    bool is_hare_writer() const noexcept { return bool(hare_queue_); }
     ~BertIndex();
 
     const std::string      model_ident() const;

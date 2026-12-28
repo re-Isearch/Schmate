@@ -55,6 +55,8 @@ struct OffsetEntry {
 class OffsetFile {
 public:
     OffsetFile(const std::string &path, size_t max_entries, bool read_only = false);
+    OffsetFile(const std::string &path, size_t max_entries, bool read_only,
+               bool retain_capacity);
     ~OffsetFile();
 
     void resize(size_t new_capacity);
@@ -89,6 +91,8 @@ public:
 
     void set(size_t label, const OffsetEntry &entry);
     void flush(size_t label = 0);
+    // Checked whole-file mapping sync for an explicit publication boundary.
+    void sync();
 
     bool validate_offsets(bool fix = false, bool verbose = true);
 
@@ -111,6 +115,7 @@ private:
       return header_size + entries * entry_size;
     }
     bool read_only = false;
+    bool retain_capacity = false;
     int fd = -1;
     void *map = nullptr;
     size_t filesize = 0;

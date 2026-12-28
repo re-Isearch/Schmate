@@ -15,7 +15,11 @@
 static const char magic[8] = "SBIDXv2";
 
 OffsetFile::OffsetFile(const std::string &path, size_t requested_entries, bool ro)
-    : read_only(ro), max_entries(requested_entries)
+    : OffsetFile(path,requested_entries,ro,false) {}
+
+OffsetFile::OffsetFile(const std::string &path, size_t requested_entries, bool ro,
+                       bool retain)
+    : read_only(ro), retain_capacity(retain), max_entries(requested_entries)
 {
     fd = ::open(path.c_str(), read_only ? O_RDONLY : O_RDWR | O_CREAT, 0644);
     if (fd < 0) throw std::runtime_error("OffsetFile: cannot open " + path);
@@ -75,6 +79,14 @@ OffsetFile::OffsetFile(const std::string &path, size_t requested_entries, bool r
 OffsetFile::~OffsetFile() {
     if (read_only) {
         if (map && map != MAP_FAILED) ::munmap(map, filesize);
+        if (fd >= 0) ::close(fd);
+        return;
+    }
+    if (retain_capacity) {
+        if (map && map != MAP_FAILED) {
+            ::msync(map, filesize, MS_SYNC);
+            ::munmap(map, filesize);
+        }
         if (fd >= 0) ::close(fd);
         return;
     }
@@ -179,7 +191,7 @@ void OffsetFile::set(size_t label, const OffsetEntry &entry) {
         if (label >= limit) throw std::length_error("OffsetFile label overflow");
         const size_t needed = label + 1;
         const size_t extra = label / 2 + 99;
-        resize_unlocked(needed + std::min(extra, limit - needed));
+        resize_unlocked(retain_capacity ? needed : needed + std::min(extra, limit - needed));
     }
 
     char *base = static_cast<char*>(map) + header_size;
@@ -204,6 +216,13 @@ void OffsetFile::flush(size_t label) {
     const size_t start = header_size + label * entry_size;
     const size_t aligned = start - start % static_cast<size_t>(page);
     ::msync(static_cast<char*>(map) + aligned, start + entry_size - aligned, MS_SYNC);
+}
+
+void OffsetFile::sync() {
+    if (read_only) return;
+    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    if (!map || map == MAP_FAILED || ::msync(map, filesize, MS_SYNC) != 0)
+        throw std::runtime_error("OffsetFile: checked sync failed");
 }
 
 bool OffsetFile::has_entries() const {

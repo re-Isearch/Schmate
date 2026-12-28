@@ -222,7 +222,8 @@ public:
 
     void flush() override {
         std::lock_guard<std::mutex> lock(io_mutex);
-        if (fd && !read_only) std::fflush(fd);
+        if (fd && !read_only && std::fflush(fd) != 0)
+            throw std::runtime_error("Cannot flush sentence store");
     }
 };
 

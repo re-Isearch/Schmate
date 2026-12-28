@@ -1,6 +1,7 @@
 #pragma once
 // Experimental process-recoverable encoded disk staging.
 #include "hare_manifest.h"
+#include <functional>
 
 namespace hnswlib::hare {
 
@@ -17,7 +18,8 @@ class DurableAppend {
 public:
     DurableAppend(const std::filesystem::path& root,size_t max_staged_bytes,
                   size_t max_metadata_bytes,
-                  std::optional<std::string> new_name=std::nullopt);
+                  std::optional<std::string> new_name=std::nullopt,
+                  bool retain_owner_lock=false);
     ~DurableAppend();
     DurableAppend(const DurableAppend&)=delete;
     DurableAppend& operator=(const DurableAppend&)=delete;
@@ -28,6 +30,10 @@ public:
     size_t staged_bytes() const noexcept;
     size_t staged_metadata_bytes() const noexcept;
     bool can_append() const noexcept;
+    size_t remaining_rows() const noexcept;
+    // Checked streaming visit of the pending label/offset pairs, without
+    // building a corpus. No reentrant queue operations in the callback.
+    void visit_pending(const std::function<void(size_t,const OffsetEntry&)>& visit);
     void append(std::span<const float> row,size_t label,const OffsetEntry& offset);
     void sync();
 
@@ -39,6 +45,8 @@ public:
     // same-name retry; a conflicting/corrupt bundle fails closed.
     // Empty flush closes the empty queue and returns nullopt.
     // Successful flush finishes this object. Create a fresh batch next.
+    // retain_owner_lock keeps the owner lock until destruction, allowing
+    // an integrating writer to close its OBN/source handles before release.
     std::optional<SegmentManifest> flush(
         ValidationPolicy validation=ValidationPolicy::Structural);
 

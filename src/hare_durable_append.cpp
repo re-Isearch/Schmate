@@ -205,16 +205,17 @@ struct DurableAppend::Impl {
     Fd file;
     size_t rows=0;
     bool sealed=false, finished=false, poisoned=false;
+    const bool retain_owner_lock;
 
     Impl(const std::filesystem::path& directory,size_t code_limit,size_t metadata_limit,
-         std::optional<std::string> new_name)
+         std::optional<std::string> new_name,bool retain)
         : root(std::filesystem::absolute(directory)),store(root),lock(queue_lock(root)),
           spec(store.read().spec),encoder(spec,code_limit),code_width(encoder.record_bytes()),
           record_width(code_width+metadata_size+checksum_size),
           code_budget(code_limit),metadata_budget(metadata_limit),
           max_rows(std::min({code_limit/code_width,metadata_limit/metadata_size,
               static_cast<size_t>((std::numeric_limits<off_t>::max()-header_size)/record_width)})),
-          record(record_width) {
+          record(record_width),retain_owner_lock(retain) {
         if (std::endian::native!=std::endian::little ||
             sizeof(float)!=4 || !std::numeric_limits<float>::is_iec559)
             throw std::runtime_error("HARE durable queue requires LE IEEE binary32");
@@ -285,13 +286,14 @@ struct DurableAppend::Impl {
         finished=true;
         rows=0;
         file.reset();
-        lock.reset();
+        if (!retain_owner_lock) lock.reset();
     }
 };
 
 DurableAppend::DurableAppend(const std::filesystem::path& root,size_t max_staged_bytes,
-    size_t max_metadata_bytes,std::optional<std::string> new_name)
-    : impl_(std::make_unique<Impl>(root,max_staged_bytes,max_metadata_bytes,std::move(new_name))) {}
+    size_t max_metadata_bytes,std::optional<std::string> new_name,bool retain_owner_lock)
+    : impl_(std::make_unique<Impl>(root,max_staged_bytes,max_metadata_bytes,
+                                   std::move(new_name),retain_owner_lock)) {}
 DurableAppend::~DurableAppend()=default;
 const std::string& DurableAppend::name() const noexcept { return impl_->name; }
 IndexSpec DurableAppend::spec() const noexcept { return impl_->spec; }
@@ -301,6 +303,19 @@ size_t DurableAppend::staged_metadata_bytes() const noexcept { return size()*met
 bool DurableAppend::can_append() const noexcept {
     const auto& d=*impl_;
     return !d.finished && !d.poisoned && !d.sealed && d.rows<d.max_rows;
+}
+size_t DurableAppend::remaining_rows() const noexcept {
+    return can_append()?impl_->max_rows-impl_->rows:0;
+}
+void DurableAppend::visit_pending(const std::function<void(size_t,const OffsetEntry&)>& visit) {
+    auto& d=*impl_;
+    d.require_open();
+    if (!visit) throw std::invalid_argument("missing HARE pending visitor");
+    for (size_t i=0;i<d.rows;++i) {
+        d.read_record(i);
+        visit(static_cast<size_t>(get(d.record.data()+d.code_width+36,8)),
+              decode_offset(d.record.data()+d.code_width));
+    }
 }
 void DurableAppend::append(std::span<const float> row,size_t label,const OffsetEntry& offset) {
     auto& d=*impl_;
