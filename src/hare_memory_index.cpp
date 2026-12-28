@@ -30,7 +30,6 @@
 
 namespace hnswlib::hare {
 namespace {
-using Ranked = std::pair<float,size_t>;
 constexpr size_t header_size=64, trailer_size=8;
 
 class ReadOnlyMapping {
@@ -560,44 +559,96 @@ MemoryIndex MemoryIndex::map_snapshot(const std::filesystem::path& path,
 
 std::vector<SearchHit> MemoryIndex::search(std::span<const float> query,
                                             SearchOptions options) const {
-    const auto& d=*impl_;
+    const MemoryIndex* segments[]{this};
+    const auto segmented=search_segments(segments,query,options);
+    std::vector<SearchHit> hits;
+    hits.reserve(segmented.size());
+    for (const auto& hit : segmented) hits.push_back({hit.row,hit.distance});
+    return hits;
+}
+
+std::vector<SegmentSearchHit> MemoryIndex::search_segments(
+    std::span<const MemoryIndex* const> segments,
+    std::span<const float> query, SearchOptions options) {
+    if (segments.empty() || !segments.front())
+        throw std::invalid_argument("HARE search requires at least one non-null segment");
+    const auto& d=*segments.front()->impl_;
     if (!options.k || options.candidates<options.k || query.size()!=d.spec.dimension)
         throw std::invalid_argument("invalid HARE search shape or candidate budget");
+    if (options.policy!=ScorePolicy::Precise && options.policy!=ScorePolicy::Relaxed)
+        throw std::invalid_argument("invalid HARE scoring policy");
+    // Validate the entire segment set before preparing the query or scoring
+    // any rows. An empty segment still has a codec identity.
+    size_t total=0, largest=0;
+    for (const auto* segment : segments) {
+        if (!segment)
+            throw std::invalid_argument("null HARE segment");
+        const auto spec=segment->spec();
+        if (spec.dimension!=d.spec.dimension ||
+            spec.residual_bits!=d.spec.residual_bits ||
+            spec.transform_seed!=d.spec.transform_seed)
+            throw std::invalid_argument("incompatible HARE segment codec");
+        const size_t n=segment->size();
+        if (n>std::numeric_limits<size_t>::max()-total)
+            throw std::length_error("HARE total segment rows overflow");
+        total+=n;
+        largest=std::max(largest,n);
+    }
     for (float v : query)
         if (!std::isfinite(v)) throw std::invalid_argument("nonfinite HARE input query");
     std::vector<uint8_t> encoded(d.query_stride);
     d.codec.quantize_query(query.data(),encoded.data());
     const PreparedQuery prepared(d.spec.dimension,encoded);
-    std::vector<float> scores(size());
-    const auto coarse=d.coarse_view();
-    const auto residuals=d.residual_view();
-    prepared.score(coarse,scores,options.policy);
-    const size_t c=std::min(options.candidates,size()), k=std::min(options.k,c);
+    const size_t c=std::min(options.candidates,total), k=std::min(options.k,c);
     if (!c) return {};
-    std::vector<Ranked> ranked;
-    ranked.reserve(size());
-    for (size_t row=0;row<size();++row) ranked.emplace_back(scores[row],row);
-    // Deliberately retain the lab's deterministic full-score/partial-sort
-    // policy. Selection optimizations and bounded scratch are later work.
-    std::partial_sort(ranked.begin(),ranked.begin()+c,ranked.end());
-    ranked.resize(c);
+
+    // This ordering is exactly the old (score,concatenated row) order,
+    // including ties across segment boundaries. Finite scores are checked
+    // by PreparedQuery and again after refinement.
+    const auto less=[](const SegmentSearchHit& a,const SegmentSearchHit& b) {
+        if (a.distance!=b.distance) return a.distance<b.distance;
+        if (a.segment!=b.segment) return a.segment<b.segment;
+        return a.row<b.row;
+    };
+    std::vector<float> scores(largest);
+    std::vector<SegmentSearchHit> ranked;
+    ranked.reserve(c);
+    // Keep a single max-heap of the globally best C coarse records. Reuse
+    // one score buffer; never retain an O(total rows) selection array.
+    // When C covers the corpus, no coarse heap is needed.
+    for (size_t si=0;si<segments.size();++si) {
+        const auto coarse=segments[si]->impl_->coarse_view();
+        const auto output=std::span<float>(scores).first(coarse.size());
+        prepared.score(coarse,output,options.policy);
+        for (size_t row=0;row<output.size();++row) {
+            const SegmentSearchHit hit{si,row,output[row]};
+            if (ranked.size()<c) {
+                ranked.push_back(hit);
+                if (ranked.size()==c && c<total)
+                    std::make_heap(ranked.begin(),ranked.end(),less);
+            } else if (less(hit,ranked.front())) {
+                std::pop_heap(ranked.begin(),ranked.end(),less);
+                ranked.back()=hit;
+                std::push_heap(ranked.begin(),ranked.end(),less);
+            }
+        }
+    }
+
     std::vector<uint8_t> prefix(d.coarse_stride);
-    for (auto& entry : ranked) {
-        const size_t row=entry.second;
-        coarse.copy_prefix(row,prefix);
-        const auto* suffix=residuals.data()+row*d.residual_stride;
+    for (auto& hit : ranked) {
+        const auto& source=*segments[hit.segment]->impl_;
+        source.coarse_view().copy_prefix(hit.row,prefix);
+        const auto* suffix=source.residual_view().data()+hit.row*source.residual_stride;
         // Structural opens never inspect the entire residual region.
-        // Validate the accessed factors immediately before refinement.
-        if (d.mapping) check_residual(suffix);
-        entry.first=d.codec.split_query_distance(encoded.data(),prefix.data(),suffix);
-        if (!std::isfinite(entry.first))
+        // Validate accessed factors even when the first segment is owning.
+        if (source.mapping) check_residual(suffix);
+        hit.distance=d.codec.split_query_distance(encoded.data(),prefix.data(),suffix);
+        if (!std::isfinite(hit.distance))
             throw std::overflow_error("nonfinite HARE refined score");
     }
-    std::partial_sort(ranked.begin(),ranked.begin()+k,ranked.end());
-    std::vector<SearchHit> hits;
-    hits.reserve(k);
-    for (size_t i=0;i<k;++i) hits.push_back({ranked[i].second,ranked[i].first});
-    return hits;
+    std::partial_sort(ranked.begin(),ranked.begin()+k,ranked.end(),less);
+    ranked.resize(k);
+    return ranked;
 }
 
 } // namespace hnswlib::hare

@@ -331,6 +331,30 @@ void published_snapshots() {
     const auto next=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable);
     require(snapshot(next)==snapshot(second),"replacement publication bytes differ");
 
+    // The ordered segment list may mix owning and mapped segments, and
+    // even refer to old and new inodes formerly published at one pathname.
+    std::vector<float> both(2*n*spec.dimension,0.25f);
+    std::fill(both.begin()+n*spec.dimension,both.end(),-0.25f);
+    const MemoryIndex combined(spec,both);
+    const MemoryIndex* mixed[]{&old,&second};
+    const MemoryIndex* mapped[]{&old,&next};
+    for (const auto& query : {q,std::vector<float>(spec.dimension,-0.5f)}) {
+        for (const SearchOptions opt : {SearchOptions{1,1},SearchOptions{5,13},
+                                        SearchOptions{6,2*n}}) {
+            const auto expected=combined.search(query,opt);
+            for (const auto* list : {mixed,mapped}) {
+                const auto hits=MemoryIndex::search_segments(
+                    std::span<const MemoryIndex* const>(list,2),query,opt);
+                std::vector<SearchHit> flattened;
+                for (const auto& hit : hits) {
+                    require(hit.segment<2 && hit.row<n,"mapped segment locator");
+                    flattened.push_back({hit.segment*n+hit.row,hit.distance});
+                }
+                compare(flattened,expected);
+            }
+        }
+    }
+
     // Even exporting an index back to its own pathname must create a new
     // inode, not truncate the source mapping.
     next.publish_snapshot(path);
@@ -392,6 +416,8 @@ void mapped_invalid_and_lifetime() {
         write_file(path,copy);
         auto mapped=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable);
         reject([&]{ (void)mapped.search(q,{3,17}); }); // all rows refined
+        const MemoryIndex* mixed[]{&original,&mapped};
+        reject([&]{ (void)MemoryIndex::search_segments(mixed,q,{3,2*n}); });
         reject([&]{ (void)MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable,
                                                      ValidationPolicy::Full); });
     }

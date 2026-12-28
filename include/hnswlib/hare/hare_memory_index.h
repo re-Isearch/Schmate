@@ -31,6 +31,12 @@ struct SearchHit {
     float distance;   // approximate squared L2; may be negative
 };
 
+struct SegmentSearchHit {
+    size_t segment;   // position in the caller's ordered segment list
+    size_t row;       // local row ordinal within that segment
+    float distance;   // approximate squared L2; may be negative
+};
+
 // Builds from contiguous row-major FP32 embeddings. Owns only the encoded
 // representation or a read-only file mapping, never the input embeddings. Uses one existing seeded
 // Hadamard dense codec for corpus and query encoding; no implicit normalization.
@@ -85,6 +91,20 @@ public:
     // Empty corpus is valid. Invalid inputs throw; no partial result escapes.
     std::vector<SearchHit> search(std::span<const float> query,
                                   SearchOptions options) const;
+
+    // One prepared query and one GLOBAL candidate budget over the ordered
+    // concatenation of immutable segments. Require at least one non-null
+    // segment (empty segments are allowed) and identical IndexSpec values;
+    // the caller must also establish common model/preprocessing provenance.
+    // The caller owns the list and keeps all segments alive for the call.
+    // List positions are physical locators, not SIDs or stable generation IDs.
+    // Return min(k,total rows) hits ordered by (distance,segment,row).
+    // Scratch: one largest-segment score array and min(C,total rows)
+    // ranked records. Relaxed coarse arithmetic may differ with T16 tails;
+    // fixed segmentation is deterministic, not necessarily merge-invariant.
+    static std::vector<SegmentSearchHit> search_segments(
+        std::span<const MemoryIndex* const> segments,
+        std::span<const float> query, SearchOptions options);
 };
 
 } // namespace hnswlib::hare
