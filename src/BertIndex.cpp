@@ -2153,19 +2153,80 @@ std::vector<SearchResult> BertIndex::knn(const std::string &query, size_t k, siz
 #if defined(SCHMATE_ENABLE_HARE_READER)
     if (hare_view_) {
         if (ef_override) throw std::invalid_argument("HNSW ef override is not a HARE candidate budget");
-        check_hare_reader_config(cfg,embedder.embedding_dim(),*hare_view_);
-        const auto options=hare_search_options(cfg,k,hare_view_->size());
-        if (!hare_view_->size() || !is_valid_query(query)) return {};
-        const auto emb=encode_text(query,/*search=*/true);
-        if (emb.size()!=embedder.embedding_dim() || emb.empty()) return {};
-        // Clamp negative estimator noise only at the public score boundary.
-        // Numerical ranking retains the original approximate squared L2.
-        return hare_view_->search_results(emb,options,*sentences,[this](float dist) {
-            return score_from_dist(std::max(0.0f,dist));
-        });
+        return hare_knn_impl(query,k,nullptr,0);
     }
 #endif
     return filter_knn_results(query, k, [](float) { return true; }, ef_override);
+}
+
+std::vector<SearchResult> BertIndex::knn_with_deletion_feedback(
+    const std::string& query,const DeletionFeedback& deleted_labels,
+    size_t max_retries,size_t k) {
+    if (!deleted_labels)
+        throw std::invalid_argument("HARE deletion feedback callback is required");
+    return hare_knn_impl(query,k?k:cfg.default_k,&deleted_labels,max_retries);
+}
+
+std::vector<SearchResult> BertIndex::hare_knn_impl(const std::string& query,size_t k,
+    const DeletionFeedback* feedback,size_t max_retries) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    auto current=hare_view_;
+    if (!current)
+        throw std::logic_error("Deletion feedback requires an explicit HARE reader");
+    check_hare_reader_config(cfg,embedder.embedding_dim(),*current);
+    const auto options=hare_search_options(cfg,k,current->size());
+    const float ratio=cfg.deletion_threshold_pc;
+    if (feedback && (!std::isfinite(ratio) || ratio<0.0f || ratio>1.0f))
+        throw std::invalid_argument("HARE deletion_threshold_pc must be in [0,1]");
+
+    // Inference once; even a retry after all candidates are deleted uses
+    // the same numerical generation and never reopens source visibility.
+    std::vector<float> embedding;
+    if (current->size() && is_valid_query(query))
+        embedding=encode_text(query,/*search=*/true);
+    const bool usable=!embedding.empty() && embedding.size()==embedder.embedding_dim();
+    const auto score=[this](float dist) {
+        // Clamp estimator noise only at the public score boundary.
+        return score_from_dist(std::max(0.0f,dist));
+    };
+    size_t threshold=0;
+    for (;;) {
+        auto hits=usable && current->size()
+            ? current->search_results(embedding,options,*sentences,score)
+            : std::vector<SearchResult>{};
+        if (!feedback) return hits;
+        // Match the bridge's first-batch threshold, not a shrinking
+        // threshold that changes during successive retry attempts.
+        if (!threshold)
+            threshold=std::max(size_t(1),static_cast<size_t>(
+                static_cast<long double>(hits.size())*ratio));
+
+        const auto discovered=(*feedback)(hits);
+        if (discovered.empty()) return hits;
+        std::unordered_set<size_t> excluded(discovered.begin(),discovered.end());
+        // Accept only labels from this actual batch. Do not mask an
+        // arbitrary/recycled slot based on feedback from another search.
+        std::vector<size_t> labels;
+        labels.reserve(std::min(excluded.size(),hits.size()));
+        for (const auto& hit : hits)
+            if (excluded.erase(hit.label)) labels.push_back(hit.label);
+        if (!excluded.empty())
+            throw std::invalid_argument("HARE deletion feedback refers to a label outside this result batch");
+
+        const std::unordered_set<size_t> rejected(labels.begin(),labels.end());
+        hits.erase(std::remove_if(hits.begin(),hits.end(),[&](const SearchResult& hit) {
+            return rejected.count(hit.label)!=0;
+        }),hits.end());
+        if (labels.size()<threshold || !max_retries) return hits;
+        auto next=current->without_labels(labels);
+        if (next->size()>=current->size()) return hits; // no retry without progress
+        current=std::move(next);
+        --max_retries;
+    }
+#else
+    (void)query; (void)k; (void)feedback; (void)max_retries;
+    throw std::logic_error("HARE reader disabled");
+#endif
 }
 
 

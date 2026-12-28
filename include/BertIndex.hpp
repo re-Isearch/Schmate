@@ -230,6 +230,25 @@ public:
     std::vector<SearchResult> search(const std::string & query, size_t ef_override=0); // Use config
 
     std::vector<SearchResult> knn(const std::string & query, size_t k=0, size_t ef_override=0);
+
+    // Explicit HARE-only lazy source deletion feedback. Inspect each
+    // batch of public hits (e.g. group by IB MDT record) and return only
+    // labels discarded from that batch. The callback also sees an empty
+    // batch on exhaustion. No writes or persistent deletion state.
+    // Retry at the existing deletion_threshold_pc, fixed from the first
+    // batch; max_retries counts additional searches (zero = filter only).
+    // The query embedding and generation stay fixed for the whole call.
+    // Feedback is call-local; do not mutate cfg or reenter the reader
+    // from the callback. Ordinary HNSW retrieval does not use this API.
+    using DeletionFeedback=std::function<std::vector<size_t>(
+        const std::vector<SearchResult>&)>;
+    std::vector<SearchResult> knn_with_deletion_feedback(
+        const std::string& query,const DeletionFeedback& deleted_labels,
+        size_t max_retries,size_t k=0);
+private:
+    std::vector<SearchResult> hare_knn_impl(const std::string& query,size_t k,
+        const DeletionFeedback* feedback,size_t max_retries);
+public:
     std::vector<SearchResult> radius(const std::string & query, float minScore=-1.0f, size_t ef_override=0);
     std::vector<SearchResult> relative(const std::string & query, float alpha=-1.0f, size_t maxK= 0, size_t ef_override=0);
     std::vector<SearchResult> adaptive(const std::string & query, float alpha=-1.0f,

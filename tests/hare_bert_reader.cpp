@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -129,6 +130,101 @@ void audit() {
         require(reader.knn("").empty(),"empty text query");
         reject([&]{ (void)reader.knn("right",3); });
         reject([&]{ (void)reader.knn("right",1,100); });
+
+        // Simulate the bridge's lazy record-deletion checks. Only the
+        // returned labels are examined, not the whole corpus. With C=1
+        // each deleted row would otherwise consume the entire shortlist.
+        cfg.hare.candidates=1;
+        cfg.deletion_threshold_pc=0.2f;
+        const auto before_retry=model.calls;
+        std::vector<size_t> attempts;
+        const auto retried=reader.knn_with_deletion_feedback("right",
+            [&](const std::vector<SearchResult>& batch) {
+                require(batch.size()==1,"retry shortlist count");
+                attempts.push_back(batch[0].label);
+                if (batch[0].label==13 || batch[0].label==7)
+                    return std::vector<size_t>{batch[0].label,batch[0].label};
+                return std::vector<size_t>{};
+            },2);
+        require(attempts==std::vector<size_t>({13,7,11}) &&
+                retried.size()==1 && retried[0].label==11 &&
+                model.calls==before_retry+1 && reader.size()==3 &&
+                view->size()==3,"bounded retry, one embedding and immutable base view");
+        const auto drop_all=[](const std::vector<SearchResult>& batch) {
+            std::vector<size_t> labels;
+            for (const auto& hit : batch) labels.push_back(hit.label);
+            return labels;
+        };
+        size_t rounds=0;
+        const auto exhausted=reader.knn_with_deletion_feedback("right",
+            [&](const std::vector<SearchResult>& batch) {
+                ++rounds;
+                return drop_all(batch);
+            },10);
+        require(exhausted.empty() && rounds==4,"retry did not stop on exhaustion");
+        rounds=0;
+        const auto capped=reader.knn_with_deletion_feedback("right",
+            [&](const std::vector<SearchResult>& batch) {
+                ++rounds;
+                return drop_all(batch);
+            },1);
+        require(capped.empty() && rounds==2,"retry limit");
+        rounds=0;
+        const auto filter_only=reader.knn_with_deletion_feedback("right",
+            [&](const std::vector<SearchResult>& batch) {
+                ++rounds;
+                return drop_all(batch);
+            },0);
+        require(filter_only.empty() && rounds==1,"filter-only deletion handling");
+        cfg.hare.candidates=3;
+        cfg.deletion_threshold_pc=1.0f;
+        rounds=0;
+        const auto under=reader.knn_with_deletion_feedback("right",
+            [&](const std::vector<SearchResult>& batch) {
+                ++rounds;
+                require(batch.size()==3,"threshold fixture size");
+                return std::vector<size_t>{batch.front().label};
+            },5,3);
+        require(rounds==1 && under.size()==2,"below-threshold retry");
+        // Even when subsequent result batches get smaller, the first
+        // batch threshold remains in force.
+        cfg.deletion_threshold_pc=0.75f;
+        rounds=0;
+        const auto fixed=reader.knn_with_deletion_feedback("right",
+            [&](const std::vector<SearchResult>& batch) {
+                ++rounds;
+                if (rounds==1) {
+                    require(batch.size()==3,"initial threshold fixture");
+                    return std::vector<size_t>{batch[0].label,batch[1].label};
+                }
+                require(batch.size()==1,"remaining threshold fixture");
+                return drop_all(batch);
+            },5,3);
+        require(rounds==2 && fixed.empty(),"first-batch threshold not retained");
+        reject([&]{ (void)reader.knn_with_deletion_feedback("right",
+            [](const std::vector<SearchResult>&){ return std::vector<size_t>{21}; },1); });
+        reject([&]{ (void)reader.knn_with_deletion_feedback("right",{},1); });
+        cfg.deletion_threshold_pc=std::numeric_limits<float>::quiet_NaN();
+        reject([&]{ (void)reader.knn_with_deletion_feedback("right",drop_all,1); });
+        cfg.deletion_threshold_pc=0.2f;
+        const auto before_empty=model.calls;
+        rounds=0;
+        require(reader.knn_with_deletion_feedback("",
+            [&](const std::vector<SearchResult>& batch) {
+                ++rounds;
+                require(batch.empty(),"empty query returned results");
+                return drop_all(batch);
+            },3).empty() && rounds==1 && model.calls==before_empty,
+            "empty query feedback invoked model");
+        // A later query is not contaminated by local deletion feedback;
+        // the authoritative source may have restored the record.
+        cfg.hare.candidates=2;
+        require(reader.knn("right")[0].label==13,"feedback leaked across queries");
+        {
+            OffsetFile unchanged(name+".obn",0,true);
+            require(same(unchanged.get(13),metadata[2]),"feedback modified OBN");
+        }
+
         cfg.hare.search=HareSearch::Exhaustive;
         require(reader.knn("right",20).size()==3,"exhaustive candidate policy");
         cfg.hare.search=HareSearch::TwoStage;
@@ -173,13 +269,15 @@ void audit() {
     {
         BertIndex hnsw(model,normal,(tmp.path/"ordinary").string());
         require(!hnsw.is_hare_reader(),"ordinary constructor selected HARE");
+        reject([&]{ (void)hnsw.knn_with_deletion_feedback("right",
+            [](const std::vector<SearchResult>&){ return std::vector<size_t>{}; },1); });
     }
 }
 }
 int main() {
     try {
         audit();
-        std::cout << "HARE BertIndex reader: explicit opt-in, existing text encoding and results, visibility, reconstruction, config checks and graph-only refusal passed\n";
+        std::cout << "HARE BertIndex reader: explicit opt-in, existing text encoding, lazy deletion retry with one embedding, visibility and reconstruction passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "HARE BertIndex reader: " << e.what() << '\n';
