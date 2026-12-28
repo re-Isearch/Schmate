@@ -170,6 +170,36 @@ std::optional<std::string> find_pending(const std::filesystem::path& root) {
     }
     return result;
 }
+size_t check_queue_header(int fd,std::span<const uint8_t> expected,
+                          size_t record_width,size_t max_rows) {
+    const auto st=regular_stat(fd);
+    if (st.st_size<static_cast<off_t>(header_size))
+        throw std::invalid_argument("truncated HARE queue header");
+    const uint64_t payload=static_cast<uint64_t>(st.st_size)-header_size;
+    if (payload%record_width)
+        throw std::invalid_argument("torn HARE queue record");
+    if (payload/record_width>max_rows)
+        throw std::length_error("HARE queue exceeds staging budgets");
+    std::array<uint8_t,header_size> actual{};
+    read_exact(fd,0,actual);
+    if (!std::equal(actual.begin(),actual.end(),expected.begin(),expected.end()))
+        throw std::invalid_argument("HARE queue header, codec or batch binding mismatch");
+    return static_cast<size_t>(payload/record_width);
+}
+void read_checked_record(int fd,size_t ordinal,std::span<uint8_t> record,
+                         std::span<const uint8_t> header,const EncodedBatchBuilder& encoder) {
+    const auto offset=static_cast<off_t>(header_size)+
+                      static_cast<off_t>(ordinal)*static_cast<off_t>(record.size());
+    read_exact(fd,offset,record);
+    const auto expected=record_hash(record.first(record.size()-checksum_size),
+                                    get(header.data()+56,8),ordinal);
+    if (get(record.data()+record.size()-checksum_size,8)!=expected)
+        throw std::invalid_argument("HARE queue record checksum mismatch");
+    const size_t code_width=encoder.record_bytes();
+    encoder.validate_record(record.first(code_width));
+    if (get(record.data()+code_width+36,8)>std::numeric_limits<size_t>::max())
+        throw std::invalid_argument("HARE queued label exceeds host range");
+}
 Fd create_queue(const std::filesystem::path& root,const std::filesystem::path& path,
                 std::span<const uint8_t> header) {
     auto pattern=(root/".hare-queue-stage-XXXXXX").native();
@@ -240,19 +270,7 @@ struct DurableAppend::Impl {
         } else {
             file=Fd(::open(path.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
             if (file.get()<0) io_error("HARE pending queue open");
-            const auto st=regular_stat(file.get());
-            if (st.st_size<static_cast<off_t>(header_size))
-                throw std::invalid_argument("truncated HARE queue header");
-            const uint64_t payload=static_cast<uint64_t>(st.st_size)-header_size;
-            if (payload%record_width)
-                throw std::invalid_argument("torn HARE queue record");
-            if (payload/record_width>max_rows)
-                throw std::length_error("HARE queue exceeds staging budgets");
-            std::array<uint8_t,header_size> actual{};
-            read_exact(file.get(),0,actual);
-            if (actual!=header)
-                throw std::invalid_argument("HARE queue header, codec or batch binding mismatch");
-            rows=static_cast<size_t>(payload/record_width);
+            rows=check_queue_header(file.get(),header,record_width,max_rows);
             for (size_t i=0;i<rows;++i) read_record(i);
         }
         sealed=detail::path_present(root/name);
@@ -268,12 +286,7 @@ struct DurableAppend::Impl {
                            get(header.data()+56,8),ordinal);
     }
     void read_record(size_t ordinal) {
-        read_exact(file.get(),position(ordinal),record);
-        if (get(record.data()+record_width-checksum_size,8)!=expected_hash(ordinal))
-            throw std::invalid_argument("HARE queue record checksum mismatch");
-        encoder.validate_record(code());
-        if (get(record.data()+code_width+36,8)>std::numeric_limits<size_t>::max())
-            throw std::invalid_argument("HARE queued label exceeds host range");
+        read_checked_record(file.get(),ordinal,record,header,encoder);
     }
     void require_open() const {
         if (finished || poisoned)
@@ -317,6 +330,36 @@ void DurableAppend::visit_pending(const std::function<void(size_t,const OffsetEn
               decode_offset(d.record.data()+d.code_width));
     }
 }
+std::optional<std::string> DurableAppend::inspect_pending(
+    const std::filesystem::path& root,IndexSpec spec,
+    size_t max_staged_bytes,size_t max_metadata_bytes,
+    const std::function<void(size_t,const OffsetEntry&)>& visit) {
+    if (!visit) throw std::invalid_argument("missing HARE pending visitor");
+    const auto name=find_pending(root);
+    if (!name) return std::nullopt;
+    if (std::endian::native!=std::endian::little ||
+        sizeof(float)!=4 || !std::numeric_limits<float>::is_iec559)
+        throw std::runtime_error("HARE durable queue requires LE IEEE binary32");
+    const EncodedBatchBuilder encoder(spec,max_staged_bytes);
+    const size_t code_width=encoder.record_bytes();
+    const size_t width=code_width+metadata_size+checksum_size;
+    const auto header=make_header(spec,*name,code_width);
+    const size_t max_rows=std::min({max_staged_bytes/code_width,
+        max_metadata_bytes/metadata_size,
+        static_cast<size_t>((std::numeric_limits<off_t>::max()-header_size)/width)});
+    Fd fd(::open(detail::pending_path(root,*name).c_str(),
+                 O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
+    if (fd.get()<0) io_error("HARE pending queue inspection open");
+    const size_t rows=check_queue_header(fd.get(),header,width,max_rows);
+    std::vector<uint8_t> record(width);
+    for (size_t i=0;i<rows;++i) {
+        read_checked_record(fd.get(),i,record,header,encoder);
+        visit(static_cast<size_t>(get(record.data()+code_width+36,8)),
+              decode_offset(record.data()+code_width));
+    }
+    return name;
+}
+
 void DurableAppend::append(std::span<const float> row,size_t label,const OffsetEntry& offset) {
     auto& d=*impl_;
     d.require_open();

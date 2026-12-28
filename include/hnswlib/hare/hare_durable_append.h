@@ -34,6 +34,17 @@ public:
     // Checked streaming visit of the pending label/offset pairs, without
     // building a corpus. No reentrant queue operations in the callback.
     void visit_pending(const std::function<void(size_t,const OffsetEntry&)>& visit);
+
+    // Independent read-only inspection; no deferred owner lock, no queue
+    // creation or mutation. Caller must hold the cooperating source-state
+    // shared lock so records cannot be appended while inspected. Queue
+    // publication/cleanup may still complete; caller checks the manifest
+    // again before accepting a captured view. A disappearing queue can
+    // produce a retryable open error. Visitor effects remain provisional.
+    static std::optional<std::string> inspect_pending(
+        const std::filesystem::path& root,IndexSpec spec,
+        size_t max_staged_bytes,size_t max_metadata_bytes,
+        const std::function<void(size_t,const OffsetEntry&)>& visit);
     void append(std::span<const float> row,size_t label,const OffsetEntry& offset);
     void sync();
 

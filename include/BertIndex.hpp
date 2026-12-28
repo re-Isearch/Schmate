@@ -141,6 +141,22 @@ public:
     std::shared_ptr<const hnswlib::hare::SourceView> capture_hare_view(
         std::shared_ptr<const hnswlib::hare::PinnedGeneration> pin,
         const std::function<bool(size_t,const OffsetEntry&)>& visible) const;
+
+    // Independent reader capture of a dedicated writable HARE namespace.
+    // Pin numerical bundles first, outside the source-state lock. This
+    // call attempts a shared lock, validates the current manifest and
+    // pending queue, and copies visibility from a fresh read-only OBN.
+    // Busy state or a changed manifest requires retry/refresh. No owner
+    // lock and no mutation of the queue, OBN or manifest. The permanent
+    // source lock inode may be created on its first use.
+    // Budgets apply to pending code/metadata, not the pinned corpus.
+    // Caller establishes external source consistency/lifetime; the
+    // predicate must not reenter writer operations while capture runs.
+    static std::shared_ptr<const hnswlib::hare::SourceView> capture_hare_view(
+        const std::string& name,
+        std::shared_ptr<const hnswlib::hare::PinnedGeneration> pin,
+        size_t max_staged_bytes,size_t max_metadata_bytes,
+        const std::function<bool(size_t,const OffsetEntry&)>& visible);
     ~BertIndex();
 
     const std::string      model_ident() const;

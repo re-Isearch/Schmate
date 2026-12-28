@@ -2,6 +2,12 @@
 #include "BertIndex.hpp"
 #include "hnswlib/hare/hare_source_view.h"
 #include "hnswlib/hare/hare_durable_append.h"
+#include "hnswlib/hare/hare_queue_contract.h"
+#include <cerrno>
+#include <fstream>
+#include <system_error>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
@@ -73,6 +79,27 @@ std::shared_ptr<const SourceView> view(ManifestStore& store,const std::string& n
         return offsets.try_get(label,current) && current.is_valid() && same(current,e);
     });
 }
+std::shared_ptr<const SourceView> independent(const std::string& name,
+        std::shared_ptr<const PinnedGeneration> pin,size_t pending_budget) {
+    return BertIndex::capture_hare_view(name,std::move(pin),
+        pending_budget*width,pending_budget*bound_metadata_bytes,
+        [](size_t,const OffsetEntry&){return true;});
+}
+// Another process opens a fresh source-state lock and OBN mapping;
+// it must not need the deferred-owner lock held by the parent.
+template<class F> void child_check(F run) {
+    const pid_t child=::fork();
+    if (child<0) throw std::runtime_error("fork failed");
+    if (child==0) {
+        try { run(); ::_exit(0); }
+        catch (...) { ::_exit(1); }
+    }
+    int status=0;
+    pid_t waited;
+    do { waited=::waitpid(child,&status,0); } while (waited<0 && errno==EINTR);
+    require(waited==child && WIFEXITED(status) && WEXITSTATUS(status)==0,
+            "independent HARE reader process");
+}
 BertIndex::HareWriteBatch fresh(size_t n,const std::string& name) {
     return {n*width,n*bound_metadata_bytes,name};
 }
@@ -86,6 +113,8 @@ void audit() {
     std::filesystem::create_directory(root);
     ManifestStore store(root);
     store.initialize(spec);
+    require(independent(name,pin_at(store,0),0)->size()==0 &&
+            !std::filesystem::exists(name+".obn"),"empty independent capture created OBN");
     MockEmbedder model;
     HnswConfig cfg;
     cfg.set_metric(Metric::L2);
@@ -217,6 +246,32 @@ void audit() {
         const auto during=writer.capture_hare_view(before,all);
         require(during->size()==4 && !during->find_offset(0) && !during->find_offset(4),
                 "uncommitted replacement or deleted slot exposed");
+        const auto external=independent(name,before,2);
+        require(external->size()==4 && !external->find_offset(0) &&
+                !external->find_offset(4),"independent capture exposed a pending label");
+        reject([&]{ (void)independent(name,before,0); });
+        child_check([&]{
+            const auto v=independent(name,before,2);
+            require(v->size()==4 && !v->find_offset(0) &&
+                    !v->find_offset(4),"child capture while owner active");
+        });
+        {
+            // A capture must not observe a half-updated queue/OBN pair.
+            const hnswlib::hare::detail::SourceStateLock updating(root,
+                hnswlib::hare::detail::SourceStateLock::Mode::Exclusive);
+            child_check([&]{
+                bool busy=false;
+                try { (void)independent(name,before,2); }
+                catch (const std::system_error& e) {
+                    busy=e.code().value()==EWOULDBLOCK || e.code().value()==EAGAIN;
+                }
+                require(busy,"reader did not refuse busy source state");
+            });
+            // A previously captured reader needs no source-state lock.
+            require(external->size()==4 && external->search(
+                MockEmbedder::make("right"),{1,1}).size()==1,"pinned search blocked");
+        }
+        require(independent(name,before,2)->size()==4,"source lock not released");
         require(prior.get_text_by_label(0)=="left alpha beta gamma",
                 "old view re-resolved recycled label");
     }
@@ -232,6 +287,9 @@ void audit() {
         const auto now=pin_at(store,8);
         reject([&]{ (void)writer.capture_hare_view(before,all); });
         const auto visible=writer.capture_hare_view(now,all);
+        reject([&]{ (void)independent(name,before,2); });
+        require(independent(name,now,0)->size()==6,
+                "independent capture after committed queue cleanup");
         BertIndex reader(model,cfg,name,BertIndex::HareReadOnly{visible});
         require(reader.get_text_by_label(0)=="right recycled" &&
                 reader.get_text_by_label(4)=="left recycled" &&
@@ -276,6 +334,32 @@ void audit() {
     }
     const auto identical_base=pin_at(store,9);
     {
+        const auto v=independent(name,identical_base,1);
+        require(v->size()==5 && !v->find_offset(2),
+                "independent capture missed identical-coordinate pending replacement");
+        const auto queue=std::filesystem::path(root)/".hare-pending-seg-dq-identical";
+        // Full pending-record checksum must be checked, not just label bytes.
+        {
+            std::fstream f(queue,std::ios::in|std::ios::out|std::ios::binary);
+            require(bool(f),"open pending corruption fixture");
+            f.seekg(-1,std::ios::end);
+            char last=0;
+            f.read(&last,1);
+            require(bool(f),"read pending checksum");
+            f.seekp(-1,std::ios::end);
+            const char changed=last^1;
+            f.write(&changed,1);
+            f.flush();
+            require(bool(f),"corrupt pending checksum");
+            reject([&]{ (void)independent(name,identical_base,1); });
+            f.seekp(-1,std::ios::end);
+            f.write(&last,1);
+            f.flush();
+            require(bool(f),"restore pending checksum");
+        }
+        require(independent(name,identical_base,1)->size()==5,"restored pending inspection");
+    }
+    {
         BertIndex writer(model,cfg,name,resume(1));
         require(writer.size()==5 && writer.pending_vectors()==1 &&
                 writer.label_count()==6,"identical pending replacement count");
@@ -298,6 +382,10 @@ void audit() {
                 writer.label_count()==6,"already committed recycled slot counted twice");
         const auto committed=pin_at(store,10);
         const auto visible=writer.capture_hare_view(committed,all);
+        const auto independent_committed=independent(name,committed,1);
+        require(independent_committed->size()==6 &&
+                independent_committed->visibility().back()[0]==1,
+                "independent capture hid already-committed pending label");
         require(visible->size()==6 && visible->find_offset(2) &&
                 same(*visible->find_offset(2),identical) &&
                 visible->visibility().back()[0]==1,"committed replacement not visible");
@@ -319,12 +407,35 @@ void audit() {
     auto bad=active;
     bad.entries[0].metadata_checksum^=1;
     reject([&]{ store.visit_metadata(bad,[](size_t,const OffsetEntry&){}); });
+
+    // Reproduce a manifest change during capture (ordinary unfiltered
+    // consolidation is independent of the source-state lock).
+    const auto premerge=pin_at(store,10);
+    const auto merged=BoundSegment::merge_segments(premerge->segments(),10*stride);
+    merged.publish_bundle(std::filesystem::path(root)/"seg-capture-merge");
+    bool changed=false;
+    reject([&]{
+        (void)BertIndex::capture_hare_view(name,premerge,0,0,
+            [&](size_t,const OffsetEntry&){
+                if (!changed) {
+                    const auto next=store.replace_prefix(premerge->manifest(),
+                        premerge->segments().size(),"seg-capture-merge",
+                        10*stride,10*bound_metadata_bytes);
+                    require(bool(next),"concurrent consolidation fixture");
+                    changed=true;
+                }
+                return true;
+            });
+    });
+    require(changed && store.read().generation==8,"capture missed manifest change");
+    require(independent(name,pin_at(store,10),0)->size()==6,
+            "capture retry after consolidation");
 }
 }
 int main() {
     try {
         audit();
-        std::cout << "HARE BertIndex writer: grow-only OBN, chunking, recycled slots, pending/committed recovery, source visibility and old readers passed\n";
+        std::cout << "HARE BertIndex writer: grow-only OBN, recycled slots, recovery, independent source capture and old readers passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "HARE BertIndex writer: " << e.what() << '\n';

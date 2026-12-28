@@ -11,6 +11,7 @@
 #if defined(SCHMATE_ENABLE_HARE_READER)
 #include "hnswlib/hare/hare_source_view.h"
 #include "hnswlib/hare/hare_durable_append.h"
+#include "hnswlib/hare/hare_queue_contract.h"
 #endif
 
 #include <sstream>
@@ -412,6 +413,19 @@ bool same_hare_offset(const OffsetEntry& a,const OffsetEntry& b) {
     return a.sid==b.sid && a.file_start==b.file_start && a.file_end==b.file_end &&
            a.start_tok==b.start_tok && a.end_tok==b.end_tok && a.span==b.span;
 }
+bool same_hare_manifest(const hare::SegmentManifest& a,const hare::SegmentManifest& b) {
+    return a.generation==b.generation && a.entries==b.entries &&
+           a.spec.dimension==b.spec.dimension &&
+           a.spec.residual_bits==b.spec.residual_bits &&
+           a.spec.transform_seed==b.spec.transform_seed;
+}
+void require_hare_capture_pin(const std::filesystem::path& root,
+    const hare::PinnedGeneration& pin,const hare::SegmentManifest& active) {
+    if (pin.root()!=std::filesystem::absolute(root))
+        throw std::invalid_argument("HARE capture pin belongs to another root");
+    if (!same_hare_manifest(pin.manifest(),active))
+        throw std::invalid_argument("HARE capture requires the current manifest pin");
+}
 hare::SearchOptions hare_search_options(const HnswConfig& cfg,size_t k,size_t eligible) {
     if (!k) throw std::invalid_argument("HARE reader requires positive k");
     if (cfg.hare.search==HareSearch::Exhaustive)
@@ -471,6 +485,10 @@ BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
     const auto root=std::filesystem::path(name+".hare");
     hare::ManifestStore store(root);
     check_hare_codec_config(cfg,emb.embedding_dim(),store.read().spec);
+    // Serialize queue creation and initial OBN admission with independent
+    // source capture. Owner acquisition is nonblocking, so a competing
+    // writer cannot deadlock with an existing owner waiting for this lock.
+    const hare::detail::SourceStateLock state(root,hare::detail::SourceStateLock::Mode::Exclusive);
     // Acquire the durable batch owner BEFORE opening the mutable OBN.
     // Keep ownership even after successful queue publication.
     hare_queue_=std::make_shared<hare::DurableAppend>(
@@ -571,6 +589,8 @@ size_t BertIndex::append_hare_chunk(const Chunk& chunk,const std::vector<float>&
         std::any_of(emb.begin(),emb.end(),[](float v){return !std::isfinite(v);}) ||
         std::all_of(emb.begin(),emb.end(),[](float v){return v==0.0f;}))
         throw std::invalid_argument("Invalid HARE append input");
+    const hare::detail::SourceStateLock state(name+".hare",
+        hare::detail::SourceStateLock::Mode::Exclusive);
     const bool recycled=!free_labels.empty();
     if (!recycled && next_label==std::numeric_limits<size_t>::max())
         throw std::length_error("HARE label range exhausted");
@@ -621,19 +641,13 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view(
     if (!hare_queue_ || hare_batch_poisoned_ || !pin || !visible)
         throw std::invalid_argument("HARE capture requires an intact writer, pin and visibility predicate");
     const auto root=std::filesystem::absolute(name+".hare");
-    if (pin->root()!=root)
-        throw std::invalid_argument("HARE capture pin belongs to another root");
     hare::ManifestStore store(root);
+    const hare::detail::SourceStateLock state(root,hare::detail::SourceStateLock::Mode::SharedTry);
     const auto active=store.read();
-    const auto& m=pin->manifest();
-    if (m.generation!=active.generation || m.entries!=active.entries ||
-        m.spec.dimension!=active.spec.dimension ||
-        m.spec.residual_bits!=active.spec.residual_bits ||
-        m.spec.transform_seed!=active.spec.transform_seed)
-        throw std::invalid_argument("HARE capture requires the current manifest pin");
+    require_hare_capture_pin(root,*pin,active);
     const bool committed=std::any_of(active.entries.begin(),active.entries.end(),
         [&](const auto& entry){ return entry.name==hare_queue_->name(); });
-    return std::make_shared<const hare::SourceView>(std::move(pin),
+    auto result=std::make_shared<const hare::SourceView>(std::move(pin),
         [&](size_t label,const OffsetEntry& e) {
             // Merely comparing OBN coordinates is insufficient when
             // an unpublished replacement has identical metadata.
@@ -642,9 +656,71 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view(
             return offsets->try_get(label,current) && current.is_valid() &&
                    same_hare_offset(current,e) && visible(label,e);
         });
+    if (!same_hare_manifest(active,store.read()))
+        throw std::runtime_error("HARE manifest changed during source capture; refresh and retry");
+    return result;
 #else
     (void)pin; (void)visible;
     throw std::logic_error("HARE writer disabled");
+#endif
+}
+
+std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view(
+    const std::string& name,std::shared_ptr<const hare::PinnedGeneration> pin,
+    size_t max_staged_bytes,size_t max_metadata_bytes,
+    const std::function<bool(size_t,const OffsetEntry&)>& visible) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!pin || !visible)
+        throw std::invalid_argument("HARE capture requires a pin and visibility predicate");
+    const auto root=std::filesystem::absolute(name+".hare");
+    hare::ManifestStore store(root);
+    const hare::detail::SourceStateLock state(root,hare::detail::SourceStateLock::Mode::SharedTry);
+    const auto active=store.read();
+    require_hare_capture_pin(root,*pin,active);
+    std::unordered_set<size_t> pending_labels;
+    const auto pending=hare::DurableAppend::inspect_pending(root,active.spec,
+        max_staged_bytes,max_metadata_bytes,[&](size_t label,const OffsetEntry& e) {
+            if (!e.is_valid() || !pending_labels.insert(label).second)
+                throw std::invalid_argument("Invalid or repeated pending HARE label");
+        });
+    // A committed but not yet removed pending file is not a visibility
+    // barrier. The manifest binds the immutable committed bundle.
+    if (pending) {
+        for (const auto& entry : active.entries) {
+            if (entry.name!=*pending) continue;
+            if (entry.rows!=pending_labels.size() || &entry!=&active.entries.back())
+                throw std::invalid_argument("HARE committed pending descriptor mismatch");
+            // Refuse an inconsistent committed pending label set.
+            for (size_t label : pin->segments().back()->labels())
+                if (pending_labels.erase(label)!=1)
+                    throw std::invalid_argument("HARE committed pending label mismatch");
+            if (!pending_labels.empty())
+                throw std::invalid_argument("HARE committed pending label mismatch");
+            break;
+        }
+    }
+    const auto path=name+IndexFileExtensions::offsets;
+    std::unique_ptr<OffsetFile> snapshot;
+    if (std::filesystem::exists(path) || std::filesystem::is_symlink(path))
+        snapshot=std::make_unique<OffsetFile>(path,0,true);
+    else if (!active.entries.empty())
+        throw std::invalid_argument("HARE source capture missing retained OBN");
+    auto result=std::make_shared<const hare::SourceView>(std::move(pin),
+        [&](size_t label,const OffsetEntry& e) {
+            if (pending_labels.count(label)) return false;
+            OffsetEntry current{};
+            return snapshot && snapshot->try_get(label,current) && current.is_valid() &&
+                   same_hare_offset(current,e) && visible(label,e);
+        });
+    // The writer can publish and remove its now-immutable queue without
+    // the source lock. If that changed the manifest since we began, the
+    // pending file/OBN selection may belong to another generation.
+    if (!same_hare_manifest(active,store.read()))
+        throw std::runtime_error("HARE manifest changed during source capture; refresh and retry");
+    return result;
+#else
+    (void)name; (void)pin; (void)max_staged_bytes; (void)max_metadata_bytes; (void)visible;
+    throw std::logic_error("HARE reader disabled");
 #endif
 }
 
@@ -1531,6 +1607,8 @@ void BertIndex::remove(size_t label) {
     if (hare_queue_) {
         if (hare_batch_finished_ || hare_batch_poisoned_)
             throw std::logic_error("HARE batch closed or requires recovery");
+        const hare::detail::SourceStateLock state(name+".hare",
+            hare::detail::SourceStateLock::Mode::Exclusive);
         if (hare_pending_labels_.count(label))
             throw std::logic_error("Cannot recycle a pending HARE label; publish its batch first");
         OffsetEntry current{};
@@ -1896,9 +1974,17 @@ void BertIndex::flush() {
     if (hare_queue_) {
         if (hare_batch_finished_) return;
         if (hare_batch_poisoned_) throw std::logic_error("HARE batch requires recovery");
-        sentences->flush();
-        offsets->sync();
-        validate_hare_pending();
+        {
+            const hare::detail::SourceStateLock state(name+".hare",
+                hare::detail::SourceStateLock::Mode::Exclusive);
+            sentences->flush();
+            offsets->sync();
+            validate_hare_pending();
+        }
+        // No more source/queue writes by this serialized batch owner.
+        // Build and publish the immutable numerical bundle without the
+        // source lock. Capture checks the manifest again after reading
+        // pending records; publication/cleanup races cause retry.
         (void)hare_queue_->flush();
         // All occupied slots now have a committed row, including a
         // recovered already-published pending batch. Physical row count
