@@ -31,7 +31,7 @@ class CoarseBatch {
     std::vector<uint8_t> signs_;
     std::vector<float> norms_, alphas_;
     friend class PreparedQuery;
-    friend class MemoryIndex; // validated snapshot import/export only
+    friend class MemoryIndex; // validated snapshot import/export and encoded consolidation
 public:
     CoarseBatch(size_t dim, std::span<const uint8_t> prefixes);
     size_t dimension() const noexcept { return dim_; }

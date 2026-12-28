@@ -4,6 +4,8 @@
 #endif
 #include "hnswlib/hare/hare_memory_index.h"
 #include <algorithm>
+#include <array>
+#include <memory>
 #include <bit>
 #include <cstdint>
 #include <filesystem>
@@ -57,6 +59,111 @@ template<class F> void reject(F fn) {
     catch (const std::length_error&) { return; }
     catch (const std::runtime_error&) { return; }
     throw std::runtime_error("invalid snapshot accepted");
+}
+
+// Stronger than comparing rankings: the entire canonical destination,
+// including every factor, sign bit, residual code, and checksum, must equal
+// the same-build monolithic encoding of the ordered original rows.
+size_t merge_audit() {
+    size_t comparisons=0;
+    std::mt19937 rng(20261229u);
+    for (size_t d : {size_t(8),size_t(32),size_t(1024),size_t(2048)}) {
+        for (unsigned bits=2;bits<=6;++bits) {
+            for (size_t n : {size_t(0),size_t(1),size_t(15),size_t(16),size_t(17),
+                             size_t(33),size_t(65)}) {
+                const IndexSpec spec{d,bits,20261223u+bits};
+                std::vector<float> rows(n*d), q(d);
+                for (auto& x : rows) x=float(int(rng()%2049)-1024)/2048.0f;
+                for (auto& x : q) x=float(int(rng()%2049)-1024)/2048.0f;
+                if (n>1) std::copy_n(rows.begin(),d,rows.begin()+d);
+                const MemoryIndex monolithic(spec,rows);
+                const auto expected=snapshot(monolithic);
+                const auto budget=monolithic.payload_bytes();
+                for (const auto& pattern : {std::array<size_t,4>{0,1,16,17},
+                                            std::array<size_t,4>{16,15,0,1},
+                                            std::array<size_t,4>{15,16,17,0},
+                                            std::array<size_t,4>{0,17,32,16}}) {
+                    const auto merged=[&] {
+                        std::vector<std::unique_ptr<MemoryIndex>> owners;
+                        std::vector<const MemoryIndex*> list;
+                        std::vector<std::string> before;
+                        size_t start=0;
+                        const auto add=[&](size_t count) {
+                            owners.push_back(std::make_unique<MemoryIndex>(
+                                spec,std::span<const float>(rows).subspan(start*d,count*d)));
+                            list.push_back(owners.back().get());
+                            before.push_back(snapshot(*list.back()));
+                            start+=count;
+                        };
+                        for (size_t count : pattern) add(std::min(count,n-start));
+                        add(n-start);
+                        add(0);
+                        auto verify_sources=[&] {
+                            for (size_t i=0;i<list.size();++i)
+                                require(snapshot(*list[i])==before[i],"merge modified source");
+                        };
+                        // Check sources after one successful consolidation;
+                        // return a second owning merge after source destruction.
+                        require(snapshot(MemoryIndex::merge_segments(list,budget))==expected,
+                                "encoded merge changed canonical bytes");
+                        verify_sources();
+                        return MemoryIndex::merge_segments(list,budget);
+                    }();
+                    require(!merged.is_mapped() && merged.size()==n &&
+                            merged.payload_bytes()==budget &&
+                            snapshot(merged)==expected,"merged ownership or payload mismatch");
+                    compare(merged.search(q,{5,13}),monolithic.search(q,{5,13}));
+                    ++comparisons;
+                }
+            }
+        }
+    }
+    return comparisons;
+}
+
+void merge_boundaries_and_invalid() {
+    const IndexSpec spec{32,6,42};
+    constexpr size_t n=65,d=32;
+    std::mt19937 rng(93);
+    std::vector<float> rows(n*d);
+    for (auto& x : rows) x=float(int(rng()%1025)-512)/1024.0f;
+    const auto view=std::span<const float>(rows);
+    const MemoryIndex whole(spec,rows), empty(spec,{});
+    const auto expected=snapshot(whole);
+    const size_t budget=whole.payload_bytes();
+    // Every possible two-segment boundary, including every T16 lane shift.
+    for (size_t cut=0;cut<=n;++cut) {
+        const MemoryIndex a(spec,view.first(cut*d)), b(spec,view.subspan(cut*d));
+        const MemoryIndex* list[]{&empty,&a,&empty,&b};
+        require(snapshot(MemoryIndex::merge_segments(list,budget))==expected,
+                "encoded merge boundary bytes differ");
+    }
+    const MemoryIndex* single[]{&whole};
+    reject([&]{ (void)MemoryIndex::merge_segments(single,budget-1); });
+    require(snapshot(MemoryIndex::merge_segments(single,budget))==expected,
+            "single segment merge bytes differ");
+    reject([&]{ (void)MemoryIndex::merge_segments({},budget); });
+    const MemoryIndex wrong_dim({16,6,42},{}), wrong_bits({32,5,42},{}),
+                      wrong_seed({32,6,43},{});
+    const MemoryIndex* null_first[]{nullptr,&whole};
+    reject([&]{ (void)MemoryIndex::merge_segments(null_first,budget); });
+    for (const auto* other : {static_cast<const MemoryIndex*>(nullptr),
+                              &wrong_dim,&wrong_bits,&wrong_seed}) {
+        const MemoryIndex* list[]{&whole,other};
+        reject([&]{ (void)MemoryIndex::merge_segments(list,budget); });
+    }
+    const MemoryIndex* no_rows[]{&empty,&empty};
+    require(snapshot(MemoryIndex::merge_segments(no_rows,0))==snapshot(empty),
+            "empty merge budget");
+    // Order and duplicates are intentional; consolidation is not deduplication.
+    const MemoryIndex first(spec,view.first(17*d)), last(spec,view.subspan(17*d));
+    std::vector<float> reordered(rows.begin()+17*d,rows.end());
+    reordered.insert(reordered.end(),rows.begin(),rows.begin()+17*d);
+    reordered.insert(reordered.end(),rows.begin(),rows.begin()+17*d);
+    const MemoryIndex repeated(spec,reordered);
+    const MemoryIndex* reversed[]{&last,&first,&first};
+    require(snapshot(MemoryIndex::merge_segments(reversed,repeated.payload_bytes()))==
+            snapshot(repeated),"merge lost order or repeated rows");
 }
 
 size_t audit() {
@@ -355,6 +462,25 @@ void published_snapshots() {
         }
     }
 
+    // Consolidate both old and current mapped inodes, also with mixed
+    // backing. Publish the new segment without changing either source.
+    const auto combined_budget=combined.payload_bytes();
+    const auto merged=MemoryIndex::merge_segments(mapped,combined_budget);
+    require(snapshot(merged)==snapshot(combined),"mapped consolidation bytes differ");
+    require(snapshot(MemoryIndex::merge_segments(mixed,combined_budget))==snapshot(combined),
+            "mixed consolidation bytes differ");
+    const auto merged_path=tmp.path/"consolidated.hare";
+    merged.publish_snapshot(merged_path);
+    {
+        const auto reopened=MemoryIndex::map_snapshot(merged_path,combined_budget,
+            ResidencyPolicy::Pageable,ValidationPolicy::Full);
+        require(snapshot(reopened)==snapshot(combined),"published consolidation bytes differ");
+        compare(reopened.search(q,{5,13}),combined.search(q,{5,13}));
+    }
+    check_current(second_hits);
+    compare(old.search(q,{3,17}),first_hits);
+    compare(next.search(q,{3,17}),second_hits);
+
     // Even exporting an index back to its own pathname must create a new
     // inode, not truncate the source mapping.
     next.publish_snapshot(path);
@@ -407,6 +533,8 @@ void mapped_invalid_and_lifetime() {
         auto mapped=MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable);
         compare(mapped.search(q,{3,17}),expected);
         reject([&]{ (void)snapshot(mapped); }); // cannot bless corrupted source
+        const MemoryIndex* mixed[]{&original,&mapped};
+        reject([&]{ (void)MemoryIndex::merge_segments(mixed,2*limit); });
         reject([&]{ (void)MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable,
                                                      ValidationPolicy::Full); });
     }
@@ -418,6 +546,7 @@ void mapped_invalid_and_lifetime() {
         reject([&]{ (void)mapped.search(q,{3,17}); }); // all rows refined
         const MemoryIndex* mixed[]{&original,&mapped};
         reject([&]{ (void)MemoryIndex::search_segments(mixed,q,{3,2*n}); });
+        reject([&]{ (void)MemoryIndex::merge_segments(mixed,2*limit); });
         reject([&]{ (void)MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable,
                                                      ValidationPolicy::Full); });
     }
@@ -467,6 +596,10 @@ int main() {
         const auto n=audit();
         invalid();
         disk_reopen();
+        const auto merged=merge_audit();
+        merge_boundaries_and_invalid();
+        std::cout << "HARE encoded merge: " << merged
+                  << " canonical byte comparisons; all 66 split points, budget, order, ownership and compatibility passed\n";
 #if defined(__unix__) || defined(__APPLE__)
         const auto mapped=mapped_audit();
         mapped_invalid_and_lifetime();

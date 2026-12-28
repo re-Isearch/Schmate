@@ -173,6 +173,29 @@ size_t product(size_t a,size_t b) {
     return a*b;
 }
 
+struct SegmentShape { IndexSpec spec; size_t total, largest; };
+
+SegmentShape checked_segments(std::span<const MemoryIndex* const> segments) {
+    if (segments.empty() || !segments.front())
+        throw std::invalid_argument("HARE operation requires at least one non-null segment");
+    SegmentShape shape{segments.front()->spec(),0,0};
+    for (const auto* segment : segments) {
+        if (!segment)
+            throw std::invalid_argument("null HARE segment");
+        const auto spec=segment->spec();
+        if (spec.dimension!=shape.spec.dimension ||
+            spec.residual_bits!=shape.spec.residual_bits ||
+            spec.transform_seed!=shape.spec.transform_seed)
+            throw std::invalid_argument("incompatible HARE segment codec");
+        const size_t n=segment->size();
+        if (n>std::numeric_limits<size_t>::max()-shape.total)
+            throw std::length_error("HARE total segment rows overflow");
+        shape.total+=n;
+        shape.largest=std::max(shape.largest,n);
+    }
+    return shape;
+}
+
 CoarseBatch encode(SpaceRaBitQDense& codec, IndexSpec spec,
                    std::span<const float> rows, size_t coarse_stride,
                    size_t residual_stride, std::vector<uint8_t>& residuals) {
@@ -391,7 +414,94 @@ void check_checksum(const ReadOnlyMapping& mapping) {
         throw std::invalid_argument("HARE snapshot checksum mismatch");
 }
 
+// Concatenate the logical signs directly into the final T16 destination.
+// The two full-block regions can have different lane alignments; the two
+// short tails remain unpadded and vector-major. No row-major corpus buffer.
+void copy_t16_signs(CoarseView source,std::span<uint8_t> target,
+                    size_t start,size_t total) {
+    constexpr size_t block=16;
+    const size_t bytes=source.dimension/8, n=source.size();
+    const size_t src_full=n/block*block, dst_full=total/block*block;
+    size_t row=0;
+    while (row<n) {
+        const size_t dst=start+row;
+        const bool sb=row<src_full, db=dst<dst_full;
+        // Common aligned case: copy complete packed blocks in bulk.
+        if (sb && db && row%block==0 && dst%block==0) {
+            const size_t count=std::min(src_full-row,dst_full-dst);
+            std::memcpy(target.data()+dst*bytes,
+                        source.signs.data()+row*bytes,count*bytes);
+            row+=count;
+        } else if (sb && db) {
+            // Shifted full blocks: each group contains a contiguous lane
+            // run, limited by whichever source/destination block ends first.
+            const size_t sl=row%block, dl=dst%block;
+            const size_t count=std::min(block-sl,block-dl);
+            const auto* src=source.signs.data()+(row-sl)*bytes+sl;
+            auto* out=target.data()+(dst-dl)*bytes+dl;
+            for (size_t g=0;g<bytes;++g)
+                std::memcpy(out+g*block,src+g*block,count);
+            row+=count;
+        } else if (!sb && !db) {
+            // Both are vector-major tails; all remaining rows are contiguous.
+            std::memcpy(target.data()+dst*bytes,
+                        source.signs.data()+row*bytes,(n-row)*bytes);
+            break;
+        } else {
+            // One tail and one packed block: copy a logical row's signs
+            // using the appropriate strides, without decoding any bit.
+            const auto* src=source.signs.data()+
+                (sb?(row-row%block)*bytes+row%block:row*bytes);
+            auto* out=target.data()+
+                (db?(dst-dst%block)*bytes+dst%block:dst*bytes);
+            for (size_t g=0;g<bytes;++g)
+                out[g*(db?block:1)]=src[g*(sb?block:1)];
+            ++row;
+        }
+    }
+}
+
 } // namespace
+
+MemoryIndex MemoryIndex::merge_segments(
+    std::span<const MemoryIndex* const> segments,size_t max_payload_bytes) {
+    const auto shape=checked_segments(segments);
+    const size_t n=shape.total, bytes=shape.spec.dimension/8;
+    const size_t stride=residual_width(shape.spec);
+    const size_t payload=product(n,encoded_stride(shape.spec));
+    if (payload>max_payload_bytes)
+        throw std::length_error("HARE merge exceeds destination payload budget");
+
+    // In particular, never turn an unchecked/corrupt mapped source into
+    // a new snapshot with a valid checksum. Mappings must remain immutable.
+    // Validate every source before allocating the destination arrays.
+    for (const auto* segment : segments) {
+        const auto& source=*segment->impl_;
+        if (source.mapping) check_checksum(*source.mapping);
+        check_coarse(source.coarse_view());
+        check_residuals(source.residual_view(),stride);
+    }
+    CoarseBatch coarse(shape.spec.dimension,{});
+    coarse.signs_.resize(product(n,bytes));
+    coarse.norms_.resize(n);
+    coarse.alphas_.resize(n);
+    std::vector<uint8_t> residuals(product(n,stride));
+    size_t start=0;
+    for (const auto* segment : segments) {
+        const auto view=segment->impl_->coarse_view();
+        const size_t count=view.size();
+        if (!count) continue;
+        // Copy the original binary32 factors and residual codes exactly.
+        std::memcpy(coarse.norms_.data()+start,view.norms.data(),count*sizeof(float));
+        std::memcpy(coarse.alphas_.data()+start,view.alphas.data(),count*sizeof(float));
+        std::memcpy(residuals.data()+start*stride,
+                    segment->impl_->residual_view().data(),count*stride);
+        copy_t16_signs(view,coarse.signs_,start,n);
+        start+=count;
+    }
+    return MemoryIndex(std::make_unique<Impl>(shape.spec,std::move(coarse),
+                                              std::move(residuals)));
+}
 
 void MemoryIndex::save_snapshot(std::ostream& out) const {
     supported_host();
@@ -570,30 +680,15 @@ std::vector<SearchHit> MemoryIndex::search(std::span<const float> query,
 std::vector<SegmentSearchHit> MemoryIndex::search_segments(
     std::span<const MemoryIndex* const> segments,
     std::span<const float> query, SearchOptions options) {
-    if (segments.empty() || !segments.front())
-        throw std::invalid_argument("HARE search requires at least one non-null segment");
+    // Validate the entire segment set before preparing the query or scoring
+    // any rows. An empty segment still has a codec identity.
+    const auto shape=checked_segments(segments);
     const auto& d=*segments.front()->impl_;
     if (!options.k || options.candidates<options.k || query.size()!=d.spec.dimension)
         throw std::invalid_argument("invalid HARE search shape or candidate budget");
     if (options.policy!=ScorePolicy::Precise && options.policy!=ScorePolicy::Relaxed)
         throw std::invalid_argument("invalid HARE scoring policy");
-    // Validate the entire segment set before preparing the query or scoring
-    // any rows. An empty segment still has a codec identity.
-    size_t total=0, largest=0;
-    for (const auto* segment : segments) {
-        if (!segment)
-            throw std::invalid_argument("null HARE segment");
-        const auto spec=segment->spec();
-        if (spec.dimension!=d.spec.dimension ||
-            spec.residual_bits!=d.spec.residual_bits ||
-            spec.transform_seed!=d.spec.transform_seed)
-            throw std::invalid_argument("incompatible HARE segment codec");
-        const size_t n=segment->size();
-        if (n>std::numeric_limits<size_t>::max()-total)
-            throw std::length_error("HARE total segment rows overflow");
-        total+=n;
-        largest=std::max(largest,n);
-    }
+    const size_t total=shape.total, largest=shape.largest;
     for (float v : query)
         if (!std::isfinite(v)) throw std::invalid_argument("nonfinite HARE input query");
     std::vector<uint8_t> encoded(d.query_stride);

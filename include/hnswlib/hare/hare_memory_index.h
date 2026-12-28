@@ -105,6 +105,17 @@ public:
     static std::vector<SegmentSearchHit> search_segments(
         std::span<const MemoryIndex* const> segments,
         std::span<const float> query, SearchOptions options);
+
+    // Out-of-place encoded consolidation, in segment-list/row order.
+    // Same compatibility and caller provenance/lifetime contract as search.
+    // The returned owning index contains every input row, including duplicates.
+    // No original FP32 embeddings, inference, re-quantization or source edits.
+    // Mapped sources receive full checksum and factor validation; all source
+    // factors are checked before copying. The output payload must fit the
+    // explicit budget (not a total RSS budget). No publication/metadata or
+    // tombstone handling is implied. Old readers remain valid.
+    static MemoryIndex merge_segments(
+        std::span<const MemoryIndex* const> segments, size_t max_payload_bytes);
 };
 
 } // namespace hnswlib::hare
