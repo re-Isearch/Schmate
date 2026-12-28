@@ -1,5 +1,6 @@
 // POSIX manifest publication. Compaction and admission run outside flock.
 #include "hnswlib/hare/hare_manifest.h"
+#include "hnswlib/hare/hare_queue_contract.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -287,6 +288,8 @@ SegmentManifest ManifestStore::read() const {
 }
 SegmentManifest ManifestStore::append(const std::string& name,size_t max_payload_bytes,
                                       size_t max_metadata_bytes) const {
+    if (detail::durable_name(name))
+        throw std::invalid_argument("reserved HARE durable batch name");
     auto bundle=admit(root_,name,max_payload_bytes,max_metadata_bytes);
     const WriterLock lock(root_);
     auto m=read_manifest(root_);
@@ -299,6 +302,8 @@ SegmentManifest ManifestStore::append(const std::string& name,size_t max_payload
 SegmentManifest ManifestStore::publish_append(const std::string& name,
     const BoundSegment& segment,ValidationPolicy validation) const {
     check_name(name);
+    if (detail::durable_name(name))
+        throw std::invalid_argument("reserved HARE durable batch name");
     if (!same_spec(read().spec,segment.index().spec()))
         throw std::invalid_argument("incompatible HARE append codec");
     if (segment.size()>std::numeric_limits<size_t>::max()/36)
@@ -306,10 +311,35 @@ SegmentManifest ManifestStore::publish_append(const std::string& name,
     segment.publish_bundle(root_/name,validation);
     return append(name,segment.index().payload_bytes(),segment.size()*36);
 }
+SegmentManifest ManifestStore::commit_pending(const std::string& name,
+    size_t max_payload_bytes,size_t max_metadata_bytes) const {
+    detail::check_queue_name(name);
+    auto bundle=admit(root_,name,max_payload_bytes,max_metadata_bytes);
+    const WriterLock lock(root_);
+    if (!std::filesystem::is_regular_file(
+            std::filesystem::symlink_status(detail::pending_path(root_,name))))
+        throw std::invalid_argument("missing HARE durable pending file");
+    auto m=read_manifest(root_);
+    if (!same_spec(m.spec,bundle.spec))
+        throw std::invalid_argument("incompatible HARE durable bundle codec");
+    for (const auto& entry : m.entries) {
+        if (entry.name!=name) continue;
+        if (entry!=bundle.entry)
+            throw std::invalid_argument("HARE durable bundle identity mismatch");
+        return m; // acknowledged existing commit, not a second append
+    }
+    m.entries.push_back(std::move(bundle.entry));
+    next_generation(m);
+    publish_manifest(root_,m);
+    return m;
+}
+
 std::optional<SegmentManifest> ManifestStore::replace_prefix(
     const SegmentManifest& base,size_t prefix_count,const std::string& name,
     size_t max_payload_bytes,size_t max_metadata_bytes) const {
     (void)check_manifest(base);
+    if (detail::durable_name(name))
+        throw std::invalid_argument("reserved HARE durable batch name");
     if (!prefix_count || prefix_count>base.entries.size())
         throw std::invalid_argument("invalid HARE consolidation prefix");
     size_t rows=0;
@@ -325,6 +355,15 @@ std::optional<SegmentManifest> ManifestStore::replace_prefix(
         m.entries.size()<prefix_count ||
         !std::equal(base.entries.begin(),base.entries.begin()+prefix_count,m.entries.begin()))
         return std::nullopt;
+    // A committed durable queue may survive process death before unlink.
+    // Keep its exact active descriptor available for idempotent recovery.
+    // Queue creation precedes commit; its removal is only after commit.
+    for (size_t i=0;i<prefix_count;++i) {
+        const auto& entry=m.entries[i];
+        if (detail::durable_name(entry.name) &&
+            detail::path_present(detail::pending_path(root_,entry.name)))
+            return std::nullopt;
+    }
     check_new_entry(m,bundle);
     m.entries.erase(m.entries.begin(),m.entries.begin()+prefix_count);
     m.entries.insert(m.entries.begin(),std::move(bundle.entry));

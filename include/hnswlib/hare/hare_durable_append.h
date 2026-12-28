@@ -1,0 +1,51 @@
+#pragma once
+// Experimental process-recoverable encoded disk staging.
+#include "hare_manifest.h"
+
+namespace hnswlib::hare {
+
+// One pending disk batch per index root. The permanent deferred lock
+// excludes other durable queue owners (not ordinary readers/appends).
+// A new_name creates a fresh, never-reused seg-dq-* batch; nullopt resumes
+// the existing pending batch, discovered by its filename.
+// Each append writes a complete encoded record and its OffsetEntry.
+// sync() explicitly fsyncs the queue; flush syncs before publication.
+// No per-row fsync, power-loss transaction or source-store durability.
+class DurableAppend {
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+public:
+    DurableAppend(const std::filesystem::path& root,size_t max_staged_bytes,
+                  size_t max_metadata_bytes,
+                  std::optional<std::string> new_name=std::nullopt);
+    ~DurableAppend();
+    DurableAppend(const DurableAppend&)=delete;
+    DurableAppend& operator=(const DurableAppend&)=delete;
+
+    const std::string& name() const noexcept;
+    IndexSpec spec() const noexcept;
+    size_t size() const noexcept;
+    size_t staged_bytes() const noexcept;
+    size_t staged_metadata_bytes() const noexcept;
+    bool can_append() const noexcept;
+    void append(std::span<const float> row,const OffsetEntry& offset);
+    void sync();
+
+    // Caller flushes the existing source store first. Replay encoded
+    // records (no FP32 re-encoding), publish or verify the fixed bundle,
+    // then commit its descriptor idempotently. Keep pending file until
+    // commit succeeds. A committed pending segment cannot be consolidated
+    // away by cooperating ManifestStore writers. Ordinary failure permits
+    // same-name retry; a conflicting/corrupt bundle fails closed.
+    // Empty flush closes the empty queue and returns nullopt.
+    // Successful flush finishes this object. Create a fresh batch next.
+    std::optional<SegmentManifest> flush(
+        ValidationPolicy validation=ValidationPolicy::Structural);
+
+    // Destruction closes descriptors only. No implicit flush or deletion.
+    // Reopen validates every record; a torn or corrupt queue is rejected,
+    // never silently shortened. Budgets cover logical code/metadata bytes,
+    // not disk framing, allocator capacity or owning flush peak RSS.
+};
+
+} // namespace hnswlib::hare

@@ -500,26 +500,45 @@ size_t EncodedBatchBuilder::staged_bytes() const noexcept {
 bool EncodedBatchBuilder::can_append() const noexcept {
     return impl_->row_width<=impl_->budget-staged_bytes();
 }
+size_t EncodedBatchBuilder::record_bytes() const noexcept { return impl_->row_width; }
+void EncodedBatchBuilder::validate_record(std::span<const uint8_t> record) const {
+    const auto& d=*impl_;
+    if (record.size()!=d.row_width)
+        throw std::invalid_argument("HARE encoded staging record width mismatch");
+    uint32_t marker=0, base=0;
+    std::memcpy(&marker,record.data(),4);
+    std::memcpy(&base,record.data()+4,4);
+    const size_t bytes=d.spec.dimension/8;
+    if (marker!=0x32484452u || base!=0x31514244u ||
+        !nonnegative_finite(read_f32(record.data()+8+bytes)) ||
+        !nonnegative_finite(read_f32(record.data()+12+bytes)))
+        throw std::invalid_argument("invalid HARE staged coarse marker or factor");
+    check_residual(record.data()+d.coarse_stride);
+}
+void EncodedBatchBuilder::encode_record(std::span<const float> row,
+                                       std::span<uint8_t> record) const {
+    if (row.size()!=impl_->spec.dimension || record.size()!=impl_->row_width)
+        throw std::invalid_argument("HARE append row or encoded record dimension mismatch");
+    impl_->codec.quantize(row.data(),record.data());
+    validate_record(record);
+}
 void EncodedBatchBuilder::append(std::span<const float> row) {
-    auto& d=*impl_;
-    if (row.size()!=d.spec.dimension)
-        throw std::invalid_argument("HARE append row dimension mismatch");
     if (!can_append())
         throw std::length_error("HARE encoded staging budget exhausted");
-    // Encoding can throw, but it touches only the one-row scratch buffer.
-    d.codec.quantize(row.data(),d.scratch.data());
-    const size_t bytes=d.spec.dimension/8;
-    if (!nonnegative_finite(read_f32(d.scratch.data()+8+bytes)) ||
-        !nonnegative_finite(read_f32(d.scratch.data()+12+bytes)))
-        throw std::invalid_argument("invalid HARE staged coarse factor");
-    check_residual(d.scratch.data()+d.coarse_stride);
-
+    encode_record(row,impl_->scratch);
+    append_encoded(impl_->scratch);
+}
+void EncodedBatchBuilder::append_encoded(std::span<const uint8_t> record) {
+    auto& d=*impl_;
+    if (!can_append())
+        throw std::length_error("HARE encoded staging budget exhausted");
+    validate_record(record);
     const size_t previous=d.prefixes.size();
-    d.prefixes.insert(d.prefixes.end(),d.scratch.begin(),
-                      d.scratch.begin()+d.coarse_stride);
+    d.prefixes.insert(d.prefixes.end(),record.begin(),
+                      record.begin()+d.coarse_stride);
     try {
-        d.residuals.insert(d.residuals.end(),d.scratch.begin()+d.coarse_stride,
-                           d.scratch.end());
+        d.residuals.insert(d.residuals.end(),record.begin()+d.coarse_stride,
+                           record.end());
     } catch (...) {
         // uint8_t vector insertion has the strong guarantee. Shrinking
         // the first vector restores the prior complete-row association.
@@ -583,6 +602,19 @@ MemoryIndex MemoryIndex::merge_segments(
     }
     return MemoryIndex(std::make_unique<Impl>(shape.spec,std::move(coarse),
                                               std::move(residuals)));
+}
+
+bool MemoryIndex::same_encoding(const MemoryIndex& other) const noexcept {
+    const auto a=spec(), b=other.spec();
+    if (a.dimension!=b.dimension || a.residual_bits!=b.residual_bits ||
+        a.transform_seed!=b.transform_seed || size()!=other.size()) return false;
+    const auto x=impl_->coarse_view(), y=other.impl_->coarse_view();
+    const auto equal=[](auto left,auto right) {
+        return left.size_bytes()==right.size_bytes() &&
+            (left.empty() || std::memcmp(left.data(),right.data(),left.size_bytes())==0);
+    };
+    return equal(x.signs,y.signs) && equal(x.norms,y.norms) &&
+        equal(x.alphas,y.alphas) && equal(impl_->residual_view(),other.impl_->residual_view());
 }
 
 uint64_t MemoryIndex::mapped_snapshot_checksum() const {

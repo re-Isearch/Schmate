@@ -64,6 +64,9 @@ public:
     // Packed signs/factors plus residual bytes only. Excludes transform cache,
     // vector capacity, construction temporaries and per-query scratch.
     size_t payload_bytes() const noexcept;
+    // Exact packed payload and codec equality, including FP32 bit patterns.
+    // Not an integrity check: validate mapped input before comparing.
+    bool same_encoding(const MemoryIndex& other) const noexcept;
 
     // Experimental HARESNAP-LE v2. Caller supplies a fresh binary output
     // stream or stable seekable input at position zero. The owning reference
@@ -158,6 +161,12 @@ public:
     // Bad shape, nonfinite/overflowing coordinates, budget exhaustion or
     // allocation failure leave the previously staged rows unchanged.
     void append(std::span<const float> row);
+    // Internal native RDH2/DBQ1 record boundary for encoded disk staging.
+    // The caller establishes the same codec/transform provenance.
+    size_t record_bytes() const noexcept;
+    void encode_record(std::span<const float> row,std::span<uint8_t> record) const;
+    void validate_record(std::span<const uint8_t> record) const;
+    void append_encoded(std::span<const uint8_t> record);
     // Keep staging intact, including on failure, for a later flush retry.
     MemoryIndex build() const;
     // Release staged buffers; retain the codec and one-row scratch.

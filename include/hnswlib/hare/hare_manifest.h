@@ -67,13 +67,22 @@ public:
     SegmentManifest publish_append(const std::string& name,const BoundSegment& segment,
         ValidationPolicy validation=ValidationPolicy::Structural) const;
 
+    // Internal durable-queue commit, under the manifest lock. A regular
+    // pending file for this reserved batch name must exist. If the exact
+    // admitted bundle is already active, return the current generation
+    // without duplicating it. Only the durable queue owner may call this
+    // after proving the bundle matches the queue.
+    SegmentManifest commit_pending(const std::string& name,size_t max_payload_bytes,
+                                   size_t max_metadata_bytes) const;
+
     // Publish an unfiltered consolidation of the first prefix_count
     // entries of base, previously read from THIS store. Caller built and
     // published the replacement outside the lock. Its row count must
     // equal the consumed prefix's row count.
     // Under flock, replace exactly the unchanged prefix and preserve the
     // CURRENT suffix (including appends made during consolidation).
-    // Return nullopt on a stale prefix, with no manifest update.
+    // Return nullopt on a stale prefix or a consumed durable segment
+    // whose pending queue is still present, with no manifest update.
     // Caller must ensure the replacement is the actual ordered merge.
     // Filtered consolidation requires additional visibility coordination.
     std::optional<SegmentManifest> replace_prefix(
