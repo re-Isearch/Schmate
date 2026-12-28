@@ -95,6 +95,10 @@ void audit() {
     const std::vector<float> q(spec.dimension,0.25f);
     SourceView virgin(empty,all);
     require(virgin.size()==0 && virgin.search(q,{1,1}).empty(),"empty manifest search");
+    const size_t absent[]{999};
+    const auto virgin_filtered=virgin.without_labels(absent);
+    require(virgin_filtered->size()==0 && virgin_filtered->search(q,{1,1}).empty(),
+            "empty generation deletion feedback");
     reject([&]{ SourceView invalid({},all); });
     reject([&]{ SourceView invalid(empty,{}); });
     reject([&]{ (void)virgin.search(q,{2,1}); });
@@ -159,6 +163,33 @@ void audit() {
         return std::numeric_limits<float>::infinity(); }); });
     require(calls[7]==1,"search re-evaluated source visibility");
 
+    // Model the bridge discovering a deleted record only in its hits.
+    // With C=1, suppression must happen BEFORE global selection so the
+    // next hit can be returned instead of repeatedly selecting label 7.
+    const auto first_hit=old.search_results(q,{1,1},*source,score);
+    require(first_hit.size()==1 && first_hit[0].label==7,"feedback fixture first hit");
+    const size_t discovered[]{first_hit[0].label,7,21,999};
+    const auto retry=old.without_labels(discovered);
+    require(&retry->pin()==&old.pin() && retry->size()==2 &&
+            old.size()-retry->size()==1 && old.size()==3 &&
+            !retry->find_offset(7),"lazy deletion mask or progress");
+    const auto second_hit=retry->search_results(q,{1,1},*source,score);
+    require(second_hit.size()==1 && second_hit[0].label==11,
+            "lazy deletion consumed candidate budget on retry");
+    require(retry->without_labels(discovered)->size()==retry->size(),
+            "duplicate/unknown feedback falsely reported progress");
+    const size_t rest[]{11,13};
+    const auto none=retry->without_labels(rest);
+    require(none->size()==0 && none->search(q,{1,1}).empty(),
+            "all-hit suppression did not terminate");
+    require(old.search(q,{1,1})[0].label==7 &&
+            same(obn.get(7),a) && calls[7]==1,
+            "deletion feedback changed original pin, OBN or predicate");
+    // A fresh capture can reflect restoration by the authoritative source.
+    const SourceView restored(first,visible);
+    require(restored.size()==3 && restored.search(q,{1,1})[0].label==7,
+            "fresh source capture inherited local suppression");
+
     // Recycle label 7 in the real OBN. Old pinned readers must still fetch
     // their previous chunk by copied coordinates, never the current slot.
     const auto replacement=add(*source,99,20,0,2,"new source");
@@ -177,6 +208,15 @@ void audit() {
     require(current.find_labels_by_sid(42,0)==std::vector<size_t>{11} &&
             current.find_labels_by_sid(99,20)==std::vector<size_t>{7},
             "recycled label metadata lookup");
+    // The local feedback must also hide a recycled current occupant
+    // without uncovering the old row of the same label in an older segment.
+    const size_t recycled_deleted[]{7};
+    const auto retry_current=current.without_labels(recycled_deleted);
+    require(retry_current->size()==3 && !retry_current->find_offset(7) &&
+            retry_current->search(q,{1,1})[0].label==11 &&
+            current.find_offset(7) && old.find_offset(7) &&
+            same(obn.get(7),replacement) && calls[7]==1,
+            "lazy suppression resurrected a predecessor or mutated source");
     // Suppress current label 7 without exposing its predecessor. Current
     // and old views retain independent visibility snapshots.
     obn.set(7,{});
@@ -220,7 +260,7 @@ void audit() {
 int main() {
     try {
         audit();
-        std::cout << "HARE source view: OBN label recycling, cached visibility, public results, standalone reconstruction, external field delegation and pinned readers passed\n";
+        std::cout << "HARE source view: OBN label recycling, cached visibility, lazy deletion retry, public results, reconstruction and pinned readers passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "HARE source view test: " << e.what() << '\n';

@@ -6,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <unordered_set>
 
 namespace hnswlib::hare {
 namespace {
@@ -63,12 +64,41 @@ void check_public_coordinates(const OffsetEntry& offset) {
 
 SourceView::SourceView(std::shared_ptr<const PinnedGeneration> pin,
                        const SourceVisible& visible)
-    : pin_(std::move(pin)),words_(make_visibility(pin_,visible)) {
+    : SourceView(pin,make_visibility(pin,visible),MaskWordsTag{}) {}
+
+SourceView::SourceView(std::shared_ptr<const PinnedGeneration> pin,
+                       std::vector<std::vector<uint64_t>> words,MaskWordsTag)
+    : pin_(std::move(pin)),words_(std::move(words)) {
     masks_.reserve(words_.size());
     for (const auto& words : words_) {
         masks_.emplace_back(words);
         for (uint64_t word : words) eligible_+=std::popcount(word);
     }
+}
+
+std::shared_ptr<const SourceView> SourceView::without_labels(
+    std::span<const size_t> labels) const {
+    // At most one eligible incarnation of each label in an existing
+    // view. Intersect with its masks, rather than recalculate visibility,
+    // so clearing a newest occurrence cannot resurrect a predecessor.
+    auto words=words_;
+    std::unordered_set<size_t> remaining(labels.begin(),labels.end());
+    const auto segments=pin_->segments();
+    for (size_t si=0;si<words.size() && !remaining.empty();++si) {
+        const auto slots=segments[si]->labels();
+        for (size_t w=0;w<words[si].size() && !remaining.empty();++w) {
+            uint64_t bits=words[si][w];
+            while (bits && !remaining.empty()) {
+                const unsigned bit=std::countr_zero(bits);
+                const size_t row=w*64+bit;
+                if (remaining.erase(slots[row]))
+                    words[si][w]&=~(uint64_t{1}<<bit);
+                bits&=bits-1;
+            }
+        }
+    }
+    return std::shared_ptr<const SourceView>(
+        new SourceView(pin_,std::move(words),MaskWordsTag{}));
 }
 
 std::vector<BoundSearchHit> SourceView::search(std::span<const float> query,

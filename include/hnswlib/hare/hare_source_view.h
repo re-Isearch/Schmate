@@ -23,6 +23,9 @@ private:
     const std::vector<std::vector<uint64_t>> words_;
     std::vector<VisibilityMask> masks_;
     size_t eligible_=0;
+    struct MaskWordsTag {};
+    SourceView(std::shared_ptr<const PinnedGeneration> pin,
+               std::vector<std::vector<uint64_t>> words,MaskWordsTag);
 public:
     SourceView(std::shared_ptr<const PinnedGeneration> pin,
                const SourceVisible& visible);
@@ -32,6 +35,18 @@ public:
     const PinnedGeneration& pin() const noexcept { return *pin_; }
     size_t size() const noexcept { return eligible_; }
     std::span<const VisibilityMask> visibility() const noexcept { return masks_; }
+
+    // Lazy deletion feedback from result processing. Derive a view of
+    // this SAME pin with the specified labels hidden before selection.
+    // Labels must refer to this view's generation, never a later pin:
+    // OBN slots can be recycled. Unknown, duplicate and already-hidden
+    // labels have no effect. The original view remains unchanged.
+    // Copy/scan only metadata and masks; no source predicate, OBN lookup,
+    // numerical remap or persistent deletion. A decrease in size()
+    // indicates progress for a bounded retry. A fresh source capture
+    // may restore source-visible rows; do not carry old labels across it.
+    std::shared_ptr<const SourceView> without_labels(
+        std::span<const size_t> labels) const;
 
     // Global shortlist over eligible current label incarnations only.
     // Returns original labels and copied offsets; no source lookup.
