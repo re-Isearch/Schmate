@@ -349,7 +349,7 @@ PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
 
         pirset->Clear();  // Reuse the allocation.
         // HNSW ranks vectors, not MDT records. Batch by global address first.
-        std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
+        std::sort(hits.begin(), hits.end(), [](const SearchResult& a, const SearchResult& b) {
             if (a.sentence_id != b.sentence_id)
                 return a.sentence_id < b.sentence_id;
             return a.span < b.span;

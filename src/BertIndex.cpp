@@ -552,7 +552,7 @@ void BertIndex::validate_hare_pending() {
 #endif
 }
 
-size_t BertIndex::append_hare_chunk(const Chunk& chunk,std::span<const float> emb,
+size_t BertIndex::append_hare_chunk(const Chunk& chunk,const std::vector<float>& emb,
                                     int64_t sid,uint32_t span) {
 #if defined(SCHMATE_ENABLE_HARE_READER)
     if (!hare_queue_->can_append() || hare_batch_finished_ || hare_batch_poisoned_)

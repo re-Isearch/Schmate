@@ -21,7 +21,6 @@
 #include <cstdint>
 #include <vector>
 #include <optional>
-#include <span>
 #include <fstream>
 
 namespace hnswlib::hare { class SourceView; class DurableAppend; }
@@ -59,7 +58,7 @@ friend class ShardedIndex;
     void require_graph_operation() const;
     size_t allocate_label_internal();
     void validate_hare_pending();
-    size_t append_hare_chunk(const Chunk& chunk,std::span<const float> embedding,
+    size_t append_hare_chunk(const Chunk& chunk,const std::vector<float>& embedding,
                             int64_t sid,uint32_t span);
 
     std::string path_dir; // Directory
