@@ -75,13 +75,17 @@ void publish_fixture(const std::filesystem::path& root,const std::string& name,
                      std::span<const float> rows,size_t first=0) {
     auto index=std::make_shared<const MemoryIndex>(spec,rows);
     std::vector<OffsetEntry> offsets;
-    for (size_t i=0;i<index->size();++i) offsets.push_back(entry(first+i));
-    BoundSegment segment(std::move(index),std::move(offsets));
+    std::vector<size_t> labels;
+    for (size_t i=0;i<index->size();++i) {
+        offsets.push_back(entry(first+i));
+        labels.push_back(1000+(first+i)*3);
+    }
+    BoundSegment segment(std::move(index),std::move(offsets),std::move(labels));
     segment.publish_bundle(root/name);
 }
 void append_rows(DurableAppend& q,std::span<const float> rows,size_t first=0) {
     for (size_t i=0;i<rows.size()/spec.dimension;++i)
-        q.append(rows.subspan(i*spec.dimension,spec.dimension),entry(first+i));
+        q.append(rows.subspan(i*spec.dimension,spec.dimension),1000+(first+i)*3,entry(first+i));
 }
 void check_bundle(const BoundSegment& segment,std::span<const float> rows,size_t first=0) {
     const MemoryIndex expected(spec,rows);
@@ -89,7 +93,8 @@ void check_bundle(const BoundSegment& segment,std::span<const float> rows,size_t
             expected.same_encoding(segment.index()) &&
             snapshot(segment.index())==snapshot(expected),"queue replay changed encoding");
     for (size_t i=0;i<segment.size();++i)
-        require(same(segment.offsets()[i],entry(first+i)),"queue replay detached metadata");
+        require(same(segment.offsets()[i],entry(first+i)) &&
+                segment.labels()[i]==1000+(first+i)*3,"queue replay detached metadata/label");
 }
 void restart_audit() {
     const TempDir tmp;
@@ -99,30 +104,30 @@ void restart_audit() {
     const auto rows=make_rows(n);
     const auto path=queue_path(tmp.path,"seg-dq-first");
     {
-        DurableAppend q(tmp.path,n*width,n*36,"seg-dq-first");
+        DurableAppend q(tmp.path,n*width,n*bound_metadata_bytes,"seg-dq-first");
         append_rows(q,std::span<const float>(rows).first(17*spec.dimension));
         require(q.size()==17 && q.staged_bytes()==17*width &&
-                q.staged_metadata_bytes()==17*36,"queue accounting");
-        require(std::filesystem::file_size(path)==64+17*(width+44),"queue file length");
+                q.staged_metadata_bytes()==17*bound_metadata_bytes,"queue accounting");
+        require(std::filesystem::file_size(path)==64+17*(width+bound_metadata_bytes+8),"queue file length");
         const auto before=read_file(path);
         auto bad=std::vector<float>(spec.dimension,std::numeric_limits<float>::infinity());
-        reject([&]{ q.append(bad,entry(999)); });
-        reject([&]{ q.append(std::span<const float>(rows).first(31),entry(999)); });
+        reject([&]{ q.append(bad,1000+(999)*3,entry(999)); });
+        reject([&]{ q.append(std::span<const float>(rows).first(31),1000+(999)*3,entry(999)); });
         require(q.size()==17 && read_file(path)==before,"rejected row changed queue");
-        reject([&]{ DurableAppend competing(tmp.path,n*width,n*36); });
-        reject([&]{ DurableAppend competing(tmp.path,n*width,n*36,"seg-dq-other"); });
+        reject([&]{ DurableAppend competing(tmp.path,n*width,n*bound_metadata_bytes); });
+        reject([&]{ DurableAppend competing(tmp.path,n*width,n*bound_metadata_bytes,"seg-dq-other"); });
         q.sync();
     }
     require(store.read().entries.empty(),"destructor published pending rows");
-    reject([&]{ DurableAppend small(tmp.path,16*width,n*36); });
-    reject([&]{ DurableAppend small(tmp.path,n*width,16*36); });
-    reject([&]{ DurableAppend another(tmp.path,n*width,n*36,"seg-dq-other"); });
+    reject([&]{ DurableAppend small(tmp.path,16*width,n*bound_metadata_bytes); });
+    reject([&]{ DurableAppend small(tmp.path,n*width,16*bound_metadata_bytes); });
+    reject([&]{ DurableAppend another(tmp.path,n*width,n*bound_metadata_bytes,"seg-dq-other"); });
     {
-        DurableAppend q(tmp.path,n*width,n*36);
+        DurableAppend q(tmp.path,n*width,n*bound_metadata_bytes);
         require(q.name()=="seg-dq-first" && q.size()==17,"restart discovery");
         append_rows(q,std::span<const float>(rows).subspan(17*spec.dimension),17);
         require(!q.can_append(),"queue capacity not enforced");
-        reject([&]{ q.append(std::span<const float>(rows).first(spec.dimension),entry(n)); });
+        reject([&]{ q.append(std::span<const float>(rows).first(spec.dimension),1000+(n)*3,entry(n)); });
         require(!q.can_append() && q.size()==n,"overflow changed queue");
         const auto published=q.flush(ValidationPolicy::Full);
         require(published && published->generation==2 && published->entries.size()==1 &&
@@ -130,10 +135,10 @@ void restart_audit() {
         require(!std::filesystem::exists(path) && q.size()==0 && !q.can_append() &&
                 !q.flush(),"successful flush did not finish queue");
     }
-    reject([&]{ DurableAppend absent(tmp.path,n*width,n*36); });
-    const auto pin=store.pin(n*stride,n*36,ResidencyPolicy::Pageable,ValidationPolicy::Full);
+    reject([&]{ DurableAppend absent(tmp.path,n*width,n*bound_metadata_bytes); });
+    const auto pin=store.pin(n*stride,n*bound_metadata_bytes,ResidencyPolicy::Pageable,ValidationPolicy::Full);
     check_bundle(*pin.segments()[0],rows);
-    reject([&]{ DurableAppend reused(tmp.path,n*width,n*36,"seg-dq-first"); });
+    reject([&]{ DurableAppend reused(tmp.path,n*width,n*bound_metadata_bytes,"seg-dq-first"); });
     {
         DurableAppend empty(tmp.path,0,0,"seg-dq-empty");
         require(!empty.can_append() && !empty.flush() &&
@@ -152,7 +157,7 @@ void interrupted_publication(bool committed_before_exit) {
     const std::string name="seg-dq-interrupted";
     const auto path=queue_path(tmp.path,name);
     {
-        DurableAppend q(tmp.path,n*width,n*36,name);
+        DurableAppend q(tmp.path,n*width,n*bound_metadata_bytes,name);
         append_rows(q,rows);
         q.sync();
     }
@@ -160,32 +165,32 @@ void interrupted_publication(bool committed_before_exit) {
     // canonical data and the exact durable commit protocol. The queue stays
     // on disk. No process is allowed to create unrelated reserved bundles.
     publish_fixture(tmp.path,name,rows);
-    reject([&]{ (void)store.append(name,n*stride,n*36); });
+    reject([&]{ (void)store.append(name,n*stride,n*bound_metadata_bytes); });
     if (committed_before_exit)
-        require(store.commit_pending(name,n*stride,n*36).generation==2,"fixture commit");
+        require(store.commit_pending(name,n*stride,n*bound_metadata_bytes).generation==2,"fixture commit");
     publish_fixture(tmp.path,"seg-extra",extra,n);
-    const auto appended=store.append("seg-extra",suffix*stride,suffix*36);
+    const auto appended=store.append("seg-extra",suffix*stride,suffix*bound_metadata_bytes);
     if (committed_before_exit) {
-        const auto old=store.pin((n+suffix)*stride,(n+suffix)*36,ResidencyPolicy::Pageable);
+        const auto old=store.pin((n+suffix)*stride,(n+suffix)*bound_metadata_bytes,ResidencyPolicy::Pageable);
         const auto merged=BoundSegment::merge_segments(old.segments(),(n+suffix)*stride);
         merged.publish_bundle(tmp.path/"seg-merged");
         // Even a valid, current prefix may not retire a still-pending
         // committed durable segment.
-        require(!store.replace_prefix(appended,2,"seg-merged",(n+suffix)*stride,(n+suffix)*36),
+        require(!store.replace_prefix(appended,2,"seg-merged",(n+suffix)*stride,(n+suffix)*bound_metadata_bytes),
                 "consolidation removed durable commit evidence");
         require(store.read().generation==appended.generation,"blocked merge changed manifest");
     }
     {
-        DurableAppend recovered(tmp.path,n*width,n*36);
+        DurableAppend recovered(tmp.path,n*width,n*bound_metadata_bytes);
         require(recovered.size()==n && !recovered.can_append(),"completed bundle not sealed");
-        reject([&]{ recovered.append(std::span<const float>(rows).first(spec.dimension),entry(999)); });
+        reject([&]{ recovered.append(std::span<const float>(rows).first(spec.dimension),1000+(999)*3,entry(999)); });
         const auto result=recovered.flush();
         require(result && result->entries.size()==2 &&
                 result->generation==appended.generation+(committed_before_exit?0:1),
                 "recovery duplicated or lost manifest commit");
     }
     require(!std::filesystem::exists(path),"recovered queue not removed");
-    const auto pin=store.pin((n+suffix)*stride,(n+suffix)*36,
+    const auto pin=store.pin((n+suffix)*stride,(n+suffix)*bound_metadata_bytes,
                             ResidencyPolicy::Pageable,ValidationPolicy::Full);
     size_t matches=0;
     for (size_t i=0;i<pin.segments().size();++i) {
@@ -197,10 +202,10 @@ void interrupted_publication(bool committed_before_exit) {
     require(matches==1,"recovered durable segment count");
     if (committed_before_exit) {
         const auto merged=store.replace_prefix(pin.manifest(),2,"seg-merged",
-                                                (n+suffix)*stride,(n+suffix)*36);
+                                                (n+suffix)*stride,(n+suffix)*bound_metadata_bytes);
         require(merged && merged->entries.size()==1,"cleaned queue still blocked merge");
     }
-    reject([&]{ (void)store.commit_pending(name,n*stride,n*36); });
+    reject([&]{ (void)store.commit_pending(name,n*stride,n*bound_metadata_bytes); });
 }
 
 void corruption_audit() {
@@ -211,14 +216,14 @@ void corruption_audit() {
     const std::string name="seg-dq-bad";
     const auto path=queue_path(tmp.path,name);
     {
-        DurableAppend q(tmp.path,2*width,72,name);
+        DurableAppend q(tmp.path,2*width,2*bound_metadata_bytes,name);
         append_rows(q,rows);
         q.sync();
     }
     const auto good=read_file(path);
     auto malformed=[&](const std::string& bytes) {
         write_file(path,bytes);
-        reject([&]{ DurableAppend q(tmp.path,2*width,72); });
+        reject([&]{ DurableAppend q(tmp.path,2*width,2*bound_metadata_bytes); });
         require(read_file(path)==bytes,"recovery silently repaired invalid queue");
     };
     malformed(good.substr(0,63));
@@ -227,18 +232,23 @@ void corruption_audit() {
     { auto bad=good; bad[24]^=1; malformed(bad); }
     { auto bad=good; bad[64+8]^=1; malformed(bad); }
     { auto bad=good; bad[64+width]^=1; malformed(bad); }
+    { auto bad=good; bad[64+width+36]^=1; malformed(bad); }
+    { auto bad=good; bad[7]='1'; bad[8]=1; malformed(bad); }
     { auto bad=good; bad.back()^=1; malformed(bad); }
     { auto bad=good;
-      const size_t record=width+44;
+      const size_t record=width+bound_metadata_bytes+8;
       bad.replace(64,record,good.substr(64+record,record));
       bad.replace(64+record,record,good.substr(64,record));
       malformed(bad); }
     write_file(path,good);
     // A valid but unrelated bundle at the fixed name cannot be mistaken
     // for a previous publication, even with identical numerical codes.
-    publish_fixture(tmp.path,name,rows,100);
+    // Same numerical codes and same OffsetEntry values, but wrong slots.
+    auto index=std::make_shared<const MemoryIndex>(spec,rows);
+    BoundSegment wrong(index,{entry(0),entry(1)},{1001,1004});
+    wrong.publish_bundle(tmp.path/name);
     {
-        DurableAppend q(tmp.path,2*width,72);
+        DurableAppend q(tmp.path,2*width,2*bound_metadata_bytes);
         reject([&]{ (void)q.flush(); });
         require(q.size()==2 && !q.can_append(),"conflicting bundle consumed queue");
     }
@@ -246,7 +256,7 @@ void corruption_audit() {
             "conflicting bundle changed queue or manifest");
     std::filesystem::remove_all(tmp.path/name);
     {
-        DurableAppend q(tmp.path,2*width,72);
+        DurableAppend q(tmp.path,2*width,2*bound_metadata_bytes);
         const auto result=q.flush();
         require(result && result->entries.size()==1,"retry after explicit fixture cleanup");
     }
@@ -261,7 +271,7 @@ void process_exit_audit() {
     if (child<0) throw std::runtime_error("fork failed");
     if (!child) {
         try {
-            DurableAppend q(tmp.path,3*width,108,"seg-dq-child");
+            DurableAppend q(tmp.path,3*width,3*bound_metadata_bytes,"seg-dq-child");
             append_rows(q,rows);
             q.sync();
             ::_exit(0); // bypass destructors; release locks via process exit
@@ -271,10 +281,10 @@ void process_exit_audit() {
     pid_t waited;
     do { waited=::waitpid(child,&status,0); } while (waited<0 && errno==EINTR);
     require(waited==child && WIFEXITED(status) && WEXITSTATUS(status)==0,"child queue writer");
-    DurableAppend resumed(tmp.path,3*width,108);
+    DurableAppend resumed(tmp.path,3*width,3*bound_metadata_bytes);
     require(resumed.size()==3,"process exit lost synced queue");
     require(bool(resumed.flush()),"process recovery flush");
-    const auto pin=store.pin(3*stride,108,ResidencyPolicy::Pageable);
+    const auto pin=store.pin(3*stride,3*bound_metadata_bytes,ResidencyPolicy::Pageable);
     check_bundle(*pin.segments()[0],rows);
 }
 } // namespace

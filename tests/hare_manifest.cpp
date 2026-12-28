@@ -76,10 +76,13 @@ void publish(const std::filesystem::path& root,const std::string& name,size_t n,
              int64_t sid,float value,IndexSpec codec=spec) {
     std::vector<float> rows(n*codec.dimension,value);
     std::vector<OffsetEntry> offsets;
-    for (size_t i=0;i<n;++i)
+    std::vector<size_t> labels;
+    for (size_t i=0;i<n;++i) {
         offsets.push_back({sid+static_cast<int64_t>(i),0,0,0,16,80});
+        labels.push_back(static_cast<size_t>(sid)+i);
+    }
     auto index=std::make_shared<const MemoryIndex>(codec,rows);
-    BoundSegment segment(index,std::move(offsets));
+    BoundSegment segment(index,std::move(offsets),std::move(labels));
     segment.publish_bundle(root/name);
 }
 std::vector<std::string> names(const SegmentManifest& m) {
@@ -90,7 +93,8 @@ std::vector<std::string> names(const SegmentManifest& m) {
 void same_hits(const std::vector<BoundSearchHit>& a,const std::vector<BoundSearchHit>& b) {
     require(a.size()==b.size(),"generation changed hit count");
     for (size_t i=0;i<a.size();++i)
-        require(a[i].offset.sid==b[i].offset.sid && a[i].offset.span==b[i].offset.span &&
+        require(a[i].label==b[i].label &&
+                a[i].offset.sid==b[i].offset.sid && a[i].offset.span==b[i].offset.span &&
                 a[i].offset.file_start==b[i].offset.file_start &&
                 a[i].offset.file_end==b[i].offset.file_end &&
                 a[i].offset.start_tok==b[i].offset.start_tok &&
@@ -143,7 +147,7 @@ void malformed_manifests(const std::string& two_entries) {
     repair_checksum(exhausted);
     write_file(path,exhausted);
     publish(tmp.path,"seg-extra",1,77,0.25f);
-    reject([&]{ (void)store.append("seg-extra",stride,36); });
+    reject([&]{ (void)store.append("seg-extra",stride,bound_metadata_bytes); });
     require(read_file(path)==exhausted,"generation exhaustion changed manifest");
 }
 void substituted_metadata(const std::filesystem::path& root,
@@ -155,7 +159,7 @@ void substituted_metadata(const std::filesystem::path& root,
         std::filesystem::copy(root/e.name,copy/e.name,std::filesystem::copy_options::recursive);
     ManifestStore store(copy);
     {
-        const auto good=store.pin(63*stride,63*36,ResidencyPolicy::Pageable);
+        const auto good=store.pin(63*stride,63*bound_metadata_bytes,ResidencyPolicy::Pageable);
         require(good.segments().size()==2,"copied manifest fixture");
     }
     publish(copy,"seg-substitute",15,INT64_C(0x70000000000),0.5f);
@@ -166,11 +170,11 @@ void substituted_metadata(const std::filesystem::path& root,
     // The pair is internally valid: only the manifest knows that its
     // metadata came from a different published segment.
     {
-        const auto pair=BoundSegment::map_bundle(copy/"seg-c",15*stride,15*36,
+        const auto pair=BoundSegment::map_bundle(copy/"seg-c",15*stride,15*bound_metadata_bytes,
                                                   ResidencyPolicy::Pageable);
         require(pair.offsets()[0].sid==INT64_C(0x70000000000),"substitution fixture");
     }
-    reject([&]{ (void)store.pin(63*stride,63*36,ResidencyPolicy::Pageable); });
+    reject([&]{ (void)store.pin(63*stride,63*bound_metadata_bytes,ResidencyPolicy::Pageable); });
 }
 void audit() {
     const TempDir tmp;
@@ -192,21 +196,21 @@ void audit() {
     publish(root,"seg-b",31,INT64_C(0x20000000000),-0.25f);
     publish(root,"seg-c",15,INT64_C(0x30000000000),0.5f);
     publish(root,"seg-wrong",1,9,0.5f,IndexSpec{32,6,43});
-    const auto a=store.append("seg-a",17*stride,17*36);
+    const auto a=store.append("seg-a",17*stride,17*bound_metadata_bytes);
     require(a.generation==2 && names(a)==std::vector<std::string>{"seg-a"},"append A");
-    reject([&]{ (void)store.append("seg-a",17*stride,17*36); });
-    reject([&]{ (void)store.append("../seg-b",31*stride,31*36); });
-    reject([&]{ (void)store.append("seg-missing",stride,36); });
-    reject([&]{ (void)store.append("seg-wrong",stride,36); });
-    reject([&]{ (void)store.append("seg-b",31*stride-1,31*36); });
+    reject([&]{ (void)store.append("seg-a",17*stride,17*bound_metadata_bytes); });
+    reject([&]{ (void)store.append("../seg-b",31*stride,31*bound_metadata_bytes); });
+    reject([&]{ (void)store.append("seg-missing",stride,bound_metadata_bytes); });
+    reject([&]{ (void)store.append("seg-wrong",stride,bound_metadata_bytes); });
+    reject([&]{ (void)store.append("seg-b",31*stride-1,31*bound_metadata_bytes); });
     require(store.read().generation==2,"failed append changed generation");
-    const auto base=store.append("seg-b",31*stride,31*36);
+    const auto base=store.append("seg-b",31*stride,31*bound_metadata_bytes);
     require(base.generation==3 && names(base)==std::vector<std::string>{"seg-a","seg-b"},
             "append B");
     malformed_manifests(read_file(root/"active.hman"));
-    const auto old=store.pin(48*stride,48*36,ResidencyPolicy::Pageable,ValidationPolicy::Full);
-    reject([&]{ (void)store.pin(48*stride-1,48*36,ResidencyPolicy::Pageable); });
-    reject([&]{ (void)store.pin(48*stride,48*36-1,ResidencyPolicy::Pageable); });
+    const auto old=store.pin(48*stride,48*bound_metadata_bytes,ResidencyPolicy::Pageable,ValidationPolicy::Full);
+    reject([&]{ (void)store.pin(48*stride-1,48*bound_metadata_bytes,ResidencyPolicy::Pageable); });
+    reject([&]{ (void)store.pin(48*stride,48*bound_metadata_bytes-1,ResidencyPolicy::Pageable); });
     std::vector<float> q(spec.dimension,0.5f);
     const auto old_hits=BoundSegment::search_segments(old.segments(),q,{5,13});
 
@@ -215,39 +219,39 @@ void audit() {
     merged.publish_bundle(root/"seg-ab");
     merged.publish_bundle(root/"seg-stale");
     // Interleaving: C arrives after the merge starts but before publication.
-    const auto appended=store.append("seg-c",15*stride,15*36);
+    const auto appended=store.append("seg-c",15*stride,15*bound_metadata_bytes);
     require(appended.generation==4,"append during merge");
-    const auto before=store.refresh(old,63*stride,63*36);
+    const auto before=store.refresh(old,63*stride,63*bound_metadata_bytes);
     require(before.segments()[0]==old.segments()[0] &&
             before.segments()[1]==old.segments()[1],"append refreshed existing mappings");
-    reject([&]{ (void)store.refresh(old,63*stride-1,63*36); });
-    reject([&]{ (void)store.refresh(old,63*stride,63*36-1); });
+    reject([&]{ (void)store.refresh(old,63*stride-1,63*bound_metadata_bytes); });
+    reject([&]{ (void)store.refresh(old,63*stride,63*bound_metadata_bytes-1); });
     {
         const TempDir other;
         ManifestStore different(other.path);
         different.initialize(spec);
-        reject([&]{ (void)different.refresh(old,63*stride,63*36); });
+        reject([&]{ (void)different.refresh(old,63*stride,63*bound_metadata_bytes); });
     }
     const auto expected=BoundSegment::search_segments(before.segments(),q,{10,30});
-    reject([&]{ (void)store.replace_prefix(base,2,"seg-c",15*stride,15*36); });
-    const auto replacement=store.replace_prefix(base,2,"seg-ab",48*stride,48*36);
+    reject([&]{ (void)store.replace_prefix(base,2,"seg-c",15*stride,15*bound_metadata_bytes); });
+    const auto replacement=store.replace_prefix(base,2,"seg-ab",48*stride,48*bound_metadata_bytes);
     require(replacement && replacement->generation==5 &&
             names(*replacement)==std::vector<std::string>{"seg-ab","seg-c"},
             "merge lost appended suffix");
-    const auto now=store.refresh(before,63*stride,63*36);
+    const auto now=store.refresh(before,63*stride,63*bound_metadata_bytes);
     require(now.segments()[1]==before.segments()[2] &&
             now.segments()[0]!=before.segments()[0] &&
             now.segments()[0]!=before.segments()[1],"merge did not reuse only surviving bundle");
-    const auto unchanged=store.refresh(now,63*stride,63*36);
+    const auto unchanged=store.refresh(now,63*stride,63*bound_metadata_bytes);
     require(unchanged.segments()[0]==now.segments()[0] &&
             unchanged.segments()[1]==now.segments()[1],"unchanged generation reopened bundles");
-    const auto fresh=store.pin(63*stride,63*36,ResidencyPolicy::Pageable,ValidationPolicy::Full);
+    const auto fresh=store.pin(63*stride,63*bound_metadata_bytes,ResidencyPolicy::Pageable,ValidationPolicy::Full);
     require(fresh.segments()[0]!=now.segments()[0] &&
             fresh.segments()[1]!=now.segments()[1],"explicit fresh pin reused a mapping");
     same_hits(expected,BoundSegment::search_segments(now.segments(),q,{10,30}));
     same_hits(old_hits,BoundSegment::search_segments(old.segments(),q,{5,13}));
     const auto bytes_before_stale=read_file(root/"active.hman");
-    require(!store.replace_prefix(base,2,"seg-stale",48*stride,48*36),
+    require(!store.replace_prefix(base,2,"seg-stale",48*stride,48*bound_metadata_bytes),
             "stale consolidation replaced live prefix");
     require(read_file(root/"active.hman")==bytes_before_stale,"stale merge modified manifest");
     substituted_metadata(root,*replacement);
@@ -258,7 +262,7 @@ void audit() {
         Fd fd(lock_path);
         require(::flock(fd.fd,LOCK_EX)==0,"test writer lock failed");
         auto reader=std::async(std::launch::async,[&]{
-            const auto pinned=store.pin(63*stride,63*36,ResidencyPolicy::Pageable);
+            const auto pinned=store.pin(63*stride,63*bound_metadata_bytes,ResidencyPolicy::Pageable);
             return pinned.manifest().generation;
         });
         const auto status=reader.wait_for(std::chrono::seconds(5));
@@ -269,11 +273,11 @@ void audit() {
     }
     publish(root,"seg-d",2,INT64_C(0x40000000000),0.125f);
     publish(root,"seg-e",3,INT64_C(0x50000000000),-0.125f);
-    auto d=std::async(std::launch::async,[&]{ return store.append("seg-d",2*stride,2*36); });
-    auto e=std::async(std::launch::async,[&]{ return store.append("seg-e",3*stride,3*36); });
+    auto d=std::async(std::launch::async,[&]{ return store.append("seg-d",2*stride,2*bound_metadata_bytes); });
+    auto e=std::async(std::launch::async,[&]{ return store.append("seg-e",3*stride,3*bound_metadata_bytes); });
     const auto dg=d.get().generation, eg=e.get().generation;
     require(std::min(dg,eg)==6 && std::max(dg,eg)==7,"writers not serialized");
-    const auto final=store.pin(68*stride,68*36,ResidencyPolicy::Pageable);
+    const auto final=store.pin(68*stride,68*bound_metadata_bytes,ResidencyPolicy::Pageable);
     require(final.manifest().generation==7 && final.segments().size()==4,
             "concurrent append lost a segment");
     auto final_names=names(final.manifest());
@@ -292,8 +296,8 @@ void audit() {
     // Release the previous pin immediately after refreshing: shared
     // bundle ownership must survive destruction of the old pin object.
     const auto reused=[&] {
-        const auto temporary=store.pin(68*stride,68*36,ResidencyPolicy::Pageable);
-        return store.refresh(temporary,68*stride,68*36);
+        const auto temporary=store.pin(68*stride,68*bound_metadata_bytes,ResidencyPolicy::Pageable);
+        return store.refresh(temporary,68*stride,68*bound_metadata_bytes);
     }();
     same_hits(BoundSegment::search_segments(final.segments(),q,{10,30}),
               BoundSegment::search_segments(reused.segments(),q,{10,30}));

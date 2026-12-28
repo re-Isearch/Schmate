@@ -7,9 +7,14 @@
 
 namespace hnswlib::hare {
 
+// Serialized payload: the existing 36-byte OffsetEntry fields followed
+// by its existing OBN slot (u64). Never derive a label from SID or row.
+inline constexpr size_t bound_metadata_bytes = 44;
+
 struct BoundSearchHit {
     SegmentSearchHit hit; // physical locator and approximate squared L2
     OffsetEntry offset;   // value copy; valid independently of segment lifetime
+    size_t label;         // original recyclable Schmate/OBN slot
 };
 
 // The numerical index and the copied offset array have the same row order.
@@ -20,21 +25,39 @@ struct BoundSearchHit {
 class BoundSegment {
     const std::shared_ptr<const MemoryIndex> index_;
     const std::vector<OffsetEntry> offsets_;
+    const std::vector<size_t> labels_;
     const std::optional<uint64_t> metadata_checksum_;
     BoundSegment(std::shared_ptr<const MemoryIndex> index,
-                 std::vector<OffsetEntry> offsets,
+                 std::vector<OffsetEntry> offsets,std::vector<size_t> labels,
                  std::optional<uint64_t> metadata_checksum);
 public:
-    // Requires a non-null owning/mapped index and exactly one entry per row.
-    // The metadata is copied, or transferred if given an rvalue vector.
+    // Exactly one existing label and offset per row. The same label may
+    // occur multiple times after recycling; order must reflect admission
+    // order within the logical index. No automatic label allocation.
+    // Metadata is copied, or transferred if given rvalue vectors.
     BoundSegment(std::shared_ptr<const MemoryIndex> index,
-                 std::vector<OffsetEntry> offsets);
+                 std::vector<OffsetEntry> offsets,std::vector<size_t> labels);
     BoundSegment(const BoundSegment&) = delete;
     BoundSegment& operator=(const BoundSegment&) = delete;
 
     const MemoryIndex& index() const noexcept { return *index_; }
     size_t size() const noexcept { return offsets_.size(); }
     std::span<const OffsetEntry> offsets() const noexcept { return offsets_; }
+    std::span<const size_t> labels() const noexcept { return labels_; }
+
+    // Build generation-local eligibility for recyclable labels. Segments
+    // and rows MUST be in chronological admission order for each label.
+    // The newest occurrence claims its slot even when source visibility
+    // excludes it, so an older occupant can never be exposed by deletion.
+    // Source masks, if supplied, use the existing VisibilityMask contract.
+    // Returns owned words (one mask per segment); callers retain them and
+    // make spans for search/compaction. Cache per immutable generation,
+    // not per query. Raw search/merge below still accept explicit masks.
+    // Do not compact a subset using masks that would expose a predecessor
+    // in the surviving list. Source tombstone/undelete policy is external.
+    static std::vector<std::vector<uint64_t>> current_label_masks(
+        std::span<const BoundSegment* const> segments,
+        std::span<const VisibilityMask> source_visibility = {});
     // Present only after successful map_bundle; verified against the
     // actual metadata bytes read for this immutable binding.
     std::optional<uint64_t> mapped_metadata_checksum() const noexcept {
@@ -52,7 +75,7 @@ public:
     // Keep the published directory and its files immutable and stable
     // while opening. Numerical rows are mmap-backed; metadata is copied
     // and always checksum-verified. Both payload budgets exclude headers,
-    // allocator overhead, and input residency. Metadata is 36 bytes/row.
+    // allocator overhead, and input residency. Metadata is 44 bytes/row.
     // The usual numerical Structural/Full and residency policies apply.
     static BoundSegment map_bundle(const std::filesystem::path& directory,
                                    size_t max_payload_bytes,size_t max_metadata_bytes,
@@ -67,7 +90,10 @@ public:
         std::span<const VisibilityMask> visibility = {});
 
     // Keep eligible encoded rows AND their associated offsets in the same
-    // order, with all six OffsetEntry fields unchanged. Caller must ensure
+    // order, with original labels and all six OffsetEntry fields unchanged.
+    // Unfiltered merge preserves even superseded rows. For filtered merge
+    // the caller must establish safe visibility/undelete semantics.
+    // Caller must ensure
     // a common source coordinate space (or relocate file offsets beforehand
     // through the existing sentence-store layer). Never combine unrelated
     // standalone file offsets as though they belonged to one source file.

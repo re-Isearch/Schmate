@@ -7,12 +7,12 @@ The staging budget counts logical encoded bytes, including the two 32-bit prefix
 ```cpp
 // Existing initialized manifest, one pending writer object.
 DeferredAppend batch(root, staged_code_budget, metadata_budget);
-batch.append(embedding, offset_entry);
+batch.append(embedding, label, offset_entry);
 // Caller flushes its existing source store before publication.
 batch.flush("seg-fresh-unique-name");
 ```
 
-`DeferredAppend` keeps existing OffsetEntry values with the corresponding encoded rows. An append adds both or neither. Separate metadata budget counts the serialized 36-byte fields, not the padded native in-memory representation. The caller decides when to flush (capacity, existing flush policy, eviction or explicit finalization); no automatic threshold, scheduling, source-store or deletion logic is introduced.
+`DeferredAppend` keeps existing labels and OffsetEntry values with the corresponding encoded rows. An append adds all three (code, label, offset) or none. Separate metadata budget counts the serialized 44-byte label and offset fields, not the padded native in-memory representation. The caller preserves admission order for successive incarnations of the same label and decides when to flush (capacity, existing flush policy, eviction or explicit finalization); no automatic threshold, scheduling, source-store or deletion logic is introduced.
 
 Flush constructs a bound immutable segment from the pending batch, stages/publishes it using the existing bundle helper, then appends the checked descriptor via the short manifest writer lock. No earlier numerical bundle needs to be opened or rewritten. Empty flush is a no-op. On success the pending arrays are released. On ordinary failure the pending rows remain available; an inactive completed bundle may remain if publication succeeded but manifest update failed. Retry with a fresh unique name. No implicit retry, deduplication, historical name registry or automatic orphan cleanup.
 

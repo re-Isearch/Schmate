@@ -309,10 +309,10 @@ SegmentManifest ManifestStore::publish_append(const std::string& name,
         throw std::invalid_argument("reserved HARE durable batch name");
     if (!same_spec(read().spec,segment.index().spec()))
         throw std::invalid_argument("incompatible HARE append codec");
-    if (segment.size()>std::numeric_limits<size_t>::max()/36)
+    if (segment.size()>std::numeric_limits<size_t>::max()/bound_metadata_bytes)
         throw std::length_error("HARE append metadata size overflow");
     segment.publish_bundle(root_/name,validation);
-    return append(name,segment.index().payload_bytes(),segment.size()*36);
+    return append(name,segment.index().payload_bytes(),segment.size()*bound_metadata_bytes);
 }
 SegmentManifest ManifestStore::commit_pending(const std::string& name,
     size_t max_payload_bytes,size_t max_metadata_bytes) const {
@@ -394,7 +394,7 @@ PinnedGeneration ManifestStore::pin_impl(size_t max_payload_bytes,size_t max_met
     auto m=read_manifest(root_);
     const size_t stride=m.spec.dimension/8+16+m.spec.dimension*m.spec.residual_bits/8;
     const size_t rows=check_manifest(m);
-    if (rows>max_payload_bytes/stride || rows>max_metadata_bytes/36)
+    if (rows>max_payload_bytes/stride || rows>max_metadata_bytes/bound_metadata_bytes)
         throw std::length_error("HARE generation exceeds aggregate payload budget");
     std::unordered_map<std::string,size_t> reusable;
     if (previous) {
@@ -418,7 +418,7 @@ PinnedGeneration ManifestStore::pin_impl(size_t max_payload_bytes,size_t max_met
             continue;
         }
         auto segment=std::shared_ptr<const BoundSegment>(new BoundSegment(
-            BoundSegment::map_bundle(root_/entry.name,entry.rows*stride,entry.rows*36,
+            BoundSegment::map_bundle(root_/entry.name,entry.rows*stride,entry.rows*bound_metadata_bytes,
                                      residency,validation)));
         if (!same_spec(segment->index().spec(),m.spec) || describe(entry.name,*segment)!=entry)
             throw std::invalid_argument("HARE manifest/bundle identity mismatch");

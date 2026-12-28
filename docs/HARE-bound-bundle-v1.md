@@ -1,4 +1,6 @@
-# Experimental HARE bound bundle v1
+# Experimental HARE bound bundle v1 (historical)
+
+Superseded by [v2](HARE-bound-bundle-v2.md), which preserves the original recyclable OBN label. Current readers reject v1 companions; rebuild experimental bundles with their known labels.
 
 A published immutable segment directory contains `vectors.hare` (unchanged [HARESNAP-LE v2](HARE-snapshot-v2.md)) and `offsets.hoff` (explicit little-endian serialization of the existing Schmate OffsetEntry fields, in the same row order). No new SID, text store, HIX or OBN format interpretation. OBN remains unchanged; its mutable native-struct representation is not the storage contract for this experimental bundle.
 

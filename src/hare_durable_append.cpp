@@ -17,8 +17,9 @@
 
 namespace hnswlib::hare {
 namespace {
-constexpr size_t header_size=64, metadata_size=36, checksum_size=8;
-constexpr std::array<uint8_t,8> magic={'H','A','R','E','Q','U','E','1'};
+constexpr size_t header_size=64, metadata_size=bound_metadata_bytes, checksum_size=8;
+constexpr std::array<uint8_t,8> magic={'H','A','R','E','Q','U','E','2'};
+static_assert(sizeof(size_t)<=sizeof(uint64_t));
 
 [[noreturn]] void io_error(const char* operation) {
     throw std::system_error(errno,std::generic_category(),operation);
@@ -111,7 +112,7 @@ uint64_t hash_bytes(std::span<const uint8_t> bytes) {
 std::array<uint8_t,header_size> make_header(IndexSpec spec,const std::string& name,size_t code_width) {
     std::array<uint8_t,header_size> out{};
     std::copy(magic.begin(),magic.end(),out.begin());
-    put(out.data()+8,1,4);
+    put(out.data()+8,2,4);
     put(out.data()+12,header_size,4);
     put(out.data()+16,spec.dimension,4);
     put(out.data()+20,spec.residual_bits,4);
@@ -270,6 +271,8 @@ struct DurableAppend::Impl {
         if (get(record.data()+record_width-checksum_size,8)!=expected_hash(ordinal))
             throw std::invalid_argument("HARE queue record checksum mismatch");
         encoder.validate_record(code());
+        if (get(record.data()+code_width+36,8)>std::numeric_limits<size_t>::max())
+            throw std::invalid_argument("HARE queued label exceeds host range");
     }
     void require_open() const {
         if (finished || poisoned)
@@ -299,13 +302,14 @@ bool DurableAppend::can_append() const noexcept {
     const auto& d=*impl_;
     return !d.finished && !d.poisoned && !d.sealed && d.rows<d.max_rows;
 }
-void DurableAppend::append(std::span<const float> row,const OffsetEntry& offset) {
+void DurableAppend::append(std::span<const float> row,size_t label,const OffsetEntry& offset) {
     auto& d=*impl_;
     d.require_open();
     if (d.sealed) throw std::logic_error("HARE durable batch sealed for publication");
     if (!can_append()) throw std::length_error("HARE durable queue staging budget exhausted");
     d.encoder.encode_record(row,d.code());
     encode_offset(d.record.data()+d.code_width,offset);
+    put(d.record.data()+d.code_width+36,label,8);
     put(d.record.data()+d.record_width-checksum_size,d.expected_hash(d.rows),8);
     const auto pos=d.position(d.rows);
     try {
@@ -349,15 +353,18 @@ std::optional<SegmentManifest> DurableAppend::flush(ValidationPolicy validation)
     d.sealed=true;
     EncodedBatchBuilder batch(d.spec,d.code_budget);
     std::vector<OffsetEntry> offsets;
+    std::vector<size_t> labels;
     offsets.reserve(d.rows);
+    labels.reserve(d.rows);
     for (size_t i=0;i<d.rows;++i) {
         d.read_record(i);
         batch.append_encoded(d.code());
         offsets.push_back(decode_offset(d.record.data()+d.code_width));
+        labels.push_back(static_cast<size_t>(get(d.record.data()+d.code_width+36,8)));
     }
     auto index=std::shared_ptr<const MemoryIndex>(new MemoryIndex(batch.build()));
     batch.clear();
-    BoundSegment segment(std::move(index),std::move(offsets));
+    BoundSegment segment(std::move(index),std::move(offsets),std::move(labels));
     if (!exists) segment.publish_bundle(bundle_path,validation);
     // Verify a previously completed bundle against the replayed queue,
     // including all numerical bytes and all six metadata fields. Never
@@ -368,7 +375,8 @@ std::optional<SegmentManifest> DurableAppend::flush(ValidationPolicy validation)
     if (!segment.index().same_encoding(mapped.index()) ||
         mapped.size()!=segment.size() ||
         !std::equal(segment.offsets().begin(),segment.offsets().end(),
-                    mapped.offsets().begin(),same_offset))
+                    mapped.offsets().begin(),same_offset) ||
+        !std::equal(segment.labels().begin(),segment.labels().end(),mapped.labels().begin()))
         throw std::invalid_argument("HARE durable queue/bundle contents mismatch");
     auto committed=d.store.commit_pending(d.name,segment.index().payload_bytes(),
                                            d.rows*metadata_size);

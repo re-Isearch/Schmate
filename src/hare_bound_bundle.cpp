@@ -19,9 +19,10 @@
 
 namespace hnswlib::hare {
 namespace {
-constexpr std::array<uint8_t,8> magic={'H','A','R','E','O','F','F','1'};
-constexpr size_t header_size=48, entry_size=36, trailer_size=8;
-constexpr uint32_t version=1;
+constexpr std::array<uint8_t,8> magic={'H','A','R','E','O','F','F','2'};
+constexpr size_t header_size=48, entry_size=bound_metadata_bytes, trailer_size=8;
+constexpr uint32_t version=2;
+static_assert(sizeof(size_t)<=sizeof(uint64_t));
 
 void put_le(uint8_t* dst,uint64_t v,size_t bytes) {
     for (size_t i=0;i<bytes;++i) dst[i]=static_cast<uint8_t>(v>>(8*i));
@@ -58,7 +59,8 @@ void read_bytes(std::istream& in,uint8_t* p,size_t n,Hash* hash=nullptr) {
 }
 
 void write_metadata(const std::filesystem::path& path,
-                    std::span<const OffsetEntry> offsets,uint64_t checksum) {
+                    std::span<const OffsetEntry> offsets,
+                    std::span<const size_t> labels,uint64_t checksum) {
     const size_t bytes=metadata_bytes(offsets.size(),std::numeric_limits<size_t>::max());
     std::array<uint8_t,header_size> header{};
     std::copy(magic.begin(),magic.end(),header.begin());
@@ -73,13 +75,15 @@ void write_metadata(const std::filesystem::path& path,
     Hash hash;
     write_bytes(out,header.data(),header.size(),&hash);
     std::array<uint8_t,entry_size> row{};
-    for (const auto& entry : offsets) {
+    for (size_t i=0;i<offsets.size();++i) {
+        const auto& entry=offsets[i];
         put_le(row.data(),std::bit_cast<uint64_t>(entry.sid),8);
         put_le(row.data()+8,std::bit_cast<uint64_t>(entry.file_start),8);
         put_le(row.data()+16,std::bit_cast<uint64_t>(entry.file_end),8);
         put_le(row.data()+24,entry.start_tok,4);
         put_le(row.data()+28,entry.end_tok,4);
         put_le(row.data()+32,entry.span,4);
+        put_le(row.data()+36,labels[i],8);
         write_bytes(out,row.data(),row.size(),&hash);
     }
     std::array<uint8_t,trailer_size> trailer{};
@@ -91,6 +95,7 @@ void write_metadata(const std::filesystem::path& path,
 
 struct ReadMetadata {
     std::vector<OffsetEntry> offsets;
+    std::vector<size_t> labels;
     uint64_t checksum;
 };
 ReadMetadata read_metadata(const std::filesystem::path& path,
@@ -114,8 +119,10 @@ ReadMetadata read_metadata(const std::filesystem::path& path,
         get_le(header.data()+40,8)!=bytes)
         throw std::invalid_argument("HARE bundle metadata header or numerical binding mismatch");
     std::vector<OffsetEntry> result(index.size());
+    std::vector<size_t> labels(index.size());
     std::array<uint8_t,entry_size> row{};
-    for (auto& entry : result) {
+    for (size_t i=0;i<result.size();++i) {
+        auto& entry=result[i];
         read_bytes(in,row.data(),row.size(),&hash);
         entry.sid=std::bit_cast<int64_t>(get_le(row.data(),8));
         entry.file_start=std::bit_cast<int64_t>(get_le(row.data()+8,8));
@@ -123,13 +130,17 @@ ReadMetadata read_metadata(const std::filesystem::path& path,
         entry.start_tok=static_cast<uint32_t>(get_le(row.data()+24,4));
         entry.end_tok=static_cast<uint32_t>(get_le(row.data()+28,4));
         entry.span=static_cast<uint32_t>(get_le(row.data()+32,4));
+        const auto label=get_le(row.data()+36,8);
+        if (label>std::numeric_limits<size_t>::max())
+            throw std::invalid_argument("HARE bundle label exceeds host range");
+        labels[i]=static_cast<size_t>(label);
     }
     std::array<uint8_t,trailer_size> trailer{};
     read_bytes(in,trailer.data(),trailer.size());
     if (get_le(trailer.data(),trailer.size())!=hash.value ||
         in.peek()!=std::char_traits<char>::eof() || in.bad())
         throw std::invalid_argument("HARE bundle metadata checksum or length mismatch");
-    return {std::move(result),hash.value};
+    return {std::move(result),std::move(labels),hash.value};
 }
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -188,7 +199,8 @@ BoundSegment BoundSegment::map_bundle(const std::filesystem::path& directory,
     auto index=std::shared_ptr<const MemoryIndex>(new MemoryIndex(
         MemoryIndex::map_snapshot(vectors,max_payload_bytes,residency,validation)));
     auto metadata=read_metadata(directory/"offsets.hoff",*index,max_metadata_bytes);
-    return BoundSegment(std::move(index),std::move(metadata.offsets),metadata.checksum);
+    return BoundSegment(std::move(index),std::move(metadata.offsets),
+                        std::move(metadata.labels),metadata.checksum);
 }
 
 void BoundSegment::publish_bundle(const std::filesystem::path& directory,
@@ -212,7 +224,7 @@ void BoundSegment::publish_bundle(const std::filesystem::path& directory,
     {
         const auto mapped=MemoryIndex::map_snapshot(vectors,index_->payload_bytes(),
                                                      ResidencyPolicy::Pageable);
-        write_metadata(metadata,offsets_,mapped.mapped_snapshot_checksum());
+        write_metadata(metadata,offsets_,labels_,mapped.mapped_snapshot_checksum());
     }
     sync_metadata(metadata);
     // Verify staged admission and metadata binding before exposing the

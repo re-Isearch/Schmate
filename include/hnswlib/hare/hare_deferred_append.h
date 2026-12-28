@@ -10,10 +10,11 @@ class DeferredAppend {
     EncodedBatchBuilder batch_;
     const size_t metadata_budget_;
     std::vector<OffsetEntry> offsets_;
+    std::vector<size_t> labels_;
 public:
     // Open an already initialized manifest. Does not open any numerical
     // bundle. Separate budgets cover staged native code bytes and the
-    // logical serialized metadata payload (36 bytes/row), not peak RSS.
+    // logical serialized metadata payload (44 bytes/row), not peak RSS.
     DeferredAppend(const std::filesystem::path& root,size_t max_staged_bytes,
                    size_t max_metadata_bytes);
     DeferredAppend(const DeferredAppend&) = delete;
@@ -22,13 +23,13 @@ public:
     IndexSpec spec() const noexcept { return batch_.spec(); }
     size_t size() const noexcept { return batch_.size(); }
     size_t staged_bytes() const noexcept { return batch_.staged_bytes(); }
-    size_t staged_metadata_bytes() const noexcept { return offsets_.size()*36; }
+    size_t staged_metadata_bytes() const noexcept { return offsets_.size()*bound_metadata_bytes; }
     bool can_append() const noexcept;
 
     // OffsetEntry is copied exactly, including duplicate SIDs/spans.
     // Caller establishes source coordinates and embedding provenance.
     // Each successful append adds exactly one row and one offset.
-    void append(std::span<const float> row,const OffsetEntry& offset);
+    void append(std::span<const float> row,size_t label,const OffsetEntry& offset);
 
     // Empty flush is a no-op (nullopt). Otherwise publish one fresh
     // immutable bundle and append its descriptor under the manifest lock.

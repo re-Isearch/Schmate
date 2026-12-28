@@ -112,7 +112,7 @@ void flush_audit() {
     ManifestStore store(tmp.path);
     reject([&]{ DeferredAppend missing(tmp.path,1000,1000); });
     store.initialize(spec);
-    DeferredAppend pending(tmp.path,b*width,b*36);
+    DeferredAppend pending(tmp.path,b*width,b*bound_metadata_bytes);
     require(!pending.flush("seg-unused") &&
             store.read().generation==1 &&
             !std::filesystem::exists(tmp.path/"seg-unused"),"empty flush changed index");
@@ -122,13 +122,13 @@ void flush_audit() {
     const auto add=[&](size_t i) {
         std::copy_n(rows.data()+i*spec.dimension,spec.dimension,scratch.data());
         auto metadata=entry(i);
-        pending.append(scratch,metadata);
+        pending.append(scratch,1000+i*3,metadata);
         std::fill(scratch.begin(),scratch.end(),0.0f);
         metadata={};
     };
     for (size_t i=0;i<a;++i) add(i);
     require(pending.size()==a && pending.staged_bytes()==a*width &&
-            pending.staged_metadata_bytes()==a*36,"pending append accounting");
+            pending.staged_metadata_bytes()==a*bound_metadata_bytes,"pending append accounting");
     const auto before=store.pin(0,0,ResidencyPolicy::Pageable);
     require(before.segments().empty(),"unflushed rows visible");
     // Invalid path must not create even an inactive bundle.
@@ -140,11 +140,11 @@ void flush_audit() {
     require(first && first->generation==2 && first->entries.size()==1 &&
             first->entries[0].rows==a && pending.size()==0 && pending.staged_bytes()==0 &&
             pending.staged_metadata_bytes()==0,"first flush");
-    const auto old=store.pin(a*stride(spec),a*36,ResidencyPolicy::Pageable);
+    const auto old=store.pin(a*stride(spec),a*bound_metadata_bytes,ResidencyPolicy::Pageable);
     const auto old_bytes=snapshot(old.segments()[0]->index());
     for (size_t i=a;i<n;++i) add(i);
     require(!pending.can_append(),"pending row limit");
-    reject([&]{ pending.append(scratch,entry(n)); });
+    reject([&]{ pending.append(scratch,1000+(n)*3,entry(n)); });
     // Existing name cannot replace an immutable bundle or discard pending data.
     reject([&]{ (void)pending.flush("seg-a"); });
     require(pending.size()==b && store.read().generation==2 &&
@@ -152,37 +152,39 @@ void flush_audit() {
     auto second=pending.flush("seg-b");
     require(second && second->generation==3 && second->entries.size()==2 &&
             second->entries[1].rows==b && pending.size()==0,"retry flush");
-    const auto current=store.pin(n*stride(spec),n*36,ResidencyPolicy::Pageable,
+    const auto current=store.pin(n*stride(spec),n*bound_metadata_bytes,ResidencyPolicy::Pageable,
                                  ValidationPolicy::Full);
     const auto merged=BoundSegment::merge_segments(current.segments(),n*stride(spec));
     const MemoryIndex expected(spec,rows);
     require(snapshot(merged.index())==snapshot(expected),"flush changed canonical encoded bytes");
     for (size_t i=0;i<n;++i)
-        require(same(merged.offsets()[i],entry(i)),"flush detached offset");
+        require(same(merged.offsets()[i],entry(i)) &&
+                merged.labels()[i]==1000+i*3,"flush detached offset/label");
     const auto hits=BoundSegment::search_segments(current.segments(),q,{5,13});
     const auto expected_hits=expected.search(q,{5,13});
     require(hits.size()==expected_hits.size(),"flushed hit count");
     for (size_t i=0;i<hits.size();++i)
         require(same(hits[i].offset,entry(expected_hits[i].row)) &&
+                hits[i].label==1000+expected_hits[i].row*3 &&
                 hits[i].hit.distance==expected_hits[i].distance,"flushed retrieval mismatch");
     require(before.segments().empty() && old.segments().size()==1 &&
             snapshot(old.segments()[0]->index())==old_bytes,"old pin changed");
 
     // Separate metadata and numeric limits; invalid vector after a valid
     // row must roll back only the attempted row's metadata.
-    DeferredAppend limited(tmp.path,3*width,2*36);
+    DeferredAppend limited(tmp.path,3*width,2*bound_metadata_bytes);
     std::fill(scratch.begin(),scratch.end(),0.5f);
-    limited.append(scratch,entry(100));
+    limited.append(scratch,1000+(100)*3,entry(100));
     auto bad=scratch;
     bad[0]=std::numeric_limits<float>::infinity();
-    reject([&]{ limited.append(bad,entry(999)); });
-    require(limited.size()==1 && limited.staged_metadata_bytes()==36,
+    reject([&]{ limited.append(bad,1000+(999)*3,entry(999)); });
+    require(limited.size()==1 && limited.staged_metadata_bytes()==bound_metadata_bytes,
             "metadata rollback after failed encoding");
-    limited.append(scratch,entry(101));
+    limited.append(scratch,1000+(101)*3,entry(101));
     require(!limited.can_append(),"metadata budget not enforced");
-    reject([&]{ limited.append(scratch,entry(102)); });
-    DeferredAppend numeric(tmp.path,width,3*36);
-    numeric.append(scratch,entry(200));
+    reject([&]{ limited.append(scratch,1000+(102)*3,entry(102)); });
+    DeferredAppend numeric(tmp.path,width,3*bound_metadata_bytes);
+    numeric.append(scratch,1000+(200)*3,entry(200));
     require(!numeric.can_append(),"numeric budget not enforced");
     // Two batches from one initialized store publish concurrently.
     auto f=std::async(std::launch::async,[&]{ return limited.flush("seg-c"); });
@@ -190,7 +192,7 @@ void flush_audit() {
     const auto cm=f.get(),dm=g.get();
     require(cm && dm && std::min(cm->generation,dm->generation)==4 &&
             std::max(cm->generation,dm->generation)==5,"concurrent flush generations");
-    const auto final=store.pin((n+3)*stride(spec),(n+3)*36,ResidencyPolicy::Pageable);
+    const auto final=store.pin((n+3)*stride(spec),(n+3)*bound_metadata_bytes,ResidencyPolicy::Pageable);
     require(final.segments().size()==4 && final.manifest().generation==5,
             "concurrent flush lost segment");
     for (size_t i=2;i<4;++i) {
@@ -237,11 +239,11 @@ void manifest_failure_audit() {
     }
     for (size_t i=0;i<8;++i) bytes[bytes.size()-8+i]=static_cast<char>((hash>>(8*i))&255u);
     write(bytes);
-    DeferredAppend pending(tmp.path,stride(spec)+8,36);
+    DeferredAppend pending(tmp.path,stride(spec)+8,bound_metadata_bytes);
     std::vector<float> row(spec.dimension,0.25f);
-    pending.append(row,entry(0));
+    pending.append(row,1000+(0)*3,entry(0));
     reject([&]{ (void)pending.flush("seg-orphan"); });
-    require(pending.size()==1 && pending.staged_metadata_bytes()==36 &&
+    require(pending.size()==1 && pending.staged_metadata_bytes()==bound_metadata_bytes &&
             store.read().generation==UINT64_MAX && store.read().entries.empty() &&
             std::filesystem::is_directory(tmp.path/"seg-orphan"),"failed commit lost pending data");
     // Restore the private fixture and retry under a fresh name.
@@ -250,7 +252,7 @@ void manifest_failure_audit() {
     require(retried && retried->generation==2 && retried->entries.size()==1 &&
             retried->entries[0].name=="seg-retry" && pending.size()==0,
             "retry after manifest failure");
-    const auto pin=store.pin(stride(spec),36,ResidencyPolicy::Pageable);
+    const auto pin=store.pin(stride(spec),bound_metadata_bytes,ResidencyPolicy::Pageable);
     require(pin.segments().size()==1 && same(pin.segments()[0]->offsets()[0],entry(0)),
             "retry published wrong metadata");
 }

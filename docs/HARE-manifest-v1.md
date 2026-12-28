@@ -1,6 +1,6 @@
 # Experimental HARE active manifest v1
 
-A trusted, stable index directory holds one `active.hman`, a permanent `.hare-writer.lock`, and uniquely named immutable [bound bundles](HARE-bound-bundle-v1.md) (`seg-*`). The manifest identifies a numerical generation, not a document ID or a source/visibility transaction. Numerical and metadata formats are unchanged.
+A trusted, stable index directory holds one `active.hman`, a permanent `.hare-writer.lock`, and uniquely named immutable [bound bundles](HARE-bound-bundle-v2.md) (`seg-*`). The manifest identifies a numerical generation, not a document ID or a source/visibility transaction. The numerical snapshot is unchanged; bound metadata v2 preserves original labels. Aggregate metadata payload budgets use 44 bytes/row. The manifest format itself is unchanged.
 
 ## Binary contract
 

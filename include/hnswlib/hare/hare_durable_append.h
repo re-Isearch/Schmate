@@ -8,7 +8,7 @@ namespace hnswlib::hare {
 // excludes other durable queue owners (not ordinary readers/appends).
 // A new_name creates a fresh, never-reused seg-dq-* batch; nullopt resumes
 // the existing pending batch, discovered by its filename.
-// Each append writes a complete encoded record and its OffsetEntry.
+// Each append writes a complete encoded record, original label and OffsetEntry.
 // sync() explicitly fsyncs the queue; flush syncs before publication.
 // No per-row fsync, power-loss transaction or source-store durability.
 class DurableAppend {
@@ -28,7 +28,7 @@ public:
     size_t staged_bytes() const noexcept;
     size_t staged_metadata_bytes() const noexcept;
     bool can_append() const noexcept;
-    void append(std::span<const float> row,const OffsetEntry& offset);
+    void append(std::span<const float> row,size_t label,const OffsetEntry& offset);
     void sync();
 
     // Caller flushes the existing source store first. Replay encoded
