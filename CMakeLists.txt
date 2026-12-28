@@ -287,7 +287,7 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
         set_target_properties(hare_snapshot_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
         add_test(NAME hare_snapshot COMMAND hare_snapshot_test)
         # Reuse Schmate's OffsetEntry, with no model or IB linkage.
-        add_library(hare_bound_segment STATIC src/hare_bound_segment.cpp)
+        add_library(hare_bound_segment STATIC src/hare_bound_segment.cpp src/hare_bound_bundle.cpp)
         target_link_libraries(hare_bound_segment PUBLIC hare_memory_index)
         target_compile_options(hare_bound_segment PRIVATE
                                -O3 -fno-fast-math -ffp-contract=off -fno-lto)

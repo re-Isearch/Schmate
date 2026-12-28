@@ -4,6 +4,8 @@
 #include <array>
 #include <bit>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -199,6 +201,128 @@ struct TempDir {
         std::filesystem::remove_all(path,ec);
     }
 };
+void write_file(const std::filesystem::path& path,const std::string& bytes) {
+    std::ofstream out(path,std::ios::binary|std::ios::trunc);
+    out.write(bytes.data(),static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    require(bool(out),"bundle test file write failed");
+}
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream in(path,std::ios::binary);
+    std::ostringstream out;
+    out<<in.rdbuf();
+    require(bool(in) && bool(out),"bundle test file read failed");
+    return out.str();
+}
+template<class F> void reject_bundle(F fn) {
+    try { fn(); }
+    catch (const std::invalid_argument&) { return; }
+    catch (const std::length_error&) { return; }
+    catch (const std::runtime_error&) { return; }
+    throw std::runtime_error("invalid bundle accepted");
+}
+void bundle_persistence() {
+    const TempDir tmp;
+    const IndexSpec spec{32,6,42};
+    constexpr size_t n=17;
+    std::vector<float> rows(n*spec.dimension,0.25f), q(spec.dimension,0.5f);
+    auto index=std::make_shared<const MemoryIndex>(spec,rows);
+    auto metadata=entries(n);
+    // The storage layer preserves every field, including signed coordinates
+    // and zero values; source-coordinate semantics belong to the caller.
+    metadata[0]={std::numeric_limits<int64_t>::min(),-1,
+                 std::numeric_limits<int64_t>::max(),0,UINT32_MAX,UINT32_MAX};
+    metadata[1]={};
+    BoundSegment first(index,metadata);
+    const auto path=tmp.path/"first", other=tmp.path/"other";
+    const size_t budget=index->payload_bytes(), meta_budget=36*n;
+    first.publish_bundle(path,ValidationPolicy::Full);
+    require(std::filesystem::file_size(path/"offsets.hoff")==56+meta_budget,
+            "bundle metadata size");
+    const auto original_meta=read_file(path/"offsets.hoff");
+    const auto original_vec=read_file(path/"vectors.hare");
+    require(original_meta.substr(0,8)=="HAREOFF1","bundle metadata magic");
+    require(static_cast<unsigned char>(original_meta[48+7])==0x80 &&
+            static_cast<unsigned char>(original_meta[48+8])==0xff &&
+            static_cast<unsigned char>(original_meta[48+23])==0x7f,
+            "bundle signed little-endian encoding");
+    reject([&]{ first.publish_bundle(path); });
+    reject_bundle([&]{ first.publish_bundle(tmp.path/"missing"/"child"); });
+    require(read_file(path/"offsets.hoff")==original_meta &&
+            read_file(path/"vectors.hare")==original_vec,"existing bundle changed");
+    const auto old=BoundSegment::map_bundle(path,budget,meta_budget,
+                                           ResidencyPolicy::Pageable,ValidationPolicy::Full);
+    require(old.index().is_mapped() && snapshot(old.index())==snapshot(*index),
+            "bundle numerical round trip");
+    for (size_t i=0;i<n;++i)
+        require(same(old.offsets()[i],metadata[i]),"bundle metadata round trip");
+    const BoundSegment* list[]{&old};
+    const auto hits=BoundSegment::search_segments(list,q,{3,17});
+    for (const auto& hit : hits)
+        require(same(hit.offset,metadata[hit.hit.row]),"bundle hit association");
+    reject_bundle([&]{ (void)BoundSegment::map_bundle(path,budget-1,meta_budget,
+                                                      ResidencyPolicy::Pageable); });
+    reject_bundle([&]{ (void)BoundSegment::map_bundle(path,budget,meta_budget-1,
+                                                      ResidencyPolicy::Pageable); });
+    std::fill(rows.begin(),rows.end(),-0.25f);
+    auto newer=std::make_shared<const MemoryIndex>(spec,rows);
+    BoundSegment second(newer,entries(n));
+    second.publish_bundle(other);
+    require(read_file(other/"vectors.hare")!=original_vec,"distinct vector fixture");
+
+    // Corruption/mismatched companions are tested in a separate mutable
+    // fixture directory, never by editing a published/mapped source inode.
+    const auto bad=tmp.path/"bad";
+    std::filesystem::create_directory(bad);
+    write_file(bad/"vectors.hare",original_vec);
+    auto check_bad=[&](const std::string& bytes) {
+        write_file(bad/"offsets.hoff",bytes);
+        reject_bundle([&]{ (void)BoundSegment::map_bundle(bad,budget,meta_budget,
+                                                          ResidencyPolicy::Pageable); });
+    };
+    check_bad(read_file(other/"offsets.hoff")); // same row count, wrong vectors
+    check_bad(original_meta.substr(0,original_meta.size()-1));
+    check_bad(original_meta+"X");
+    { auto corrupt=original_meta; corrupt[48]^=1; check_bad(corrupt); }
+    { auto corrupt=original_meta; corrupt[36]=1; check_bad(corrupt); }
+    { auto corrupt=original_meta; corrupt.back()^=1; check_bad(corrupt); }
+    write_file(bad/"offsets.hoff",original_meta);
+    {
+        auto corrupt=original_vec;
+        corrupt.back()^=1;
+        write_file(bad/"vectors.hare",corrupt);
+        reject_bundle([&]{ (void)BoundSegment::map_bundle(bad,budget,meta_budget,
+                                                          ResidencyPolicy::Pageable); });
+    }
+    // A structural numerical open can miss a residual byte error. Full
+    // open and republishing such a mapped source must refuse it.
+    {
+        auto corrupt=original_vec;
+        corrupt[corrupt.size()-9]^=1;
+        write_file(bad/"vectors.hare",corrupt);
+        auto unchecked=BoundSegment::map_bundle(bad,budget,meta_budget,ResidencyPolicy::Pageable);
+        reject_bundle([&]{ (void)BoundSegment::map_bundle(bad,budget,meta_budget,
+                                    ResidencyPolicy::Pageable,ValidationPolicy::Full); });
+        reject_bundle([&]{ unchecked.publish_bundle(tmp.path/"corrupt-output"); });
+        require(!std::filesystem::exists(tmp.path/"corrupt-output"),"corrupt bundle published");
+    }
+    // Retired generation files may be unlinked after readers are pinned.
+    std::filesystem::remove_all(path);
+    require(snapshot(old.index())==original_vec,"retired bundle numerical lifetime");
+    for (size_t i=0;i<n;++i)
+        require(same(old.offsets()[i],metadata[i]),"retired bundle metadata lifetime");
+    const auto empty_index=std::make_shared<const MemoryIndex>(spec,std::span<const float>{});
+    BoundSegment empty(empty_index,{});
+    const auto empty_path=tmp.path/"empty";
+    empty.publish_bundle(empty_path);
+    const auto reopened=BoundSegment::map_bundle(empty_path,0,0,ResidencyPolicy::Pageable,
+                                                 ValidationPolicy::Full);
+    require(reopened.size()==0 && reopened.index().is_mapped(),"empty bundle");
+    for (const auto& file : std::filesystem::directory_iterator(tmp.path))
+        require(file.path().filename().string().rfind(".hare-bundle-",0)!=0,
+                "abandoned bundle stage");
+    std::cout << "HARE bound bundle: atomic new-directory publication, binding, budgets, corruption and retired-reader lifetime passed\n";
+}
 void mapped_binding() {
     const TempDir tmp;
     const auto path=tmp.path/"rows.hare";
@@ -242,6 +366,7 @@ int main() {
         lifetime_and_invalid();
 #if defined(__unix__) || defined(__APPLE__)
         mapped_binding();
+        bundle_persistence();
 #endif
         std::cout << "HARE bound segments: " << count
                   << " search/merge metadata comparisons; ownership, wide SIDs, duplicate chunks, masks and mapped lifetime passed\n";

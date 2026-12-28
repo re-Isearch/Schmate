@@ -31,6 +31,24 @@ public:
     size_t size() const noexcept { return offsets_.size(); }
     std::span<const OffsetEntry> offsets() const noexcept { return offsets_; }
 
+    // Immutable POSIX bundle: existing v2 numerical snapshot plus
+    // explicit little-endian OffsetEntry records and a binding checksum.
+    // Publish a NEW, non-reused directory name in a trusted stable parent.
+    // Existing destinations are rejected; concurrent generation selection
+    // and source-store synchronization are separate. No directory fsync.
+    void publish_bundle(const std::filesystem::path& directory,
+                        ValidationPolicy validation = ValidationPolicy::Structural) const;
+
+    // Keep the published directory and its files immutable and stable
+    // while opening. Numerical rows are mmap-backed; metadata is copied
+    // and always checksum-verified. Both payload budgets exclude headers,
+    // allocator overhead, and input residency. Metadata is 36 bytes/row.
+    // The usual numerical Structural/Full and residency policies apply.
+    static BoundSegment map_bundle(const std::filesystem::path& directory,
+                                   size_t max_payload_bytes,size_t max_metadata_bytes,
+                                   ResidencyPolicy residency = ResidencyPolicy::LockCoarse,
+                                   ValidationPolicy validation = ValidationPolicy::Structural);
+
     // Same compatibility, lifetime, visibility and ordering as MemoryIndex.
     // Hits retain physical locators as well as a copy of the metadata.
     static std::vector<BoundSearchHit> search_segments(

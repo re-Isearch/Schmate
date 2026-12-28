@@ -89,6 +89,9 @@ public:
                                     ResidencyPolicy residency = ResidencyPolicy::LockCoarse,
                                     ValidationPolicy validation = ValidationPolicy::Structural);
     bool is_mapped() const noexcept;
+    // Stored v2 trailer of this exact mapped inode, not a computed or
+    // verified checksum. Throws for an owning index. For companion binding.
+    uint64_t mapped_snapshot_checksum() const;
     // Logical prefix successfully passed to mlock; OS rounds to pages.
     size_t locked_prefix_bytes() const noexcept;
 

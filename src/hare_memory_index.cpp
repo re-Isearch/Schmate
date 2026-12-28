@@ -520,6 +520,12 @@ MemoryIndex MemoryIndex::merge_segments(
                                               std::move(residuals)));
 }
 
+uint64_t MemoryIndex::mapped_snapshot_checksum() const {
+    if (!impl_->mapping) throw std::logic_error("HARE checksum requires a mapped snapshot");
+    const auto& mapping=*impl_->mapping;
+    return get_le(mapping.data()+mapping.size()-trailer_size,trailer_size);
+}
+
 void MemoryIndex::save_snapshot(std::ostream& out) const {
     supported_host();
     const auto& d=*impl_;
