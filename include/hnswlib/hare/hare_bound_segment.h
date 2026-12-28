@@ -1,0 +1,53 @@
+#pragma once
+// Internal Phase II adapter: bind immutable encoded rows to the existing
+// Schmate OffsetEntry. No source text, model, HIX/OBN I/O or IB linkage.
+#include "hare_memory_index.h"
+#include "OffsetFile.hpp"
+
+namespace hnswlib::hare {
+
+struct BoundSearchHit {
+    SegmentSearchHit hit; // physical locator and approximate squared L2
+    OffsetEntry offset;   // value copy; valid independently of segment lifetime
+};
+
+// The numerical index and the copied offset array have the same row order.
+// Caller establishes the association and validates source coordinates.
+// SIDs, spans, tokens and byte offsets retain their existing semantics;
+// duplicate SIDs and duplicate SID/span pairs are intentional (chunking).
+// No ID assignment, metadata reinterpretation, or source-store writes.
+class BoundSegment {
+    const std::shared_ptr<const MemoryIndex> index_;
+    const std::vector<OffsetEntry> offsets_;
+public:
+    // Requires a non-null owning/mapped index and exactly one entry per row.
+    // The metadata is copied, or transferred if given an rvalue vector.
+    BoundSegment(std::shared_ptr<const MemoryIndex> index,
+                 std::vector<OffsetEntry> offsets);
+    BoundSegment(const BoundSegment&) = delete;
+    BoundSegment& operator=(const BoundSegment&) = delete;
+
+    const MemoryIndex& index() const noexcept { return *index_; }
+    size_t size() const noexcept { return offsets_.size(); }
+    std::span<const OffsetEntry> offsets() const noexcept { return offsets_; }
+
+    // Same compatibility, lifetime, visibility and ordering as MemoryIndex.
+    // Hits retain physical locators as well as a copy of the metadata.
+    static std::vector<BoundSearchHit> search_segments(
+        std::span<const BoundSegment* const> segments,
+        std::span<const float> query, SearchOptions options,
+        std::span<const VisibilityMask> visibility = {});
+
+    // Keep eligible encoded rows AND their associated offsets in the same
+    // order, with all six OffsetEntry fields unchanged. Caller must ensure
+    // a common source coordinate space (or relocate file offsets beforehand
+    // through the existing sentence-store layer). Never combine unrelated
+    // standalone file offsets as though they belonged to one source file.
+    // Budget limits encoded payload only; metadata and input residency extra.
+    // No persistent format, source-store transaction, or generation publication.
+    static BoundSegment merge_segments(
+        std::span<const BoundSegment* const> segments,size_t max_payload_bytes,
+        std::span<const VisibilityMask> visibility = {});
+};
+
+} // namespace hnswlib::hare

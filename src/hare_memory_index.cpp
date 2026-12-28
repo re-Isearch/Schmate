@@ -3,6 +3,7 @@
 #error HARE memory index requires precise arithmetic
 #endif
 #include "hnswlib/hare/hare_memory_index.h"
+#include "hnswlib/hare/hare_visibility.h"
 #include "hnswlib/hnswlib.h"
 #include "hnswlib/space_rabitq_dense.h"
 #include <algorithm>
@@ -175,29 +176,15 @@ size_t product(size_t a,size_t b) {
 
 struct SegmentShape { IndexSpec spec; size_t total, largest, eligible; };
 
-VisibilityMask mask_at(std::span<const VisibilityMask> masks,size_t segment) {
-    return masks.empty()?VisibilityMask{}:masks[segment];
-}
-bool row_eligible(VisibilityMask mask,size_t row) noexcept {
-    return mask.empty() || ((mask[row/64]>>(row%64))&uint64_t{1});
-}
-size_t checked_eligible(VisibilityMask mask,size_t n) {
-    if (mask.empty()) return n;
-    if (mask.size()!=n/64+size_t(n%64!=0))
-        throw std::invalid_argument("HARE visibility mask length mismatch");
-    if (n%64 && (mask.back()>>(n%64)))
-        throw std::invalid_argument("HARE visibility mask has nonzero padding bits");
-    size_t count=0;
-    for (uint64_t word : mask) count+=std::popcount(word);
-    return count;
-}
+using detail::mask_at;
+using detail::row_eligible;
+using detail::checked_eligible;
 
 SegmentShape checked_segments(std::span<const MemoryIndex* const> segments,
                               std::span<const VisibilityMask> visibility) {
     if (segments.empty() || !segments.front())
         throw std::invalid_argument("HARE operation requires at least one non-null segment");
-    if (!visibility.empty() && visibility.size()!=segments.size())
-        throw std::invalid_argument("HARE visibility list length mismatch");
+    detail::check_visibility_list(visibility,segments.size());
     SegmentShape shape{segments.front()->spec(),0,0,0};
     for (size_t si=0;si<segments.size();++si) {
         const auto* segment=segments[si];
@@ -525,19 +512,9 @@ MemoryIndex MemoryIndex::merge_segments(
             copy_t16_signs(view,coarse.signs_,first,count,start,n);
             start+=count;
         };
-        // Preserve the bulk-copy path for unfiltered sources. For filtered
-        // ones, copy contiguous eligible runs, not individual records.
-        if (mask.empty()) {
-            copy_run(0,view.size());
-            continue;
-        }
-        size_t row=0;
-        while (row<view.size()) {
-            if (!row_eligible(mask,row)) { ++row; continue; }
-            const size_t first=row++;
-            while (row<view.size() && row_eligible(mask,row)) ++row;
-            copy_run(first,row-first);
-        }
+        // Metadata compaction shares this traversal, including the
+        // unfiltered bulk-copy case and contiguous eligible runs.
+        detail::for_each_eligible_run(mask,view.size(),copy_run);
     }
     return MemoryIndex(std::make_unique<Impl>(shape.spec,std::move(coarse),
                                               std::move(residuals)));

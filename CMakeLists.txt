@@ -286,6 +286,18 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                                -O3 -fno-fast-math -ffp-contract=off -fno-lto)
         set_target_properties(hare_snapshot_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
         add_test(NAME hare_snapshot COMMAND hare_snapshot_test)
+        # Reuse Schmate's OffsetEntry, with no model or IB linkage.
+        add_library(hare_bound_segment STATIC src/hare_bound_segment.cpp)
+        target_link_libraries(hare_bound_segment PUBLIC hare_memory_index)
+        target_compile_options(hare_bound_segment PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_bound_segment PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_executable(hare_bound_segment_test tests/hare_bound_segment.cpp)
+        target_link_libraries(hare_bound_segment_test PRIVATE hare_bound_segment Threads::Threads)
+        target_compile_options(hare_bound_segment_test PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_bound_segment_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_test(NAME hare_bound_segment COMMAND hare_bound_segment_test)
         if(UNIX)
             add_executable(hare_check tools/hare_check.cpp)
             target_link_libraries(hare_check PRIVATE hare_memory_index)
