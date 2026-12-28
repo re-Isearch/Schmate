@@ -1,0 +1,85 @@
+#pragma once
+// Experimental POSIX active segment list. No source or visibility transaction.
+#include "hare_bound_segment.h"
+#include <optional>
+#include <string>
+
+namespace hnswlib::hare {
+
+struct ManifestEntry {
+    std::string name; // unique, immutable bundle directory basename
+    size_t rows;
+    uint64_t numerical_checksum;
+    uint64_t metadata_checksum;
+    bool operator==(const ManifestEntry&) const = default;
+};
+
+struct SegmentManifest {
+    IndexSpec spec;
+    uint64_t generation;
+    std::vector<ManifestEntry> entries;
+};
+
+// A pin owns all mappings and copied metadata selected by ONE manifest.
+// Physical segment positions refer to this pin only. Empty list is valid;
+// callers handle an empty generation without invoking segmented search.
+class PinnedGeneration {
+    const SegmentManifest manifest_;
+    const std::vector<std::unique_ptr<const BoundSegment>> owners_;
+    std::vector<const BoundSegment*> segments_;
+    friend class ManifestStore;
+    PinnedGeneration(SegmentManifest manifest,
+                     std::vector<std::unique_ptr<const BoundSegment>> owners);
+public:
+    PinnedGeneration(const PinnedGeneration&) = delete;
+    PinnedGeneration& operator=(const PinnedGeneration&) = delete;
+    const SegmentManifest& manifest() const noexcept { return manifest_; }
+    std::span<const BoundSegment* const> segments() const noexcept { return segments_; }
+};
+
+// One trusted, stable directory per numerical index. All cooperating
+// writers use the same permanent .hare-writer.lock inode; never unlink it.
+// Bundle names must be globally unique within this root, never recycled or
+// reintroduced after retirement. No garbage collection: keep retired
+// bundles until no reader can still be opening their old manifest.
+// The caller establishes common model, preprocessing and source provenance.
+class ManifestStore {
+    const std::filesystem::path root_;
+public:
+    explicit ManifestStore(const std::filesystem::path& root);
+    // Explicit creation of an empty generation (number 1). Existing or
+    // malformed manifests are not treated as an empty index.
+    SegmentManifest initialize(IndexSpec spec) const;
+    // Lock-free read of a single immutable manifest inode.
+    SegmentManifest read() const;
+
+    // Admit the already published bundle outside the writer lock, then
+    // reread the current manifest under flock and append its descriptor.
+    // Budget limits admission of this new bundle, not the whole index.
+    // No implicit retry of a logically repeated append after retirement.
+    SegmentManifest append(const std::string& name,size_t max_payload_bytes,
+                           size_t max_metadata_bytes) const;
+
+    // Publish an unfiltered consolidation of the first prefix_count
+    // entries of base, previously read from THIS store. Caller built and
+    // published the replacement outside the lock. Its row count must
+    // equal the consumed prefix's row count.
+    // Under flock, replace exactly the unchanged prefix and preserve the
+    // CURRENT suffix (including appends made during consolidation).
+    // Return nullopt on a stale prefix, with no manifest update.
+    // Caller must ensure the replacement is the actual ordered merge.
+    // Filtered consolidation requires additional visibility coordination.
+    std::optional<SegmentManifest> replace_prefix(
+        const SegmentManifest& base,size_t prefix_count,const std::string& name,
+        size_t max_payload_bytes,size_t max_metadata_bytes) const;
+
+    // Read one manifest then admit every bundle without a writer lock.
+    // Verify row count, codec and both stored companion identities.
+    // Budgets are aggregate encoded and serialized metadata payload bytes.
+    // No directory removal/reuse while this operation can open old names.
+    PinnedGeneration pin(size_t max_payload_bytes,size_t max_metadata_bytes,
+                         ResidencyPolicy residency=ResidencyPolicy::LockCoarse,
+                         ValidationPolicy validation=ValidationPolicy::Structural) const;
+};
+
+} // namespace hnswlib::hare

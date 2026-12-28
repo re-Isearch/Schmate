@@ -299,6 +299,18 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
         set_target_properties(hare_bound_segment_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
         add_test(NAME hare_bound_segment COMMAND hare_bound_segment_test)
         if(UNIX)
+            add_library(hare_manifest STATIC src/hare_manifest.cpp)
+            target_link_libraries(hare_manifest PUBLIC hare_bound_segment)
+            target_compile_options(hare_manifest PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_manifest PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_executable(hare_manifest_test tests/hare_manifest.cpp)
+            target_link_libraries(hare_manifest_test PRIVATE hare_manifest Threads::Threads)
+            target_compile_options(hare_manifest_test PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_manifest_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_test(NAME hare_manifest COMMAND hare_manifest_test)
+            set_tests_properties(hare_manifest PROPERTIES TIMEOUT 60)
             add_executable(hare_check tools/hare_check.cpp)
             target_link_libraries(hare_check PRIVATE hare_memory_index)
             target_compile_options(hare_check PRIVATE

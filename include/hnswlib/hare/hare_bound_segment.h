@@ -3,6 +3,7 @@
 // Schmate OffsetEntry. No source text, model, HIX/OBN I/O or IB linkage.
 #include "hare_memory_index.h"
 #include "OffsetFile.hpp"
+#include <optional>
 
 namespace hnswlib::hare {
 
@@ -19,6 +20,10 @@ struct BoundSearchHit {
 class BoundSegment {
     const std::shared_ptr<const MemoryIndex> index_;
     const std::vector<OffsetEntry> offsets_;
+    const std::optional<uint64_t> metadata_checksum_;
+    BoundSegment(std::shared_ptr<const MemoryIndex> index,
+                 std::vector<OffsetEntry> offsets,
+                 std::optional<uint64_t> metadata_checksum);
 public:
     // Requires a non-null owning/mapped index and exactly one entry per row.
     // The metadata is copied, or transferred if given an rvalue vector.
@@ -30,6 +35,11 @@ public:
     const MemoryIndex& index() const noexcept { return *index_; }
     size_t size() const noexcept { return offsets_.size(); }
     std::span<const OffsetEntry> offsets() const noexcept { return offsets_; }
+    // Present only after successful map_bundle; verified against the
+    // actual metadata bytes read for this immutable binding.
+    std::optional<uint64_t> mapped_metadata_checksum() const noexcept {
+        return metadata_checksum_;
+    }
 
     // Immutable POSIX bundle: existing v2 numerical snapshot plus
     // explicit little-endian OffsetEntry records and a binding checksum.

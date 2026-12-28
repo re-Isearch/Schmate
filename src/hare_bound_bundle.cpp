@@ -89,8 +89,12 @@ void write_metadata(const std::filesystem::path& path,
     if (!out) throw std::runtime_error("HARE bundle metadata close failed");
 }
 
-std::vector<OffsetEntry> read_metadata(const std::filesystem::path& path,
-                                      const MemoryIndex& index,size_t limit) {
+struct ReadMetadata {
+    std::vector<OffsetEntry> offsets;
+    uint64_t checksum;
+};
+ReadMetadata read_metadata(const std::filesystem::path& path,
+                           const MemoryIndex& index,size_t limit) {
     const size_t bytes=metadata_bytes(index.size(),limit);
     if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path)) ||
         std::filesystem::file_size(path)!=header_size+bytes+trailer_size)
@@ -125,7 +129,7 @@ std::vector<OffsetEntry> read_metadata(const std::filesystem::path& path,
     if (get_le(trailer.data(),trailer.size())!=hash.value ||
         in.peek()!=std::char_traits<char>::eof() || in.bad())
         throw std::invalid_argument("HARE bundle metadata checksum or length mismatch");
-    return result;
+    return {std::move(result),hash.value};
 }
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -183,8 +187,8 @@ BoundSegment BoundSegment::map_bundle(const std::filesystem::path& directory,
         throw std::invalid_argument("HARE bundle missing regular numerical file");
     auto index=std::shared_ptr<const MemoryIndex>(new MemoryIndex(
         MemoryIndex::map_snapshot(vectors,max_payload_bytes,residency,validation)));
-    auto offsets=read_metadata(directory/"offsets.hoff",*index,max_metadata_bytes);
-    return BoundSegment(std::move(index),std::move(offsets));
+    auto metadata=read_metadata(directory/"offsets.hoff",*index,max_metadata_bytes);
+    return BoundSegment(std::move(index),std::move(metadata.offsets),metadata.checksum);
 }
 
 void BoundSegment::publish_bundle(const std::filesystem::path& directory,

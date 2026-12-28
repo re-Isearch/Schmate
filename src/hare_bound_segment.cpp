@@ -22,7 +22,13 @@ std::vector<const MemoryIndex*> numerical_segments(
 
 BoundSegment::BoundSegment(std::shared_ptr<const MemoryIndex> index,
                            std::vector<OffsetEntry> offsets)
-    : index_(std::move(index)),offsets_(std::move(offsets)) {
+    : BoundSegment(std::move(index),std::move(offsets),std::nullopt) {}
+
+BoundSegment::BoundSegment(std::shared_ptr<const MemoryIndex> index,
+                           std::vector<OffsetEntry> offsets,
+                           std::optional<uint64_t> metadata_checksum)
+    : index_(std::move(index)),offsets_(std::move(offsets)),
+      metadata_checksum_(metadata_checksum) {
     if (!index_ || index_->size()!=offsets_.size())
         throw std::invalid_argument("HARE index/OffsetEntry count mismatch");
 }
