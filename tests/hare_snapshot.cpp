@@ -166,6 +166,68 @@ void merge_boundaries_and_invalid() {
             snapshot(repeated),"merge lost order or repeated rows");
 }
 
+size_t filtered_merge_audit() {
+    constexpr std::array<size_t,7> counts{0,17,63,64,65,1,0};
+    constexpr size_t n=210;
+    std::mt19937 rng(20261230u);
+    size_t comparisons=0;
+    for (size_t d : {size_t(8),size_t(32),size_t(1024),size_t(2048)}) {
+        for (unsigned bits=2;bits<=6;++bits) {
+            const IndexSpec spec{d,bits,20261223u+bits};
+            std::vector<float> rows(n*d), q(d);
+            for (float& x : rows) x=float(int(rng()%2049)-1024)/2048.0f;
+            for (float& x : q) x=float(int(rng()%2049)-1024)/2048.0f;
+            std::vector<std::unique_ptr<MemoryIndex>> owners;
+            std::vector<const MemoryIndex*> list;
+            std::vector<std::string> before;
+            size_t start=0;
+            for (size_t count : counts) {
+                owners.push_back(std::make_unique<MemoryIndex>(
+                    spec,std::span<const float>(rows).subspan(start*d,count*d)));
+                list.push_back(owners.back().get());
+                before.push_back(snapshot(*list.back()));
+                start+=count;
+            }
+            require(start==n,"filtered merge fixture row count");
+            for (unsigned mode=0;mode<6;++mode) {
+                std::vector<std::vector<uint64_t>> words(counts.size());
+                std::vector<VisibilityMask> masks(counts.size());
+                std::vector<float> retained;
+                start=0;
+                for (size_t si=0;si<counts.size();++si) {
+                    const size_t count=counts[si];
+                    const bool unmasked=mode==5 && si%2==0;
+                    if (!unmasked) words[si].resize(count/64+size_t(count%64!=0));
+                    for (size_t row=0;row<count;++row) {
+                        const bool keep=unmasked || mode==0 ||
+                            (mode==2 && row%2==1) ||
+                            (mode==3 && (row%47>=5 && row%47<=39)) ||
+                            ((mode==4 || mode==5) && row+1==count);
+                        if (!keep) continue;
+                        if (!unmasked) words[si][row/64]|=uint64_t{1}<<(row%64);
+                        retained.insert(retained.end(),rows.begin()+(start+row)*d,
+                                        rows.begin()+(start+row+1)*d);
+                    }
+                    masks[si]=words[si];
+                    start+=count;
+                }
+                const MemoryIndex expected(spec,retained);
+                const auto budget=expected.payload_bytes();
+                if (budget)
+                    reject([&]{ (void)MemoryIndex::merge_segments(list,budget-1,masks); });
+                const auto merged=MemoryIndex::merge_segments(list,budget,masks);
+                require(merged.payload_bytes()==budget &&
+                        snapshot(merged)==snapshot(expected),"filtered merge canonical bytes differ");
+                compare(merged.search(q,{5,13}),expected.search(q,{5,13}));
+                for (size_t i=0;i<list.size();++i)
+                    require(snapshot(*list[i])==before[i],"filtered merge changed source");
+                ++comparisons;
+            }
+        }
+    }
+    return comparisons;
+}
+
 size_t audit() {
     size_t searches=0;
     std::mt19937 rng(20261227u);
@@ -462,6 +524,30 @@ void published_snapshots() {
         }
     }
 
+    // Select across an owning/mapped mix and consolidate only eligible
+    // rows. The same mask can be used to compact external offset metadata.
+    const uint64_t old_visible=(uint64_t{1}<<1)|(uint64_t{1}<<16);
+    const uint64_t new_visible=(uint64_t{1}<<0)|(uint64_t{1}<<2)|(uint64_t{1}<<4);
+    const VisibilityMask visible[]{VisibilityMask(&old_visible,1),VisibilityMask(&new_visible,1)};
+    std::vector<float> retained(5*spec.dimension,0.25f);
+    std::fill(retained.begin()+2*spec.dimension,retained.end(),-0.25f);
+    const MemoryIndex expected_visible(spec,retained);
+    const auto visible_merge=MemoryIndex::merge_segments(mixed,expected_visible.payload_bytes(),visible);
+    require(snapshot(visible_merge)==snapshot(expected_visible),"mixed filtered consolidation bytes");
+    const auto visible_hits=MemoryIndex::search_segments(mapped,q,{5,5},visible);
+    std::vector<SearchHit> flat_visible;
+    for (const auto& hit : visible_hits) {
+        require(hit.segment<2 && hit.row<n,"filtered mapped locator");
+        if (hit.segment==0) {
+            require(hit.row==1 || hit.row==16,"hidden old row");
+            flat_visible.push_back({hit.row==1?size_t(0):size_t(1),hit.distance});
+        } else {
+            require(hit.row==0 || hit.row==2 || hit.row==4,"hidden new row");
+            flat_visible.push_back({2+hit.row/2,hit.distance});
+        }
+    }
+    compare(flat_visible,expected_visible.search(q,{5,5}));
+
     // Consolidate both old and current mapped inodes, also with mixed
     // backing. Publish the new segment without changing either source.
     const auto combined_budget=combined.payload_bytes();
@@ -547,6 +633,20 @@ void mapped_invalid_and_lifetime() {
         const MemoryIndex* mixed[]{&original,&mapped};
         reject([&]{ (void)MemoryIndex::search_segments(mixed,q,{3,2*n}); });
         reject([&]{ (void)MemoryIndex::merge_segments(mixed,2*limit); });
+        // The corrupted residual is row zero. A structural search must
+        // not touch it when hidden, even when C covers every live row.
+        // Consolidation still fully validates ALL source data.
+        const uint64_t word=((uint64_t{1}<<n)-1)&~uint64_t{1};
+        const VisibilityMask masks[]{VisibilityMask(&word,1)};
+        const MemoryIndex* clean[]{&original};
+        const MemoryIndex* damaged[]{&mapped};
+        const auto a=MemoryIndex::search_segments(clean,q,{3,n},masks);
+        const auto b=MemoryIndex::search_segments(damaged,q,{3,n},masks);
+        require(a.size()==3 && b.size()==a.size(),"filtered mapped hit count");
+        for (size_t i=0;i<a.size();++i)
+            require(b[i].row==a[i].row && b[i].row!=0 &&
+                    b[i].distance==a[i].distance,"hidden residual accessed");
+        reject([&]{ (void)MemoryIndex::merge_segments(damaged,limit,masks); });
         reject([&]{ (void)MemoryIndex::map_snapshot(path,limit,ResidencyPolicy::Pageable,
                                                      ValidationPolicy::Full); });
     }
@@ -600,6 +700,9 @@ int main() {
         merge_boundaries_and_invalid();
         std::cout << "HARE encoded merge: " << merged
                   << " canonical byte comparisons; all 66 split points, budget, order, ownership and compatibility passed\n";
+        const auto filtered=filtered_merge_audit();
+        std::cout << "HARE filtered merge: " << filtered
+                  << " canonical byte comparisons; live-row budgets and source preservation passed\n";
 #if defined(__unix__) || defined(__APPLE__)
         const auto mapped=mapped_audit();
         mapped_invalid_and_lifetime();

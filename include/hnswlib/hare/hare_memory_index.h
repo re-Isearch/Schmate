@@ -20,6 +20,12 @@ struct IndexSpec {
 enum class ResidencyPolicy { LockCoarse, LockAll, Pageable };
 enum class ValidationPolicy { Structural, Full };
 
+// Optional caller-owned, immutable row eligibility bitmap. Bit r%64 in
+// word r/64 corresponds to physical row r (1 = eligible). Empty means all
+// rows eligible. Otherwise require ceil(segment.size()/64) words, with
+// unused high bits zero. This is an in-memory interface, not a file format.
+using VisibilityMask = std::span<const uint64_t>;
+
 struct SearchOptions {
     size_t k;
     size_t candidates;
@@ -98,24 +104,33 @@ public:
     // the caller must also establish common model/preprocessing provenance.
     // The caller owns the list and keeps all segments alive for the call.
     // List positions are physical locators, not SIDs or stable generation IDs.
-    // Return min(k,total rows) hits ordered by (distance,segment,row).
-    // Scratch: one largest-segment score array and min(C,total rows)
+    // An empty visibility list means all rows eligible. Otherwise supply
+    // exactly one VisibilityMask per segment, from the same immutable
+    // visibility generation. The caller keeps all masks alive and unchanged.
+    // Ineligible rows never enter the candidate heap or residual refinement.
+    // Return min(k,eligible rows) hits ordered by (distance,segment,row).
+    // Scratch: one largest-segment score array and min(C,eligible rows)
     // ranked records. Relaxed coarse arithmetic may differ with T16 tails;
     // fixed segmentation is deterministic, not necessarily merge-invariant.
     static std::vector<SegmentSearchHit> search_segments(
         std::span<const MemoryIndex* const> segments,
-        std::span<const float> query, SearchOptions options);
+        std::span<const float> query, SearchOptions options,
+        std::span<const VisibilityMask> visibility = {});
 
     // Out-of-place encoded consolidation, in segment-list/row order.
     // Same compatibility and caller provenance/lifetime contract as search.
-    // The returned owning index contains every input row, including duplicates.
+    // The owning result contains every eligible input row, including
+    // duplicates, in original segment/row order. Apply the same selection to
+    // external metadata. Omitting visibility preserves every input row.
     // No original FP32 embeddings, inference, re-quantization or source edits.
     // Mapped sources receive full checksum and factor validation; all source
     // factors are checked before copying. The output payload must fit the
-    // explicit budget (not a total RSS budget). No publication/metadata or
-    // tombstone handling is implied. Old readers remain valid.
+    // explicit budget (not a total RSS budget). The caller establishes the
+    // visibility/metadata generation and coordinates publication; neither is
+    // persisted by this primitive. Old readers remain valid.
     static MemoryIndex merge_segments(
-        std::span<const MemoryIndex* const> segments, size_t max_payload_bytes);
+        std::span<const MemoryIndex* const> segments, size_t max_payload_bytes,
+        std::span<const VisibilityMask> visibility = {});
 };
 
 } // namespace hnswlib::hare

@@ -173,13 +173,34 @@ size_t product(size_t a,size_t b) {
     return a*b;
 }
 
-struct SegmentShape { IndexSpec spec; size_t total, largest; };
+struct SegmentShape { IndexSpec spec; size_t total, largest, eligible; };
 
-SegmentShape checked_segments(std::span<const MemoryIndex* const> segments) {
+VisibilityMask mask_at(std::span<const VisibilityMask> masks,size_t segment) {
+    return masks.empty()?VisibilityMask{}:masks[segment];
+}
+bool row_eligible(VisibilityMask mask,size_t row) noexcept {
+    return mask.empty() || ((mask[row/64]>>(row%64))&uint64_t{1});
+}
+size_t checked_eligible(VisibilityMask mask,size_t n) {
+    if (mask.empty()) return n;
+    if (mask.size()!=n/64+size_t(n%64!=0))
+        throw std::invalid_argument("HARE visibility mask length mismatch");
+    if (n%64 && (mask.back()>>(n%64)))
+        throw std::invalid_argument("HARE visibility mask has nonzero padding bits");
+    size_t count=0;
+    for (uint64_t word : mask) count+=std::popcount(word);
+    return count;
+}
+
+SegmentShape checked_segments(std::span<const MemoryIndex* const> segments,
+                              std::span<const VisibilityMask> visibility) {
     if (segments.empty() || !segments.front())
         throw std::invalid_argument("HARE operation requires at least one non-null segment");
-    SegmentShape shape{segments.front()->spec(),0,0};
-    for (const auto* segment : segments) {
+    if (!visibility.empty() && visibility.size()!=segments.size())
+        throw std::invalid_argument("HARE visibility list length mismatch");
+    SegmentShape shape{segments.front()->spec(),0,0,0};
+    for (size_t si=0;si<segments.size();++si) {
+        const auto* segment=segments[si];
         if (!segment)
             throw std::invalid_argument("null HARE segment");
         const auto spec=segment->spec();
@@ -191,6 +212,7 @@ SegmentShape checked_segments(std::span<const MemoryIndex* const> segments) {
         if (n>std::numeric_limits<size_t>::max()-shape.total)
             throw std::length_error("HARE total segment rows overflow");
         shape.total+=n;
+        shape.eligible+=checked_eligible(mask_at(visibility,si),n);
         shape.largest=std::max(shape.largest,n);
     }
     return shape;
@@ -414,21 +436,22 @@ void check_checksum(const ReadOnlyMapping& mapping) {
         throw std::invalid_argument("HARE snapshot checksum mismatch");
 }
 
-// Concatenate the logical signs directly into the final T16 destination.
+// Copy a contiguous run of logical signs directly into the T16 destination.
 // The two full-block regions can have different lane alignments; the two
 // short tails remain unpadded and vector-major. No row-major corpus buffer.
 void copy_t16_signs(CoarseView source,std::span<uint8_t> target,
-                    size_t start,size_t total) {
+                    size_t first,size_t length,size_t start,size_t total) {
     constexpr size_t block=16;
     const size_t bytes=source.dimension/8, n=source.size();
     const size_t src_full=n/block*block, dst_full=total/block*block;
-    size_t row=0;
-    while (row<n) {
-        const size_t dst=start+row;
+    const size_t end=first+length;
+    size_t row=first;
+    while (row<end) {
+        const size_t dst=start+(row-first);
         const bool sb=row<src_full, db=dst<dst_full;
         // Common aligned case: copy complete packed blocks in bulk.
-        if (sb && db && row%block==0 && dst%block==0) {
-            const size_t count=std::min(src_full-row,dst_full-dst);
+        if (sb && db && row%block==0 && dst%block==0 && end-row>=block) {
+            const size_t count=std::min({src_full-row,dst_full-dst,end-row})/block*block;
             std::memcpy(target.data()+dst*bytes,
                         source.signs.data()+row*bytes,count*bytes);
             row+=count;
@@ -436,7 +459,7 @@ void copy_t16_signs(CoarseView source,std::span<uint8_t> target,
             // Shifted full blocks: each group contains a contiguous lane
             // run, limited by whichever source/destination block ends first.
             const size_t sl=row%block, dl=dst%block;
-            const size_t count=std::min(block-sl,block-dl);
+            const size_t count=std::min({block-sl,block-dl,end-row});
             const auto* src=source.signs.data()+(row-sl)*bytes+sl;
             auto* out=target.data()+(dst-dl)*bytes+dl;
             for (size_t g=0;g<bytes;++g)
@@ -445,7 +468,7 @@ void copy_t16_signs(CoarseView source,std::span<uint8_t> target,
         } else if (!sb && !db) {
             // Both are vector-major tails; all remaining rows are contiguous.
             std::memcpy(target.data()+dst*bytes,
-                        source.signs.data()+row*bytes,(n-row)*bytes);
+                        source.signs.data()+row*bytes,(end-row)*bytes);
             break;
         } else {
             // One tail and one packed block: copy a logical row's signs
@@ -464,9 +487,10 @@ void copy_t16_signs(CoarseView source,std::span<uint8_t> target,
 } // namespace
 
 MemoryIndex MemoryIndex::merge_segments(
-    std::span<const MemoryIndex* const> segments,size_t max_payload_bytes) {
-    const auto shape=checked_segments(segments);
-    const size_t n=shape.total, bytes=shape.spec.dimension/8;
+    std::span<const MemoryIndex* const> segments,size_t max_payload_bytes,
+    std::span<const VisibilityMask> visibility) {
+    const auto shape=checked_segments(segments,visibility);
+    const size_t n=shape.eligible, bytes=shape.spec.dimension/8;
     const size_t stride=residual_width(shape.spec);
     const size_t payload=product(n,encoded_stride(shape.spec));
     if (payload>max_payload_bytes)
@@ -487,17 +511,33 @@ MemoryIndex MemoryIndex::merge_segments(
     coarse.alphas_.resize(n);
     std::vector<uint8_t> residuals(product(n,stride));
     size_t start=0;
-    for (const auto* segment : segments) {
-        const auto view=segment->impl_->coarse_view();
-        const size_t count=view.size();
-        if (!count) continue;
-        // Copy the original binary32 factors and residual codes exactly.
-        std::memcpy(coarse.norms_.data()+start,view.norms.data(),count*sizeof(float));
-        std::memcpy(coarse.alphas_.data()+start,view.alphas.data(),count*sizeof(float));
-        std::memcpy(residuals.data()+start*stride,
-                    segment->impl_->residual_view().data(),count*stride);
-        copy_t16_signs(view,coarse.signs_,start,n);
-        start+=count;
+    for (size_t si=0;si<segments.size();++si) {
+        const auto& source=*segments[si]->impl_;
+        const auto view=source.coarse_view();
+        const auto mask=mask_at(visibility,si);
+        const auto copy_run=[&](size_t first,size_t count) {
+            if (!count) return;
+            // Copy original binary32 factors and residual codes exactly.
+            std::memcpy(coarse.norms_.data()+start,view.norms.data()+first,count*sizeof(float));
+            std::memcpy(coarse.alphas_.data()+start,view.alphas.data()+first,count*sizeof(float));
+            std::memcpy(residuals.data()+start*stride,
+                        source.residual_view().data()+first*stride,count*stride);
+            copy_t16_signs(view,coarse.signs_,first,count,start,n);
+            start+=count;
+        };
+        // Preserve the bulk-copy path for unfiltered sources. For filtered
+        // ones, copy contiguous eligible runs, not individual records.
+        if (mask.empty()) {
+            copy_run(0,view.size());
+            continue;
+        }
+        size_t row=0;
+        while (row<view.size()) {
+            if (!row_eligible(mask,row)) { ++row; continue; }
+            const size_t first=row++;
+            while (row<view.size() && row_eligible(mask,row)) ++row;
+            copy_run(first,row-first);
+        }
     }
     return MemoryIndex(std::make_unique<Impl>(shape.spec,std::move(coarse),
                                               std::move(residuals)));
@@ -679,16 +719,17 @@ std::vector<SearchHit> MemoryIndex::search(std::span<const float> query,
 
 std::vector<SegmentSearchHit> MemoryIndex::search_segments(
     std::span<const MemoryIndex* const> segments,
-    std::span<const float> query, SearchOptions options) {
-    // Validate the entire segment set before preparing the query or scoring
-    // any rows. An empty segment still has a codec identity.
-    const auto shape=checked_segments(segments);
+    std::span<const float> query, SearchOptions options,
+    std::span<const VisibilityMask> visibility) {
+    // Validate the entire segment set and masks before preparing the query.
+    // An empty segment still has a codec identity.
+    const auto shape=checked_segments(segments,visibility);
     const auto& d=*segments.front()->impl_;
     if (!options.k || options.candidates<options.k || query.size()!=d.spec.dimension)
         throw std::invalid_argument("invalid HARE search shape or candidate budget");
     if (options.policy!=ScorePolicy::Precise && options.policy!=ScorePolicy::Relaxed)
         throw std::invalid_argument("invalid HARE scoring policy");
-    const size_t total=shape.total, largest=shape.largest;
+    const size_t total=shape.eligible, largest=shape.largest;
     for (float v : query)
         if (!std::isfinite(v)) throw std::invalid_argument("nonfinite HARE input query");
     std::vector<uint8_t> encoded(d.query_stride);
@@ -710,12 +751,16 @@ std::vector<SegmentSearchHit> MemoryIndex::search_segments(
     ranked.reserve(c);
     // Keep a single max-heap of the globally best C coarse records. Reuse
     // one score buffer; never retain an O(total rows) selection array.
-    // When C covers the corpus, no coarse heap is needed.
+    // When C covers all eligible rows, no coarse heap is needed.
     for (size_t si=0;si<segments.size();++si) {
         const auto coarse=segments[si]->impl_->coarse_view();
+        const auto mask=mask_at(visibility,si);
         const auto output=std::span<float>(scores).first(coarse.size());
         prepared.score(coarse,output,options.policy);
         for (size_t row=0;row<output.size();++row) {
+            // Keep the scanner's T16 layout and arithmetic unchanged; apply
+            // visibility before either the global budget or residual access.
+            if (!row_eligible(mask,row)) continue;
             const SegmentSearchHit hit{si,row,output[row]};
             if (ranked.size()<c) {
                 ranked.push_back(hit);

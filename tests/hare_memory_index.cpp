@@ -26,7 +26,8 @@ template<class F> void reject(F fn) {
 }
 
 std::vector<Entry> reference(IndexSpec s,std::span<const float> rows,
-                             std::span<const float> q,size_t k,size_t c) {
+                             std::span<const float> q,size_t k,size_t c,
+                             std::span<const uint8_t> eligible={}) {
     hnswlib::SpaceRaBitQDense codec(s.dimension,false,s.residual_bits,true,s.transform_seed);
     const size_t n=rows.size()/s.dimension, stride=codec.get_data_size();
     std::vector<uint8_t> raw(n*stride), encoded(codec.get_query_data_size());
@@ -34,12 +35,13 @@ std::vector<Entry> reference(IndexSpec s,std::span<const float> rows,
     const hare_probe::CoarseLut4U8 lut(encoded.data(),s.dimension);
     std::vector<Entry> expected;
     for (size_t i=0;i<n;++i) {
+        if (!eligible.empty() && !eligible[i]) continue;
         codec.quantize(rows.data()+i*s.dimension,raw.data()+i*stride);
         expected.emplace_back(lut.distance(raw.data()+i*stride),i);
     }
     // Independent full sorts and contiguous full-record refinement.
     std::sort(expected.begin(),expected.end());
-    expected.resize(std::min(c,n));
+    expected.resize(std::min(c,expected.size()));
     for (auto& e : expected)
         e.first=codec.get_dist_func()(encoded.data(),raw.data()+e.second*stride,
                                       codec.get_dist_func_param());
@@ -62,7 +64,8 @@ void compare(const std::vector<SearchHit>& actual,const std::vector<Entry>& expe
 // Precise cases below instead use the scalar row-major oracle above.
 std::vector<Entry> relaxed_reference(IndexSpec s,std::span<const float> rows,
                                      std::span<const float> q,size_t k,size_t c,
-                                     std::span<const size_t> counts) {
+                                     std::span<const size_t> counts,
+                                     std::span<const uint8_t> eligible={}) {
     hnswlib::SpaceRaBitQDense codec(s.dimension,false,s.residual_bits,true,s.transform_seed);
     const size_t n=rows.size()/s.dimension, stride=codec.get_data_size();
     const size_t coarse_stride=codec.coarse_data_size();
@@ -81,12 +84,14 @@ std::vector<Entry> relaxed_reference(IndexSpec s,std::span<const float> rows,
         const CoarseBatch batch(s.dimension,prefixes);
         std::vector<float> scores(count);
         prepared.score(batch,scores,ScorePolicy::Relaxed);
-        for (size_t i=0;i<count;++i) expected.emplace_back(scores[i],begin+i);
+        for (size_t i=0;i<count;++i)
+            if (eligible.empty() || eligible[begin+i])
+                expected.emplace_back(scores[i],begin+i);
         begin+=count;
     }
     require(begin==n,"relaxed oracle partition shape");
     std::sort(expected.begin(),expected.end());
-    expected.resize(std::min(c,n));
+    expected.resize(std::min(c,expected.size()));
     for (auto& e : expected)
         e.first=codec.get_dist_func()(encoded.data(),raw.data()+e.second*stride,
                                       codec.get_dist_func_param());
@@ -168,6 +173,115 @@ size_t segmented_audit() {
         }
     }
     return searches;
+}
+
+size_t visibility_audit() {
+    constexpr std::array<size_t,7> counts{0,17,63,64,65,1,0};
+    constexpr size_t n=210;
+    size_t searches=0;
+    std::mt19937 rng(20261230u);
+    for (size_t dim : {size_t(8),size_t(32),size_t(1024),size_t(2048)}) {
+        for (unsigned bits=2;bits<=6;++bits) {
+            const IndexSpec spec{dim,bits,uint32_t(20261223u+bits)};
+            std::vector<float> rows(n*dim), q(dim), zero(dim,0.0f);
+            for (float& x : rows) x=float(int(rng()%2049)-1024)/2048.0f;
+            for (float& x : q) x=float(int(rng()%2049)-1024)/2048.0f;
+            // Several equal vectors straddling segment and word boundaries.
+            for (size_t row : {size_t(1),size_t(17),size_t(80),size_t(144),size_t(208)})
+                std::copy_n(rows.begin(),dim,rows.begin()+row*dim);
+            std::vector<std::unique_ptr<MemoryIndex>> owners;
+            std::vector<const MemoryIndex*> segments;
+            size_t start=0;
+            for (size_t count : counts) {
+                owners.push_back(std::make_unique<MemoryIndex>(
+                    spec,std::span<const float>(rows).subspan(start*dim,count*dim)));
+                segments.push_back(owners.back().get());
+                start+=count;
+            }
+            require(start==n,"visibility fixture row count");
+            for (unsigned mode=0;mode<6;++mode) {
+                std::vector<std::vector<uint64_t>> words(counts.size());
+                std::vector<VisibilityMask> masks(counts.size());
+                std::vector<uint8_t> eligible(n,0);
+                start=0;
+                for (size_t si=0;si<counts.size();++si) {
+                    const size_t count=counts[si];
+                    const bool unmasked=mode==5 && si%2==0;
+                    if (!unmasked) words[si].resize(count/64+size_t(count%64!=0));
+                    for (size_t r=0;r<count;++r) {
+                        const bool live=unmasked || mode==0 ||
+                            (mode==2 && (start+r)%2==0) ||
+                            (mode==3 && (r%19>=3 && r%19<=16)) ||
+                            ((mode==4 || mode==5) && r+1==count);
+                        eligible[start+r]=live;
+                        if (live && !unmasked)
+                            words[si][r/64]|=uint64_t{1}<<(r%64);
+                    }
+                    masks[si]=words[si];
+                    start+=count;
+                }
+                const auto check=[&](std::span<const float> query,SearchOptions opt,
+                                     bool relaxed_oracle=false) {
+                    const auto expected=relaxed_oracle
+                        ? relaxed_reference(spec,rows,query,opt.k,opt.candidates,counts,eligible)
+                        : reference(spec,rows,query,opt.k,opt.candidates,eligible);
+                    compare_segments(MemoryIndex::search_segments(segments,query,opt,masks),
+                                     segments,expected);
+                    ++searches;
+                };
+                check(q,{1,1});
+                check(q,{5,13});
+                check(q,{7,n+1,ScorePolicy::Relaxed});
+                check(q,{5,13,ScorePolicy::Relaxed},true);
+                check(zero,{5,13,ScorePolicy::Relaxed});
+            }
+        }
+    }
+    return searches;
+}
+
+void visibility_invalid_and_concurrent() {
+    const IndexSpec spec{32,6,42};
+    constexpr size_t n=65;
+    std::vector<float> rows(n*spec.dimension,0.25f), q(spec.dimension,0.5f);
+    const MemoryIndex index(spec,rows), empty(spec,{});
+    const MemoryIndex* list[]{&index,&empty};
+    // Equal vectors: without pre-shortlist filtering, C=1 would be consumed
+    // by the now-ineligible row zero. Old and new masks coexist.
+    const uint64_t old_words[]{1,0}, new_words[]{uint64_t{1}<<63,1};
+    const VisibilityMask old_mask[]{old_words,{}}, new_mask[]{new_words,{}};
+    const auto search=[&](std::span<const VisibilityMask> masks,SearchOptions opt={1,1}) {
+        return MemoryIndex::search_segments(list,q,opt,masks);
+    };
+    auto old=std::async(std::launch::async,[&]{ return search(old_mask); });
+    auto current=std::async(std::launch::async,[&]{ return search(new_mask,{2,2}); });
+    const auto a=old.get(), b=current.get();
+    require(a.size()==1 && a[0].segment==0 && a[0].row==0,"old visibility generation");
+    require(b.size()==2 && b[0].segment==0 && b[0].row==63 &&
+            b[1].segment==0 && b[1].row==64,"new visibility generation");
+    require(search(new_mask)[0].row==63,"hidden row consumed candidate budget");
+    require(index.search(q,{1,1})[0].row==0,"visibility modified source");
+
+    const VisibilityMask wrong_count[]{old_words};
+    const uint64_t too_short[]{1}, too_long[]{1,1,0}, bad_padding[]{0,2};
+    const VisibilityMask short_mask[]{too_short,{}}, long_mask[]{too_long,{}},
+                         padding_mask[]{bad_padding,{}}, empty_mask[]{old_words,too_short};
+    for (auto masks : {std::span<const VisibilityMask>(wrong_count),
+                       std::span<const VisibilityMask>(short_mask),
+                       std::span<const VisibilityMask>(long_mask),
+                       std::span<const VisibilityMask>(padding_mask),
+                       std::span<const VisibilityMask>(empty_mask)}) {
+        reject([&]{ search(masks); });
+        reject([&]{ (void)MemoryIndex::merge_segments(list,index.payload_bytes(),masks); });
+    }
+    const uint64_t dead_words[]{0,0};
+    const VisibilityMask dead[]{dead_words,{}};
+    require(search(dead).empty(),"fully hidden index returned hits");
+    reject([&]{ search(dead,{0,1}); });
+    reject([&]{ search(dead,{1,1,static_cast<ScorePolicy>(99)}); });
+    auto bad=q;
+    bad[0]=std::numeric_limits<float>::infinity();
+    reject([&]{ MemoryIndex::search_segments(list,bad,{1,1},dead); });
 }
 
 void segmented_invalid_and_concurrent() {
@@ -288,6 +402,10 @@ int main() {
         segmented_invalid_and_concurrent();
         std::cout << "HARE segmented index: " << segmented
                   << " global reference searches; empty segments, codec compatibility, ties, locators and concurrent queries passed\n";
+        const auto filtered=visibility_audit();
+        visibility_invalid_and_concurrent();
+        std::cout << "HARE visibility: " << filtered
+                  << " filtered reference searches; global budget, bitmap boundaries and concurrent generations passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "HARE memory index test: " << e.what() << '\n';
