@@ -1656,7 +1656,8 @@ std::vector<SearchResult> BertIndex::format_knn_results(
         r.token_end  = e.end_tok;
         r.file_start = e.file_start;
         r.file_end   = e.file_end;
-        r.text       = get_text_by_label(label);
+        // Use the same copied coordinates as the public result.
+        r.text       = sentences ? sentences->get(e) : std::string{};
         r.span       = e.span; 
         r.shard      = 0;
 
@@ -1871,7 +1872,8 @@ TYPICAL USE CASES:
         r.file_end   = e.file_end;
         r.span       = e.span;
         r.shard      = 0; 
-        r.text       = get_text_by_label(label);
+        // Use the same copied coordinates as the public result.
+        r.text       = sentences ? sentences->get(e) : std::string{};
         
 
         if (!r.text.empty()) results.push_back(std::move(r));
@@ -1898,16 +1900,9 @@ std::string BertIndex::reconstruct_sentence(int64_t sid) const {
 
 
 std::string BertIndex::get_text_by_label(size_t label) const {
-    if (sentences) {
-      // 1. Look up the metadata for this HNSW label
-      OffsetEntry *e = offsets->get_mut (label);
-      if (e) {
-        // 2. Delegate the fetch to the store.
-        // If sentences is a FileSentenceStore, it reads the local .sentences bytes.
-        // If sentences is a ReIsearchSentenceStore, it calls GetPeerContent(sid).
-        return sentences->get(*e);
-      }
-    }
+    OffsetEntry entry{};
+    if (sentences && offsets && offsets->try_get(label, entry))
+        return sentences->get(entry);
     return "";
 }
 
@@ -1951,8 +1946,9 @@ std::string BertIndex::get_text_by_label(size_t label) const {
 int64_t BertIndex::get_sentence_id(size_t label) const {
     // The active append path stores SIDs in the mmap-backed OffsetFile.
     // chunk_sentence_map belongs to the older, inactive append implementation.
-    const OffsetEntry* entry = offsets ? offsets->get_mut(label) : nullptr;
-    return entry && entry->is_valid() ? entry->sid : -1;
+    OffsetEntry entry{};
+    return offsets && offsets->try_get(label, entry) && entry.is_valid()
+        ? entry.sid : -1;
 }
 
 

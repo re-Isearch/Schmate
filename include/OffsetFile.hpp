@@ -75,6 +75,11 @@ public:
     std::vector<size_t> find_labels_by_sid(int64_t sid) const; // Just the labels
 
     OffsetEntry get(size_t label) const;
+    // Copy under the mapping's read lock; false for an out-of-range slot.
+    // A cleared slot is still in range and returns its zero entry.
+    bool try_get(size_t label, OffsetEntry& entry) const;
+    // Legacy borrowed pointer: caller must externally exclude writes,
+    // resize and destruction for its entire lifetime. Prefer copied reads.
     OffsetEntry* get_mut(size_t label) const;
 
     size_t entry_address(size_t label) const {
@@ -94,6 +99,8 @@ public:
     }
 
 private:
+    // Caller holds rwmutex exclusively.
+    void resize_unlocked(size_t new_capacity);
     size_t detect_used_entries() const;
     size_t capacity(size_t length = 0) const {
       if (length == 0) length = filesize;

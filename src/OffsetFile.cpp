@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <cstring>
 #include <stdexcept>
+#include <algorithm>
+#include <limits>
 #include "Logger.hpp"
 #include "Util.hpp"
 
@@ -103,41 +105,58 @@ OffsetFile::~OffsetFile() {
 }
 
 
+// Respect both addressable memory and the backing file's offset range.
+static size_t max_offset_capacity(size_t header, size_t entry) {
+    const uintmax_t max_bytes = std::min<uintmax_t>(
+        std::numeric_limits<size_t>::max(), std::numeric_limits<off_t>::max());
+    return static_cast<size_t>((max_bytes - header) / entry);
+}
+
 void OffsetFile::resize(size_t new_capacity) {
+    std::unique_lock<std::shared_mutex> wl(rwmutex);
+    resize_unlocked(new_capacity);
+}
+
+void OffsetFile::resize_unlocked(size_t new_capacity) {
     if (read_only) throw std::logic_error("Cannot resize read-only OffsetFile");
-    // std::cerr << "RESIZE\n";
-    if (new_capacity <= capacity()) return;
+    if (new_capacity <= max_entries) return;
+    if (new_capacity > max_offset_capacity(header_size, entry_size))
+        throw std::length_error("OffsetFile capacity overflow");
+    const size_t new_size = header_size + new_capacity * entry_size;
 
-    // Unmap current region
-    if (map) munmap(map, filesize);
-
-    // Recompute sizes
-    max_entries = new_capacity;
-    filesize = maplen(max_entries);
-
-    if (ftruncate(fd, filesize) != 0)
+    // Extend and map before releasing the old mapping. If mapping the
+    // extension fails, the existing entries and old mapping remain usable.
+    // The backing file may have grown; do not truncate it as a rollback.
+    if (ftruncate(fd, static_cast<off_t>(new_size)) != 0)
         throw std::runtime_error("Failed to resize offset file");
-    // Remap
-    map = (char *)mmap(nullptr, filesize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) {
-        throw std::runtime_error("Failed to mmap after resize");
-    }
+    void* replacement = ::mmap(nullptr, new_size, PROT_READ | PROT_WRITE,
+                               MAP_SHARED, fd, 0);
+    if (replacement == MAP_FAILED) throw std::runtime_error("Failed to mmap after resize");
+    if (map && map != MAP_FAILED) ::munmap(map, filesize);
+    map = replacement;
+    max_entries = new_capacity;
+    filesize = new_size;
     LOG_INFO_S() << "[OffsetFile] resized to " << max_entries << " entries";
 }
 
-
 size_t OffsetFile::get_sid(size_t label) const {
-   auto e = get_mut(label);
-   if (e) return e->sid;
-   return 0;
+    OffsetEntry entry{};
+    return try_get(label, entry) ? static_cast<size_t>(entry.sid) : 0;
+}
+
+bool OffsetFile::try_get(size_t label, OffsetEntry& entry) const {
+    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    if (!map || map == MAP_FAILED) throw std::runtime_error("OffsetFile not opened");
+    if (label >= max_entries) return false;
+    const char* base = static_cast<const char*>(map) + header_size;
+    std::memcpy(&entry, base + label * entry_size, entry_size);
+    return true;
 }
 
 OffsetEntry OffsetFile::get(size_t label) const {
-    std::shared_lock<std::shared_mutex> rl(rwmutex);
-    if (!map) throw std::runtime_error("OffsetFile not opened");
-    if (label >= max_entries) throw std::out_of_range("OffsetFile::get label OOB");
-    char *base = (char*)map + header_size;
-    return *((OffsetEntry*)(base + label * entry_size));
+    OffsetEntry entry{};
+    if (!try_get(label, entry)) throw std::out_of_range("OffsetFile::get label OOB");
+    return entry;
 }
 
 OffsetEntry* OffsetFile::get_mut(size_t label) const {
@@ -149,28 +168,43 @@ OffsetEntry* OffsetFile::get_mut(size_t label) const {
 
 void OffsetFile::set(size_t label, const OffsetEntry &entry) {
     if (read_only) throw std::logic_error("Cannot write read-only OffsetFile");
-    // Fast path: check capacity under shared lock
-    std::shared_lock<std::shared_mutex> rl(rwmutex);
-    // std::cout << "LABEL = " << label << std::endl;
-    // std::cout << "MAX_ENTRIES = " << max_entries << std::endl;
-    if (label > max_entries) 
-      resize(label*3/2 + 100);
+    // A slot overwrite and any required remap form one exclusive operation
+    // for readers/writers of this OffsetFile instance.
+    std::unique_lock<std::shared_mutex> wl(rwmutex);
+    // The caller may have passed an entry in the current mapping.
+    OffsetEntry value;
+    std::memcpy(&value, &entry, entry_size);
+    if (label >= max_entries) {
+        const size_t limit = max_offset_capacity(header_size, entry_size);
+        if (label >= limit) throw std::length_error("OffsetFile label overflow");
+        const size_t needed = label + 1;
+        const size_t extra = label / 2 + 99;
+        resize_unlocked(needed + std::min(extra, limit - needed));
+    }
 
-    char *base = (char*)map + header_size;
-    memcpy(base + label * entry_size, &entry, entry_size);
+    char *base = static_cast<char*>(map) + header_size;
+    std::memcpy(base + label * entry_size, &value, entry_size);
 }
 
 void OffsetFile::flush(size_t label) {
     if (read_only) return;
-    if (map && map != MAP_FAILED) {
-      if (label >= max_entries || label == 0)
-        msync(map, filesize, MS_SYNC);
-      else
-        msync((char*)map + entry_address(label), entry_size, MS_SYNC);
+    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    if (!map || map == MAP_FAILED) return;
+    if (label >= max_entries || label == 0) {
+        ::msync(map, filesize, MS_SYNC);
+        return;
     }
+    // msync requires a page-aligned address, even for one OffsetEntry.
+    // Preserve the existing best-effort flush/error contract.
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0) {
+        ::msync(map, filesize, MS_SYNC);
+        return;
+    }
+    const size_t start = header_size + label * entry_size;
+    const size_t aligned = start - start % static_cast<size_t>(page);
+    ::msync(static_cast<char*>(map) + aligned, start + entry_size - aligned, MS_SYNC);
 }
-
-
 
 bool OffsetFile::has_entries() const {
     std::shared_lock<std::shared_mutex> rl(rwmutex);
@@ -197,6 +231,7 @@ void OffsetFile::for_each(const std::function<void(size_t, const OffsetEntry &)>
 // While sid is unique because of chunking into different vectors it can have multiple labels
 // associated with it
 std::vector<std::pair<size_t, OffsetEntry>> OffsetFile::find_by_sid(int64_t sid) const {
+    std::shared_lock<std::shared_mutex> rl(rwmutex);
     std::vector<std::pair<size_t, OffsetEntry>> results;
     const char *base = (const char*)map + header_size;
     for (size_t i = 0; i < max_entries; i++) {
@@ -209,6 +244,7 @@ std::vector<std::pair<size_t, OffsetEntry>> OffsetFile::find_by_sid(int64_t sid)
 }
 
 std::vector<size_t> OffsetFile::find_labels_by_sid(int64_t sid) const {
+    std::shared_lock<std::shared_mutex> rl(rwmutex);
     std::vector<size_t> results;
     const char *base = (const char*)map + header_size;
     // Walk through all the labels
@@ -224,6 +260,8 @@ std::vector<size_t> OffsetFile::find_labels_by_sid(int64_t sid) const {
 #include <iostream>
 
 bool OffsetFile::validate_offsets(bool fix, bool verbose) {
+    // Repair must not race with readers or recursively acquire set's lock.
+    std::unique_lock<std::shared_mutex> wl(rwmutex);
     if (!map || map == MAP_FAILED) {
        LOG_FATAL_S()<< "OffsetFile::validate_offsets: no mmap loaded";
        return false;
@@ -253,8 +291,10 @@ bool OffsetFile::validate_offsets(bool fix, bool verbose) {
                           << " range=(" << e->file_start << "," << e->file_end << ")";
             }
             if (fix) {
+                if (read_only) throw std::logic_error("Cannot write read-only OffsetFile");
                 OffsetEntry zero{};
-                set(i, zero);
+                std::memcpy(static_cast<char*>(map) + header_size + i * entry_size,
+                            &zero, entry_size);
             }
         }
     }
