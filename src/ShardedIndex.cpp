@@ -1,5 +1,8 @@
 
 #include "ShardedIndex.hpp"
+#if defined(SCHMATE_ENABLE_HARE_READER)
+#include "hnswlib/hare/hare_source_view.h"
+#endif
 #include <thread>
 #include <future>
 #include <algorithm>
@@ -58,7 +61,32 @@ void ShardedIndex::add_shard(size_t id, bool searchOnly) {
 
 // Creator
 ShardedIndex::ShardedIndex(SBertGGML & emb, HnswConfig & c, const string & name,
-	bool searchOnly, void *ptr, InsertionPolicy policy) : embedder(emb), cfg(c), base_name(name), opaque_ptr(ptr), insertion_policy(policy) {
+    bool searchOnly, void *ptr, InsertionPolicy policy)
+    : ShardedIndex(emb,c,name,searchOnly,ptr,policy,HareReadLimits{}) {}
+
+ShardedIndex::ShardedIndex(SBertGGML& emb,HnswConfig& c,const string& name,
+    bool searchOnly,void* ptr,InsertionPolicy policy,HareReadLimits limits)
+    : embedder(emb),cfg(c),base_name(name),opaque_ptr(ptr),
+      insertion_policy(policy),hare_limits_(limits) {
+    const auto root=std::filesystem::path(name+".hare");
+    if (std::filesystem::exists(root) || std::filesystem::is_symlink(root)) {
+        // Persisted HARE identity, never an implicit new HIX.
+        if (!searchOnly)
+            throw std::logic_error("Existing HARE namespace requires explicit writer or search-only manager");
+#if defined(SCHMATE_ENABLE_HARE_READER)
+        if (!std::filesystem::is_directory(std::filesystem::symlink_status(root)) ||
+            std::filesystem::exists(name+IndexFileExtensions::hnsw) ||
+            std::filesystem::is_symlink(name+IndexFileExtensions::hnsw) ||
+            std::filesystem::exists(name+IndexFileExtensions::hnsw+".deferred") ||
+            std::filesystem::exists(name+"_s1"+IndexFileExtensions::hnsw))
+            throw std::invalid_argument("Invalid or mixed HARE/HIX namespace: "+name);
+        hare_reader_=true;
+        refresh_hare_reader_locked();
+        return;
+#else
+        throw std::logic_error("HARE reader was not enabled at build time");
+#endif
+    }
     size_t found = discover_shards(base_name);
     if (found == 0) {
         if (searchOnly) {
@@ -77,7 +105,70 @@ ShardedIndex::ShardedIndex(SBertGGML & emb, HnswConfig & c, const string & name,
 }
 
 
+void ShardedIndex::require_graph_shards() const {
+    if (hare_reader_)
+        throw std::logic_error("Operation is not supported by the managed read-only HARE route");
+}
+
+void ShardedIndex::refresh_hare_reader_locked() {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    hare::ManifestStore store(base_name+".hare");
+    const auto& limits=hare_limits_;
+    auto next=hare_pin_;
+    const auto active=store.read();
+    if (!next) {
+        next=std::shared_ptr<const hare::PinnedGeneration>(new hare::PinnedGeneration(
+            store.pin(limits.max_payload_bytes,limits.max_metadata_bytes,
+                      limits.pageable?hare::ResidencyPolicy::Pageable:hare::ResidencyPolicy::LockCoarse)));
+    } else {
+        const auto& old=next->manifest();
+        if (active.generation!=old.generation || active.entries!=old.entries ||
+            active.spec.dimension!=old.spec.dimension ||
+            active.spec.residual_bits!=old.spec.residual_bits ||
+            active.spec.transform_seed!=old.spec.transform_seed) {
+            next=std::shared_ptr<const hare::PinnedGeneration>(new hare::PinnedGeneration(
+                store.refresh(*next,limits.max_payload_bytes,limits.max_metadata_bytes)));
+        }
+    }
+    // OBN and pending state can change even on an unchanged manifest.
+    auto view=BertIndex::capture_hare_view(base_name,next,
+        limits.max_pending_code_bytes,limits.max_pending_metadata_bytes,
+        [](size_t,const OffsetEntry&){return true;});
+    if (shards.empty()) {
+        auto reader=std::make_unique<BertIndex>(
+            embedder,cfg,base_name,BertIndex::HareReadOnly{view},opaque_ptr);
+        shards.emplace_back(std::move(reader));
+    } else {
+        auto& reader=*shards.front();
+        size_t high=reader.next_label;
+        if (next!=hare_pin_) {
+            for (const auto* segment : next->segments()) {
+                for (size_t label : segment->labels()) {
+                    if (label==std::numeric_limits<size_t>::max())
+                        throw std::length_error("HARE label exceeds label_count range");
+                    high=std::max(high,label+1);
+                }
+            }
+        }
+        // All admission succeeded before updating the stable reader.
+        reader.next_label=high;
+        reader.persisted_count=view->size();
+        reader.hare_view_=std::move(view);
+    }
+    hare_pin_=std::move(next);
+#else
+    throw std::logic_error("HARE reader disabled");
+#endif
+}
+
+void ShardedIndex::refresh_hare_reader() {
+    if (!hare_reader_) throw std::logic_error("Not a HARE reader");
+    std::lock_guard<std::mutex> guard(mtx);
+    refresh_hare_reader_locked();
+}
+
 void ShardedIndex::clear() {
+    require_graph_shards();
     for (auto &shard : shards) {
         shard->clear();
     }
@@ -87,6 +178,7 @@ void ShardedIndex::clear() {
 
 
 BertIndex & ShardedIndex::current_shard() {
+    require_graph_shards();
     lock_guard<mutex> lock(mtx);
     if (shards.empty()) throw runtime_error("No shards");
     auto &sh = shards.back();
@@ -118,6 +210,27 @@ size_t ShardedIndex::shard_count() const {
 }
 
 size_t ShardedIndex::estimated_resident_bytes() const {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_reader_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        // Conservative mapped payload + copied metadata estimate, not RSS.
+        size_t total=0;
+        const auto add=[&](size_t value) {
+            total=value>std::numeric_limits<size_t>::max()-total
+                ? std::numeric_limits<size_t>::max():total+value;
+        };
+        if (hare_pin_) {
+            for (const auto* segment : hare_pin_->segments()) {
+                add(segment->index().payload_bytes());
+                const size_t row_bytes=sizeof(OffsetEntry)+sizeof(size_t);
+                add(segment->size()>std::numeric_limits<size_t>::max()/row_bytes
+                    ?std::numeric_limits<size_t>::max():segment->size()*row_bytes);
+                add((segment->size()/64+size_t(segment->size()%64!=0))*sizeof(uint64_t));
+            }
+        }
+        return total;
+    }
+#endif
     size_t total = 0;
     for (const auto& shard : shards) {
         // Search-only loads allocate for actual population, not cfg.max_elements.
@@ -128,11 +241,13 @@ size_t ShardedIndex::estimated_resident_bytes() const {
 }
 
 void ShardedIndex::set_insertion_policy(InsertionPolicy policy) {
+    require_graph_shards();
     for (auto& shard : shards) shard->set_insertion_policy(policy);
     insertion_policy = policy;
 }
 
 void ShardedIndex::set_adaptive_defer(bool defer) {
+    require_graph_shards();
     if (insertion_policy != InsertionPolicy::Adaptive)
         throw std::logic_error("Adaptive admission is not enabled");
     for (auto& shard : shards) shard->set_adaptive_defer(defer);
@@ -147,6 +262,7 @@ void ShardedIndex::append(const string_view sentence, int64_t sid, uint32_t span
 }
 
 void ShardedIndex::remove(size_t label) {
+    require_graph_shards();
    for (auto &sh : shards) {
      sh->remove(label);
    }
@@ -154,19 +270,27 @@ void ShardedIndex::remove(size_t label) {
 
 
 std::vector<size_t> ShardedIndex::find_labels_by_sid(int64_t sid, size_t shard) const {
+  if (hare_reader_) {
+      std::lock_guard<std::mutex> guard(mtx);
+      if (shard!=0) throw std::out_of_range("Invalid HARE shard");
+      return shards.front()->find_labels_by_sid(sid);
+  }
   return get_shard(shard).find_labels_by_sid(sid);
 }
 
 
 void ShardedIndex::remove(size_t label, size_t shard) {
+    require_graph_shards();
     get_shard(shard).remove(label);
 }
 void ShardedIndex::undelete(size_t label, const OffsetEntry &entry, size_t shard) {
+    require_graph_shards();
     get_shard(shard).undelete(label, entry);
 }
 
 size_t ShardedIndex::removeDeletedElements(std::function<bool(size_t)>isDeleted, size_t shard)
 {
+    require_graph_shards();
     return get_shard(shard).removeDeletedElements(isDeleted);
 }
 
@@ -243,29 +367,57 @@ std::vector<SearchResult> ShardedIndex::parallel_search(std::vector<std::unique_
 // search variants
 
 vector<SearchResult> ShardedIndex::search(const string & query) {
+    if (hare_reader_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        refresh_hare_reader_locked();
+        return shards.front()->search(query,0);
+    }
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.search(query,ef);},
                            cfg.default_search_mode != SearchModes::Epsilon);
 }
 vector<SearchResult> ShardedIndex::knn(const string & query, size_t k) {
+    if (hare_reader_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        refresh_hare_reader_locked();
+        return shards.front()->knn(query,k,0);
+    }
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.knn(query,k,ef);});
 }
+std::vector<SearchResult> ShardedIndex::search_with_deletion_feedback(
+    const std::string& query,const BertIndex::DeletionFeedback& feedback,
+    size_t max_retries,size_t k) {
+    if (!hare_reader_)
+        throw std::logic_error("Deletion feedback requires a managed HARE reader");
+    std::lock_guard<std::mutex> guard(mtx);
+    if (cfg.default_search_mode!=SearchModes::Knn)
+        throw std::invalid_argument("HARE reader currently supports kNN only");
+    refresh_hare_reader_locked();
+    return shards.front()->knn_with_deletion_feedback(query,feedback,max_retries,k);
+}
+
 vector<SearchResult> ShardedIndex::radius(const string & query, float minScore) {
+    require_graph_shards();
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.radius(query,minScore,ef);});
 }
 vector<SearchResult> ShardedIndex::relative(const string & query, float alpha) {
+    require_graph_shards();
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.relative(query,alpha,0,ef);});
 }
 vector<SearchResult> ShardedIndex::adaptive(const string & query,
                                             float alpha, size_t minN,
                                             size_t lookahead, float gapDelta) {
+    require_graph_shards();
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.adaptive(query,alpha,minN,lookahead,gapDelta,ef);});
 }
 vector<SearchResult> ShardedIndex::epsilon_search(const string & query, float epsilon) {
+    require_graph_shards();
     return parallel_search(shards, [&](BertIndex &sh, size_t){return sh.epsilon_search(query, epsilon);}, false);
 } 
 
 
 string ShardedIndex::reconstruct_sid(int64_t sid) {
+    std::unique_lock<std::mutex> guard(mtx,std::defer_lock);
+    if (hare_reader_) guard.lock();
     for (auto &sh : shards) {
         string s = sh->reconstruct_sentence(sid);
         if (!s.empty()) return s;
@@ -274,6 +426,8 @@ string ShardedIndex::reconstruct_sid(int64_t sid) {
 }
 
 string ShardedIndex::reconstruct_label(size_t label) {
+    std::unique_lock<std::mutex> guard(mtx,std::defer_lock);
+    if (hare_reader_) guard.lock();
     for (auto &sh : shards) { 
         string s = sh->reconstruct_label(label);
         if (!s.empty()) return s;
@@ -310,7 +464,9 @@ static void remove_safe_indexes(const std::string &shard_prefix) {
 
 bool ShardedIndex::Exists(const string &name)
 {
-  return file_exists (name + IndexFileExtensions::hnsw);
+  const auto root=std::filesystem::path(name+".hare");
+  return std::filesystem::exists(root) || std::filesystem::is_symlink(root) ||
+         file_exists(name+IndexFileExtensions::hnsw);
 }
 
 
@@ -490,6 +646,7 @@ size_t ShardedIndex::rebuild_stored(
 size_t ShardedIndex::export_merged(
     const std::string& output_directory, ShardMergePath path,
     SBertGGML& target_embedder, HnswConfig target_config) {
+    require_graph_shards();
     namespace fs = std::filesystem;
     if (path != ShardMergePath::FastReuseFp32 &&
         path != ShardMergePath::FastReusePacked &&
@@ -685,6 +842,7 @@ size_t ShardedIndex::export_merged(
 
 bool ShardedIndex::merge()
 {
+    require_graph_shards();
     // Do not report a successful merge or enter the old file-swapping path
     // before codebook-aware atomic rebuilding is implemented for CRP2.
     if (cfg.mode() == OptBinMode::RABITQ_CENTROID && shards.size() >= 2)
@@ -699,6 +857,7 @@ bool ShardedIndex::merge()
 
 bool ShardedIndex::merge_last_two()
 {
+    require_graph_shards();
     const size_t n = shards.size();
     if (n < 2) {
         LOG_WARN_S() << "merge_last_two(): need at least 2 shards to merge.";
@@ -1018,6 +1177,8 @@ void ShardedIndex::merge_last_two() {
 #endif
 
 std::string ShardedIndex::get_text(const SearchResult &r, bool full_sentence) const {
+    std::unique_lock<std::mutex> guard(mtx,std::defer_lock);
+    if (hare_reader_) guard.lock();
     // naive: just try each shard until we find a matching label/sentence
     for (auto &sh : shards) {
         std::string txt = sh->get_text(r, full_sentence);
@@ -1028,11 +1189,21 @@ std::string ShardedIndex::get_text(const SearchResult &r, bool full_sentence) co
 
 
 OffsetEntry ShardedIndex::get_offset_entry(size_t shard, size_t label) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_reader_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        if (shard!=0) throw std::out_of_range("Invalid HARE shard");
+        const auto entry=shards.front()->hare_view_->find_offset(label);
+        if (!entry) throw std::out_of_range("HARE label is not visible");
+        return *entry;
+    }
+#endif
     return shards[shard]->offsets->get(label);
 }
 
 
 void ShardedIndex::delete_byAddress(int64_t address, size_t shard) {
+    require_graph_shards();
     if (shard >= shards.size()) {
         throw std::runtime_error("delete_byAddress: invalid shard index");
     }
@@ -1046,6 +1217,7 @@ void ShardedIndex::delete_byAddress(int64_t address, size_t shard) {
 }
 
 void ShardedIndex::undelete_byAddress(int64_t address, size_t shard) {
+    require_graph_shards();
     if (shard >= shards.size()) {
         throw std::runtime_error("undelete_byAddress: invalid shard index");
     }
@@ -1059,6 +1231,7 @@ void ShardedIndex::undelete_byAddress(int64_t address, size_t shard) {
 }
 
 void ShardedIndex::flush() {
+    if (hare_reader_) return; // clean read-only cache eviction
 //     std::lock_guard<std::mutex> lock(mu);
     for (auto &sh : shards) sh->flush();
     if (cfg.debug)
@@ -1067,6 +1240,8 @@ void ShardedIndex::flush() {
 
 
 int64_t ShardedIndex::get_sentence_id(size_t label, size_t shard) {
+    std::unique_lock<std::mutex> guard(mtx,std::defer_lock);
+    if (hare_reader_) guard.lock();
    if (shard >= shards.size()) {
         throw std::runtime_error("get_sentence_id: invalid shard index");
     }

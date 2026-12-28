@@ -1,0 +1,217 @@
+// Managed HARE reader: exercise the existing manager and shard APIs
+// with actual encoded publication and source-store/OBN visibility.
+#include "BertIndexManager.hpp"
+#include "hnswlib/hare/hare_manifest.h"
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+using namespace hnswlib;
+using namespace hnswlib::hare;
+namespace {
+constexpr IndexSpec spec{32,6,42};
+constexpr size_t stride=32/8+16+32*6/8, width=stride+8;
+
+void require(bool ok,const char* why) { if (!ok) throw std::runtime_error(why); }
+template<class F> void reject(F fn) {
+    try { fn(); }
+    catch (const std::logic_error&) { return; }
+    catch (const std::runtime_error&) { return; }
+    throw std::runtime_error("invalid managed HARE operation accepted");
+}
+struct TempDir {
+    std::filesystem::path path;
+    TempDir() {
+        auto name=(std::filesystem::temp_directory_path()/"hare-manager-XXXXXX").string();
+        if (!::mkdtemp(name.data())) throw std::runtime_error("mkdtemp failed");
+        path=name;
+    }
+    ~TempDir() { std::error_code ec; std::filesystem::remove_all(path,ec); }
+};
+struct MockEmbedder final : SBertGGML {
+    size_t calls=0;
+    MockEmbedder() : SBertGGML(size_t(32)) { name="e5-fixture"; arch="bert"; }
+    static std::vector<float> make(const std::string& text) {
+        std::vector<float> x(32,0.015625f);
+        x[0]=text.find("right")!=std::string::npos?1.0f:-1.0f;
+        return x;
+    }
+    std::vector<float> encode_text(const std::string& text,bool=false) override {
+        ++calls; return make(text);
+    }
+    std::vector<std::vector<float>> encode_batch(const std::vector<std::string>& texts,
+                                                bool=false) override {
+        std::vector<std::vector<float>> result;
+        for (const auto& text : texts) result.push_back(make(text));
+        return result;
+    }
+};
+BertIndex::HareWriteBatch fresh(size_t n,const std::string& name) {
+    return {n*width,n*bound_metadata_bytes,name};
+}
+
+void cache_growth() {
+    // Mutable weights must be remeasured at existing trim points; never
+    // subtract a new weight from a smaller historical total on eviction.
+    std::vector<int> evicted;
+    LRUCache<int,size_t> cache(3,[&](const int& key,std::shared_ptr<size_t>){
+        evicted.push_back(key);
+    },10,[](const std::shared_ptr<size_t>& weight){return *weight;});
+    auto a=std::make_shared<size_t>(3);
+    auto b=std::make_shared<size_t>(3);
+    cache.put(1,a);
+    cache.put(2,b);
+    *a=9;
+    require(cache.get(1)==a,"LRU access");
+    cache.put(3,std::make_shared<size_t>(1));
+    require(evicted==std::vector<int>{2} && cache.contains(1) &&
+            cache.contains(3),"LRU did not remeasure grown index");
+    *a=20;
+    cache.put(4,std::make_shared<size_t>(1));
+    require(evicted==std::vector<int>({2,1}) && cache.size()==2 &&
+            cache.contains(3) && cache.contains(4),"LRU eviction charge");
+}
+
+void audit() {
+    cache_growth();
+    const TempDir tmp;
+    const auto name=(tmp.path/"index").string();
+    const auto root=name+".hare";
+    std::filesystem::create_directory(root);
+    ManifestStore store(root);
+    store.initialize(spec);
+    MockEmbedder model;
+    HnswConfig cfg;
+    cfg.set_metric(Metric::L2);
+    cfg.hare.residual=HareResidual::R6;
+    cfg.hare.seed=42;
+    cfg.hare.candidates=3;
+    cfg.default_k=1;
+    cfg.max_elements=1; // not a HARE corpus or shard capacity
+    cfg.deletion_threshold_pc=0.2f;
+    {
+        BertIndex writer(model,cfg,name,fresh(3,"seg-dq-first"));
+        require(writer.append("left field",101)==0,"first label");
+        require(writer.append("right first",102)==1,"second label");
+        require(writer.append("right second",103)==2,"third label");
+        writer.flush();
+    }
+    require(ShardedIndex::Exists(name),"HARE namespace discovery");
+    require(!std::filesystem::exists(name+".hix"),"HIX fixture created");
+    HareReadLimits limits;
+    limits.max_payload_bytes=10*stride;
+    limits.max_metadata_bytes=10*bound_metadata_bytes;
+    limits.max_pending_code_bytes=3*width;
+    limits.max_pending_metadata_bytes=3*bound_metadata_bytes;
+    limits.pageable=true; // deterministic admission on the test host
+    BertIndexManager manager(model,cfg,3,true);
+    manager.set_hare_read_limits(limits);
+    require(!manager.get((tmp.path/"missing").string()),"missing index discovered");
+    auto* index=manager.get(name);
+    require(index && index->is_hare_reader() && index->shard_count()==1 &&
+            &manager.getOrCreate(name)==index,"managed HARE cache/identity");
+    auto* stable=&index->get_shard(0);
+    require(!stable->graph_resident() && stable->size()==3 &&
+            stable->label_count()==3,"logical shard population");
+    const auto initial_bytes=index->estimated_resident_bytes();
+    require(initial_bytes>=3*stride,"HARE cache accounting omitted vectors");
+    const auto first=manager.search(name,"right");
+    require(first.size()==1 && first[0].label==1 && first[0].shard==0 &&
+            first[0].text=="right first","manager search dispatch");
+    require(manager.knn(name,"right",1)[0].label==1 &&
+            index->find_labels_by_sid(102)==std::vector<size_t>{1} &&
+            index->get_sentence_id(1)==102 &&
+            index->get_offset_entry(0,1).sid==102 &&
+            index->get_text(first[0])=="right first" &&
+            index->reconstruct_sid(102)=="right first","managed source access");
+
+    // Same callback shape as the IB grouped result builder. Retry does
+    // not re-embed or tombstone the live OBN slot.
+    std::vector<size_t> attempts;
+    const auto before=model.calls;
+    const auto retry=index->search_with_deletion_feedback("right",
+        [&](const std::vector<SearchResult>& hits) {
+            require(hits.size()==1 && hits.front().shard==0,"global shortlist");
+            attempts.push_back(hits.front().label);
+            if (hits.front().sentence_id==102)
+                return std::vector<size_t>{hits.front().label};
+            return std::vector<size_t>{};
+        },2);
+    require(attempts==std::vector<size_t>({1,2}) && retry.size()==1 &&
+            retry[0].label==2 && model.calls==before+1 &&
+            manager.search(name,"right")[0].label==1,"managed deletion feedback");
+
+    // New pending replacement must not expose old label 1 even though
+    // the manifest has not yet changed. After commit the cached reader
+    // refreshes, rather than reopening an HNSW graph or adding a shard.
+    {
+        BertIndex writer(model,cfg,name,fresh(2,"seg-dq-next"));
+        writer.remove(1);
+        require(writer.append("right replacement",104)==1,"existing free slot");
+        require(manager.search(name,"right")[0].label==2 &&
+                index->get_sentence_id(1)==-1 && index->get_shard(0).size()==2,
+                "same-generation pending visibility");
+        writer.flush();
+        const auto all=manager.knn(name,"right",3);
+        require(all.size()==3 && index->get_sentence_id(1)==104 &&
+                index->reconstruct_label(1)=="right replacement" &&
+                index->get_text(first[0]).empty() &&
+                &index->get_shard(0)==stable && index->shard_count()==1 &&
+                index->estimated_resident_bytes()>initial_bytes,
+                "managed refresh after recycle");
+    }
+    const auto generation=store.read().generation;
+    {
+        BertIndex writer(model,cfg,name,fresh(0,"seg-dq-delete-only"));
+        writer.remove(2);
+        writer.flush();
+    }
+    require(store.read().generation==generation,"deletion-only manifest changed");
+    require(manager.knn(name,"right",3).size()==2 &&
+            index->get_sentence_id(2)==-1,"same-generation deleted slot refresh");
+    index->refresh_hare_reader();
+    index->flush(); // cache eviction and flush-all are read-only no-ops
+#if USE_LRUCACHE
+    manager.flush_all();
+#endif
+    reject([&]{ index->append("write"); });
+    reject([&]{ index->remove(1); });
+    reject([&]{ index->delete_byAddress(0); });
+    reject([&]{ (void)index->merge(); });
+    reject([&]{ (void)index->get_offset_entry(0,2); });
+    reject([&]{ (void)index->radius("right"); });
+    reject([&]{ ShardedIndex wrong(model,cfg,name,false); });
+    require(!std::filesystem::exists(name+".hix"),"managed route created HIX");
+
+    auto too_small=limits;
+    too_small.max_payload_bytes=stride;
+    reject([&]{ ShardedIndex insufficient(model,cfg,name,true,nullptr,
+                            InsertionPolicy::Immediate,too_small); });
+    const auto malformed=(tmp.path/"malformed").string();
+    std::filesystem::create_directory(malformed+".hare");
+    reject([&]{ (void)manager.get(malformed); });
+    require(!std::filesystem::exists(malformed+".hix"),"malformed HARE fell back to HIX");
+    // A mixed identity must fail before loading/creating either backend.
+    {
+        std::ofstream bogus(name+".hix");
+        bogus << "not a HIX";
+    }
+    reject([&]{ ShardedIndex mixed(model,cfg,name,true,nullptr,
+                             InsertionPolicy::Immediate,limits); });
+    std::filesystem::remove(name+".hix");
+}
+}
+int main() {
+    try {
+        audit();
+        std::cout << "HARE manager: existing namespace dispatch, one global shard, lazy deletion retries, refreshed source views and cache weights passed\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "HARE manager: " << e.what() << '\n';
+        return 1;
+    }
+}

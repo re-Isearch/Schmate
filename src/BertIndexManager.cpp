@@ -80,7 +80,7 @@ ShardedIndex & BertIndexManager::getOrCreate(const std::string &name, size_t ide
 //std::cerr << "CFG Storage XXXX = " << storage_type_to_string(cfg.storage_type()) << std::endl;
         InsertionPolicy policy = insertion_policy;
         // Pass the policy before construction so existing .hix graphs stay unloaded.
-        auto new_index = std::make_shared<ShardedIndex>(embedder, cfg, name, searchOnly, opaque_ptr, policy);
+        auto new_index = std::make_shared<ShardedIndex>(embedder, cfg, name, searchOnly, opaque_ptr, policy, hare_read_limits_);
         index_cache.put(name, new_index);
 	new_index->set_base_dir(base_dir);
         return *new_index;
@@ -99,7 +99,7 @@ ShardedIndex& BertIndexManager::getOrCreate(const std::string & name, size_t ide
     auto it = indexes.find(name);
     if (it != indexes.end()) return *it->second;
     // create new
-    indexes[name] = std::make_unique<ShardedIndex>(embedder, cfg, name, searchOnly, opaque_ptr, insertion_policy);
+    indexes[name] = std::make_unique<ShardedIndex>(embedder, cfg, name, searchOnly, opaque_ptr, insertion_policy, hare_read_limits_);
     indexes[name]->set_base_dir(base_dir);
 
     return *indexes[name];

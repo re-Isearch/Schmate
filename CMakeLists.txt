@@ -570,4 +570,8 @@ if(SCHMATE_ENABLE_HARE_READER)
                    src/StandaloneSentenceStore.cpp)
     target_link_libraries(hare_bert_writer_test PRIVATE sbert_core Threads::Threads)
     add_test(NAME hare_bert_writer COMMAND hare_bert_writer_test)
+    add_executable(hare_manager_test tests/hare_manager.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(hare_manager_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME hare_manager COMMAND hare_manager_test)
 endif()

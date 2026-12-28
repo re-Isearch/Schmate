@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <limits>
 
 // Both strategies write a NEW index namespace; neither rewrites source
 // shards or silently publishes a replacement of live .hix/.obn/.txt files.
@@ -12,6 +13,17 @@ enum class ShardMergePath {
     FastReuseFp32 = 0,  // Same embedding model; no inference, new HNSW/codebook
     RebuildWithModel = 1, // Reconstruct source text and run target embedder anew
     FastReusePacked = 2   // Compatible PASS packed bytes; no requantization or inference
+};
+
+// Runtime admission limits for existing HARE namespaces. No HNSW
+// max_elements reservation or serialized config fields. Defaults add no
+// cap beyond format/address-space checks. Coarse locking is the default.
+struct HareReadLimits {
+    size_t max_payload_bytes=std::numeric_limits<size_t>::max();
+    size_t max_metadata_bytes=std::numeric_limits<size_t>::max();
+    size_t max_pending_code_bytes=std::numeric_limits<size_t>::max();
+    size_t max_pending_metadata_bytes=std::numeric_limits<size_t>::max();
+    bool pageable=false;
 };
 
 class ShardedIndex {
@@ -28,11 +40,27 @@ class ShardedIndex {
     bool adaptive_defer = false;
 
     mutable std::mutex mtx;
+    // One logical shard, with a stable BertIndex object across refresh.
+    bool hare_reader_=false;
+    HareReadLimits hare_limits_;
+    std::shared_ptr<const hnswlib::hare::PinnedGeneration> hare_pin_;
+    void refresh_hare_reader_locked();
+    void require_graph_shards() const;
 
 public:
     ShardedIndex(SBertGGML & emb, hnswlib::HnswConfig & c, const std::string & name,
 	bool searchOnly = false, void *ptr = nullptr,
         InsertionPolicy policy = InsertionPolicy::Immediate);
+    ShardedIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& name,
+        bool searchOnly,void* ptr,InsertionPolicy policy,HareReadLimits limits);
+    bool is_hare_reader() const noexcept { return hare_reader_; }
+
+    // Search and kNN refresh automatically. Direct get_shard() use must
+    // not race with refresh or search; wrapper calls serialize HARE.
+    void refresh_hare_reader();
+    std::vector<SearchResult> search_with_deletion_feedback(
+        const std::string& query,const BertIndex::DeletionFeedback& feedback,
+        size_t max_retries,size_t k=0);
 
     BertIndex & current_shard();
     BertIndex & get_shard(size_t i) const;
@@ -52,6 +80,9 @@ public:
     // Pass the pointer to our shards...
     void set_opaque_ptr(void *ptr) {
 std::cerr << "Setting OPAQUE POINTER to " << (long long) ptr << std::endl;
+      if (hare_reader_ && ptr!=opaque_ptr)
+          throw std::logic_error("Cannot switch a managed HARE source context");
+      if (hare_reader_) return;
       opaque_ptr = ptr;
       for (auto &shard : shards)
         shard->set_opaque_ptr(ptr);

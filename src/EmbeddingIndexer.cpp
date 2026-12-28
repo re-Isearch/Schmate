@@ -242,6 +242,9 @@ size_t EmbeddingIndexer::deleteDeleted(const STRING &filename)
         auto              index       = manager->get(name);
 
         if (!index) return 0;
+        // HARE uses authoritative MDT deletion checks on returned hits,
+        // not persistent graph tombstones or destructive OBN recycling.
+        if (index->is_hare_reader()) return 0;
         const size_t      shard_count = index->shard_count();
 
         std::vector<std::future<size_t>> futures;
@@ -274,6 +277,7 @@ size_t  EmbeddingIndexer::deleteDeleted(const STRING &filename)
     auto               index       = manager->get(name);
 
     if (!index) return 0;
+    if (index->is_hare_reader()) return 0;
     const size_t       shard_count = index->shard_count ();
     // We need to handle all the shards!
     for (size_t i = 0; i<= shard_count; i++) {
@@ -310,7 +314,14 @@ PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
     // We now have both field_id and fileStem (which HNSW to search)
     const float       boost = 1.0f;
 
-    auto              index       = manager->get(name);
+    ShardedIndex* index=nullptr;
+    try {
+        index=manager->get(name);
+    } catch (const std::exception& e) {
+        message_log(LOG_ERROR, "EmbeddingIndex::search: cannot open index: %s", e.what());
+        Parent->SetErrorCode(2); // Temporary system error
+        return nullptr;
+    }
     if (!index) {
        message_log (LOG_ERROR, "EmbeddingIndex::search: index '%s' not found", fieldname.c_str()); 
        Parent->SetErrorCode(114); // "Unsupported Use attribute"
@@ -331,17 +342,21 @@ PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
     // constexpr float DELETION_THRESHOLD_PCT = cfg.deletion_threshold_pc;  // retry if >% deleted
 #endif
 
-    auto results = index->search(query.toStdString());
+    const bool hare=index->is_hare_reader();
+    auto results = hare ? std::vector<SearchResult>{} : index->search(query.toStdString());
 
 #ifdef DEBUG
     std::cerr << "GOT " << results.size() << " hits" << std::endl;
     printResults(results, true);
 #endif
-    PIRSET pirset = new IRSET(Parent, results.size() + 1); // results.size()+1 we use as the increment.
+    // For HARE the first candidate batch is supplied by the feedback
+    // callback below, so use the configured k as its allocation increment.
+    PIRSET pirset = new IRSET(Parent, hare ? std::max(size_t(1),cfg->default_k)
+                                        : results.size()+1);
 
     if (pirset == nullptr) return nullptr; // Make sure allocated.. 
 
-    auto process_results = [&](auto& hits) -> size_t {
+    auto process_results = [&](auto& hits,std::vector<size_t>* feedback=nullptr) -> size_t {
         MDTREC mdtrec;
         IRESULT::hit_type fc;
         size_t deleted_count = 0;
@@ -376,10 +391,17 @@ PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
             }
 
             if (mdtrec.GetDeleted()) {
+                if (feedback) {
+                    // Same MDT grouping and deletion test, but HARE
+                    // suppresses only these hits in its pinned retry view.
+                    for (size_t n=k;n<next;++n)
+                        feedback->push_back(hits[n].label);
+                } else {
 #ifdef GC_DEL
-                for (size_t n = k; n < next; ++n)
-                    index->remove(hits[n].label, hits[n].shard);
+                    for (size_t n = k; n < next; ++n)
+                        index->remove(hits[n].label, hits[n].shard);
 #endif
+                }
                 deleted_count += next - k;
                 k = next;
                 continue;
@@ -417,6 +439,32 @@ PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
         pirset->SortBy(ByIndex);
         return deleted_count;
     };
+
+    if (hare) {
+        try {
+            // Keep the existing record builder, including SortBy and
+            // duplicate-coordinate handling. Each callback replaces the
+            // result set; the final callback supplies the returned IRSET.
+#ifdef GC_DEL_UPDATE
+            constexpr size_t max_retries=8;
+#else
+            constexpr size_t max_retries=0;
+#endif
+            (void)index->search_with_deletion_feedback(query.toStdString(),
+                [&](const std::vector<SearchResult>& batch) {
+                    auto hits=batch;
+                    std::vector<size_t> discarded;
+                    (void)process_results(hits,&discarded);
+                    return discarded;
+                },max_retries);
+            return pirset;
+        } catch (const std::exception& e) {
+            delete pirset;
+            message_log(LOG_ERROR, "EmbeddingIndex::search: HARE capture/search failed: %s",e.what());
+            Parent->SetErrorCode(2); // busy state, stale manifest or failed admission
+            return nullptr;
+        }
+    }
 
 #ifdef GC_DEL_UPDATE
    const size_t deletion_threshold = std::max(size_t(1),
