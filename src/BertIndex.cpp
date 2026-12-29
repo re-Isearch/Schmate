@@ -800,17 +800,24 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view_impl(
         // captured pending set, or this immutable pin. The saved token
         // identifies the capture point, not the end of mask construction.
     }
+    if (copy_prefix) {
+        // Fold pending suppression into the private dense snapshot
+        // once, rather than doing a hash lookup for every latest row.
+        // Committed pending labels have already been removed above.
+        for (size_t label : pending_labels)
+            if (label<copied.size()) copied[label]=OffsetEntry{};
+    }
     auto result=std::make_shared<const hare::SourceView>(std::move(pin),
         [&](size_t label,const OffsetEntry& e) {
-            if (pending_labels.count(label)) return false;
-            OffsetEntry current{};
             if (copy_prefix) {
                 if (label>=copied.size()) return false;
-                current=copied[label];
-            } else if (!snapshot || !snapshot->try_get(label,current)) {
-                return false;
+                const auto& current=copied[label];
+                return current.is_valid() && same_hare_offset(current,e) && visible(label,e);
             }
-            return current.is_valid() && same_hare_offset(current,e) && visible(label,e);
+            if (pending_labels.count(label)) return false;
+            OffsetEntry current{};
+            return snapshot && snapshot->try_get(label,current) &&
+                   current.is_valid() && same_hare_offset(current,e) && visible(label,e);
         });
     // Public arbitrary predicates and sparse-label fallback retain the
     // original protected traversal and end-of-capture validation.

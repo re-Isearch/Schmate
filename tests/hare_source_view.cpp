@@ -93,6 +93,7 @@ void audit() {
     const auto empty=pin(store,0);
     const auto all=[](size_t,const OffsetEntry&){return true;};
     const std::vector<float> q(spec.dimension,0.25f);
+    require(empty->latest_label_masks().empty(),"empty immutable latest mask");
     SourceView virgin(empty,all);
     require(virgin.size()==0 && virgin.search(q,{1,1}).empty(),"empty manifest search");
     const size_t absent[]{999};
@@ -199,6 +200,15 @@ void audit() {
     publish(store,"seg-b",{replacement,other},{7,25});
     const auto next=refresh(store,*first,6);
     require(next->segments()[0]==first->segments()[0],"refresh reopened old bundle");
+    // First use of a new pin from two independent readers. Their
+    // immutable newest-slot claims must share the same cached words.
+    auto mask_a=std::async(std::launch::async,[&]{return &next->latest_label_masks();});
+    auto mask_b=std::async(std::launch::async,[&]{return &next->latest_label_masks();});
+    const auto* cached=mask_a.get();
+    require(cached==mask_b.get() &&
+            *cached==BoundSegment::current_label_masks(next->segments()) &&
+            cached!=&first->latest_label_masks(),"immutable pin mask sharing");
+    const auto original_words=*cached;
     calls.clear();
     SourceView current(next,visible);
     require(calls.size()==5 && calls[7]==1 && current.size()==4,
@@ -225,6 +235,8 @@ void audit() {
             removed.search(q,{1,1})[0].label==11,"deleted newest slot resurrected predecessor");
     require(current.get_text_by_label(7,*source)=="new source",
             "source mutation changed captured visibility");
+    require(&next->latest_label_masks()==cached && *cached==original_words,
+            "source predicates or deletion feedback changed immutable mask");
     auto read_old=std::async(std::launch::async,[&]{
         return old.reconstruct_source(42,0,*source); });
     auto read_now=std::async(std::launch::async,[&]{

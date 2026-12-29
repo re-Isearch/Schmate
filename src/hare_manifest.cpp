@@ -272,6 +272,13 @@ PinnedGeneration::PinnedGeneration(std::filesystem::path root,SegmentManifest ma
     for (const auto& owner : owners_) segments_.push_back(owner.get());
 }
 
+const std::vector<std::vector<uint64_t>>& PinnedGeneration::latest_label_masks() const {
+    std::call_once(latest_label_once_,[this] {
+        latest_label_words_=BoundSegment::current_label_masks(segments_);
+    });
+    return latest_label_words_;
+}
+
 ManifestStore::ManifestStore(const std::filesystem::path& root)
     : root_(std::filesystem::absolute(root)) {
     if (!std::filesystem::is_directory(std::filesystem::symlink_status(root_)))

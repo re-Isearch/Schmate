@@ -259,7 +259,31 @@ void recycled_labels() {
     const uint64_t bad_bits=8;
     const VisibilityMask bad_padding[]{VisibilityMask(&bad_bits,1),VisibilityMask{}};
     reject([&]{ (void)BoundSegment::current_label_masks(list,bad_padding); });
-    std::cout << "HARE recycled labels: latest-slot masks, hidden replacements and ordered consolidation passed\n";
+    // Mixed dense/sparse claims: dense bit boundaries 63/64,
+    // a duplicate at the physical row-count boundary (sparse),
+    // and the largest possible size_t label. The hidden newest
+    // dense and sparse occupants must still claim their slots.
+    std::vector<float> many_rows(65*spec.dimension,0.25f);
+    const auto many=std::make_shared<const MemoryIndex>(spec,many_rows);
+    const std::vector<OffsetEntry> many_offsets(65,offset);
+    std::vector<size_t> labels(65);
+    for (size_t i=0;i<labels.size();++i) labels[i]=i;
+    labels[0]=68; // physical row count of this two-segment list
+    labels[1]=std::numeric_limits<size_t>::max();
+    const BoundSegment dense(many,many_offsets,labels);
+    const BoundSegment tail(index,offsets,{63,68,std::numeric_limits<size_t>::max()});
+    const BoundSegment* mixed[]{&dense,&tail};
+    const auto mixed_words=BoundSegment::current_label_masks(mixed);
+    const auto expected_first=std::numeric_limits<uint64_t>::max() &
+        ~((uint64_t{1}<<63)|uint64_t{3});
+    require(mixed_words[0]==std::vector<uint64_t>({expected_first,1}) &&
+            mixed_words[1]==std::vector<uint64_t>{7},"mixed dense/sparse latest claims");
+    const uint64_t tail_visible=4;
+    const VisibilityMask mixed_source[]{VisibilityMask{},VisibilityMask(&tail_visible,1)};
+    const auto mixed_hidden=BoundSegment::current_label_masks(mixed,mixed_source);
+    require(mixed_hidden[0]==mixed_words[0] &&
+            mixed_hidden[1]==std::vector<uint64_t>{4},"mixed hidden newest claim");
+    std::cout << "HARE recycled labels: dense/sparse latest-slot masks, hidden replacements and ordered consolidation passed\n";
 }
 
 #if defined(__unix__) || defined(__APPLE__)

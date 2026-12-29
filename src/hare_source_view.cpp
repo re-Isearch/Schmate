@@ -37,7 +37,7 @@ std::vector<std::vector<uint64_t>> make_visibility(
         throw std::invalid_argument("HARE source view requires a pin and visibility predicate");
     // First claim newest label incarnations, then consult source visibility.
     // Hiding a current occupant must never expose an older incarnation.
-    auto words=BoundSegment::current_label_masks(pin->segments());
+    auto words=pin->latest_label_masks();
     for (size_t si=0;si<words.size();++si) {
         const auto& segment=*pin->segments()[si];
         for (size_t w=0;w<words[si].size();++w) {

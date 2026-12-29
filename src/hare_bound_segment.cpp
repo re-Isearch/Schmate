@@ -1,6 +1,7 @@
 #include "hnswlib/hare/hare_bound_segment.h"
 #include "hnswlib/hare/hare_visibility.h"
 #include <stdexcept>
+#include <limits>
 #include <utility>
 #include <unordered_set>
 
@@ -39,13 +40,30 @@ std::vector<std::vector<uint64_t>> BoundSegment::current_label_masks(
     std::span<const VisibilityMask> source_visibility) {
     detail::check_visibility_list(source_visibility,segments.size());
     std::vector<std::vector<uint64_t>> masks(segments.size());
+    size_t rows=0;
     for (size_t si=0;si<segments.size();++si) {
         if (!segments[si]) throw std::invalid_argument("null HARE bound segment");
         const size_t n=segments[si]->size();
         (void)detail::checked_eligible(detail::mask_at(source_visibility,si),n);
+        if (n>std::numeric_limits<size_t>::max()-rows)
+            throw std::length_error("HARE label selection row count overflow");
+        rows+=n;
         masks[si].resize(n/64+size_t(n%64!=0),0);
     }
-    std::unordered_set<size_t> claimed;
+    // Managed retained labels normally occupy [0,physical_rows).
+    // Claim them in a bounded bitmap, not one hash node per row.
+    // Arbitrary explicit/sparse labels remain valid, including SIZE_MAX;
+    // never size an allocation from the largest external label.
+    std::vector<uint64_t> dense_claimed(rows/64+size_t(rows%64!=0),0);
+    std::unordered_set<size_t> sparse_claimed;
+    const auto claim=[&](size_t label) {
+        if (label>=rows) return sparse_claimed.insert(label).second;
+        auto& word=dense_claimed[label/64];
+        const uint64_t bit=uint64_t{1}<<(label%64);
+        const bool first=(word&bit)==0;
+        word|=bit;
+        return first;
+    };
     for (size_t si=segments.size();si!=0;) {
         --si;
         const auto labels=segments[si]->labels();
@@ -55,7 +73,7 @@ std::vector<std::vector<uint64_t>> BoundSegment::current_label_masks(
             // Claim even when the latest occupant is not source-visible.
             // Comparing offsets alone cannot distinguish recycled labels
             // that happen to have identical SID/span/token coordinates.
-            if (claimed.insert(labels[r]).second && detail::row_eligible(source,r))
+            if (claim(labels[r]) && detail::row_eligible(source,r))
                 masks[si][r/64]|=uint64_t{1}<<(r%64);
         }
     }

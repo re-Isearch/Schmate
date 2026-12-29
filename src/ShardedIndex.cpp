@@ -260,6 +260,9 @@ void ShardedIndex::refresh_hare_reader_locked(bool force) {
     // an arbitrarily large prefix of a sparse file.
     size_t high=shards.empty()?0:shards.front()->next_label;
     if (next!=hare_pin_) {
+        // Compute immutable incarnation selection before taking source
+        // SH, even when the namespace needs the sparse-slot fallback.
+        (void)next->latest_label_masks();
         for (const auto* segment : next->segments()) {
             for (size_t label : segment->labels()) {
                 if (label==std::numeric_limits<size_t>::max())
@@ -377,7 +380,12 @@ size_t ShardedIndex::estimated_resident_bytes() const {
                 const size_t row_bytes=sizeof(OffsetEntry)+sizeof(size_t);
                 add(segment->size()>std::numeric_limits<size_t>::max()/row_bytes
                     ?std::numeric_limits<size_t>::max():segment->size()*row_bytes);
-                add((segment->size()/64+size_t(segment->size()%64!=0))*sizeof(uint64_t));
+                // One immutable latest-incarnation mask in the pin and
+                // one mutable-source selection snapshot in the view.
+                const size_t mask_bytes=(segment->size()/64+
+                    size_t(segment->size()%64!=0))*sizeof(uint64_t);
+                add(mask_bytes);
+                add(mask_bytes);
             }
         }
         return total;

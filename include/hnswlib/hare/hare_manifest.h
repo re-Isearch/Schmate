@@ -2,6 +2,7 @@
 // Experimental POSIX active segment list. No source or visibility transaction.
 #include "hare_bound_segment.h"
 #include <optional>
+#include <mutex>
 #include <string>
 
 namespace hnswlib::hare {
@@ -30,6 +31,11 @@ class PinnedGeneration {
     const ValidationPolicy validation_;
     const std::vector<std::shared_ptr<const BoundSegment>> owners_;
     std::vector<const BoundSegment*> segments_;
+    // Immutable latest-incarnation selection, independent of mutable
+    // OBN state, pending suppression, and caller visibility predicates.
+    // Computed at most once per admitted pin, on demand.
+    mutable std::once_flag latest_label_once_;
+    mutable std::vector<std::vector<uint64_t>> latest_label_words_;
     friend class ManifestStore;
     PinnedGeneration(std::filesystem::path root,SegmentManifest manifest,
                      ResidencyPolicy residency,ValidationPolicy validation,
@@ -40,6 +46,9 @@ public:
     const std::filesystem::path& root() const noexcept { return root_; }
     const SegmentManifest& manifest() const noexcept { return manifest_; }
     std::span<const BoundSegment* const> segments() const noexcept { return segments_; }
+    // Thread-safe lazy construction. The returned words are owned by
+    // this pin and never changed. Copy before applying source visibility.
+    const std::vector<std::vector<uint64_t>>& latest_label_masks() const;
 };
 
 // One trusted, stable directory per numerical index. All cooperating
