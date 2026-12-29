@@ -218,3 +218,24 @@ The 20 x 1,000-row mixed workload (500 recycled per batch, pause 25 ms, no conso
 ### Append-only source policy experiment
 
 Native runs 15 and 16 of the mixed 20 x 1000 workload at bdf1ad7 were operator-reported as passing the final associations; all 42 regression tests passed. Rather than optimize mutable reconstruction further, separate the common IB append-and-logical-tombstone workload from physical slot reuse. The new `--append-only` opt-in requires `--concurrent-batches` and `--recycle-rows 0`. It marks the private fixture namespace before admission. Compare the same 20 x 1000 append-only workload with and without the flag, all other settings equal. The fixture uses standalone text and precomputed vectors, not real IB or logical tombstones. Both modes retain the independent checked final OBN capture and per-attempt source association checks. Append-only mode also asserts zero capture retries and at most one installed view per admitted committed generation; for compatibility the CSV column `full_captures` counts installed committed views in this mode, not OBN scans. The new `--append-only-smoke` exercises concurrent append and ordered unfiltered consolidation. No new measured speed claims; native regression and benchmark pending.
+
+### Native matched source-policy results at f96b173
+
+The maintainer reported 43/43 tests passed. Operator-supplied native logs 17 (mutable slots) and 18 (append-only) were parsed including all 1,626 attempt samples. Both runs used N100000, D1024/R6, Q100, k10/C200, repeats3, 16384-row segments, 20 x 1000 new rows, no recycling, 25 ms pause, no consolidation, lock_coarse residency. Both finished with 120,000 live/physical rows and independently verified final source associations and query results.
+
+| Metric | Mutable slots (17) | Append-only (18) |
+|---|---:|---:|
+| Successful requests/sec | 305.786493 | 556.512756 |
+| Writer-active attempts/successes | 800/622 | 826/826 |
+| Busy / manifest-change / pending-cleanup failures | 177/1/0 | 0/0/0 |
+| Exhausted requests | 0 | 0 |
+| Installed views | 336 | 20 |
+| Successful-attempt mean / p95 (ms) | 2.889125 / 4.399125 | 1.794927 / 1.944500 |
+| Retry-inclusive p95 / p99 (ms) | 6.515875 / 8.871166 | 1.944584 / 2.554250 |
+| Mean writer mutation (ms) | 65.156585 | 37.963698 |
+| Mean publication (ms) | 9.685188 | 9.486004 |
+| Writer-active wall (ms) | 2034.099000 | 1484.242709 |
+
+Of attempts starting inside mutation intervals, mutable slots had 295 successful fresh captures and 152 busy attempts; append-only had 422 successes, no new views and no retries. Mean successful latency by mutation quarter: 3.397/3.576/3.978/4.304 ms versus 1.789/1.786/1.786/1.783 ms. Successful attempts without a new view averaged 1.807438 ms (286) versus 1.777330 ms (806); the 20 append-only view installs averaged 2.504087 ms including retrieval. The append-only CSV counter counts committed-view installations, not OBN scans. The 20 installs correspond to the 20 publications. Writer mutation is also faster, while publication timing is similar; removal of per-mutation revision writes and reader source-lock contention are plausible contributors but not individually measured.
+
+These are two individual runs, not a statistically established effect size. Untimed fixture construction differed substantially (1783.422 vs 5467.189 ms), underscoring environmental variability; repeat the matched pair in reverse order if precise performance estimates are needed. The experiment demonstrates the committed-generation path under concurrent append, not real IB integration or tombstone-heavy retrieval. Next gate: exercise application-owned logical deletion feedback, including clustered old/new document versions, before selecting append-only on fresh IB namespaces. Preserve existing mutable-slot behavior and recovery checks. No change to numerical representation or source formats in this measurement checkpoint.
