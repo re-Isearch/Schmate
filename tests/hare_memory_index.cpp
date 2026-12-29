@@ -225,8 +225,32 @@ size_t visibility_audit() {
                     const auto expected=relaxed_oracle
                         ? relaxed_reference(spec,rows,query,opt.k,opt.candidates,counts,eligible)
                         : reference(spec,rows,query,opt.k,opt.candidates,eligible);
-                    compare_segments(MemoryIndex::search_segments(segments,query,opt,masks),
-                                     segments,expected);
+                    const auto masked=MemoryIndex::search_segments(segments,query,opt,masks);
+                    compare_segments(masked,segments,expected);
+                    std::vector<size_t> starts;
+                    size_t first=0;
+                    for (size_t count : counts) { starts.push_back(first); first+=count; }
+                    std::vector<uint8_t> inspected(n,0);
+                    const auto competitive=MemoryIndex::search_segments_filtered(segments,query,opt,{},
+                        [&](size_t si,size_t row) {
+                            const size_t i=starts[si]+row;
+                            require(i<n && !inspected[i],"competitive row inspected twice");
+                            inspected[i]=1;
+                            return eligible[i]!=0;
+                        });
+                    const auto same_hits=[&](const std::vector<SegmentSearchHit>& hits) {
+                        require(hits.size()==masked.size(),"competitive result count differs from mask");
+                        for (size_t i=0;i<hits.size();++i)
+                            require(hits[i].segment==masked[i].segment &&
+                                    hits[i].row==masked[i].row && hits[i].distance==masked[i].distance,
+                                    "competitive coarse selection differs from prefiltered mask");
+                    };
+                    same_hits(competitive);
+                    same_hits(MemoryIndex::search_segments_filtered(segments,query,opt,masks,
+                        [&](size_t si,size_t row) {
+                            require(eligible[starts[si]+row]!=0,"predicate saw masked row");
+                            return true;
+                        }));
                     ++searches;
                 };
                 check(q,{1,1});
@@ -261,6 +285,10 @@ void visibility_invalid_and_concurrent() {
             b[1].segment==0 && b[1].row==64,"new visibility generation");
     require(search(new_mask)[0].row==63,"hidden row consumed candidate budget");
     require(index.search(q,{1,1})[0].row==0,"visibility modified source");
+    reject([&]{(void)MemoryIndex::search_segments_filtered(list,q,{1,1},{},{});});
+    // A callback must propagate failure instead of returning a partial list.
+    reject([&]{(void)MemoryIndex::search_segments_filtered(list,q,{1,1},{},
+        [](size_t,size_t)->bool {throw std::runtime_error("source failure");});});
 
     const VisibilityMask wrong_count[]{old_words};
     const uint64_t too_short[]{1}, too_long[]{1,1,0}, bad_padding[]{0,2};

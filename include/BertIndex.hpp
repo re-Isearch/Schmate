@@ -274,7 +274,14 @@ public:
     using SourceFilter=std::function<bool(size_t,const OffsetEntry&)>;
     std::vector<SearchResult> knn_with_source_filter(
         const std::string& query,const SourceFilter& visible,size_t k=0);
+    // Source-aware coarse selection: one scan and one inference, with
+    // the same stable query-local callback contract as above. The callback
+    // sees competitive coarse rows in physical order, not ranked results.
+    std::vector<SearchResult> knn_with_competitive_filter(
+        const std::string& query,const SourceFilter& visible,size_t k=0);
 private:
+    std::vector<SearchResult> hare_knn_source_filter_impl(
+        const std::string& query,const SourceFilter& visible,size_t k,bool competitive);
     std::vector<SearchResult> hare_knn_impl(const std::string& query,size_t k,
         const DeletionFeedback* feedback,size_t max_retries);
 public:

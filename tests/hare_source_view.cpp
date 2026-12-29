@@ -200,6 +200,37 @@ void audit() {
             clean[0].score==normal[0].score && clean[1].score==normal[1].score &&
             old.size()==3 && calls[7]==1,"filter changed clean retrieval or cached view");
 
+    // A live heap can replenish its coarse budget even when C is smaller
+    // than the prefix of dead rows. Here all rows tie, so callback order
+    // and early heap rejection can be asserted exactly.
+    checked.clear();
+    external.gets=0;
+    const auto competitive=old.search_competitive_results(q,{1,1},external,score,
+        [&](size_t label,const OffsetEntry& e) {
+            require(same(e,obn.get(label)),"competitive filter did not see pinned coordinates");
+            checked.push_back(label);
+            return label!=7;
+        },9);
+    require(checked==std::vector<size_t>({7,11}) && external.gets==1 &&
+            competitive.size()==1 && competitive.front().label==11 &&
+            competitive.front().shard==9,"competitive filter did not replenish C");
+    checked.clear();
+    external.gets=0;
+    require(old.search_competitive_results(q,{1,1},external,score,
+        [&](size_t label,const OffsetEntry&) { checked.push_back(label); return false; }).empty() &&
+        checked==std::vector<size_t>({7,11,13}) && external.gets==0,
+        "all-dead competitive filter did not terminate without text reads");
+    require(virgin.search_competitive_results(q,{1,1},external,score,
+        [](size_t,const OffsetEntry&)->bool {throw std::logic_error("empty pin predicate");}).empty(),
+        "empty pin competitive search");
+    reject([&]{(void)old.search_competitive_results(q,{1,1},external,score,{});});
+    reject([&]{(void)virgin.search_competitive_results(q,{2,1},external,score,all);});
+    const auto competitive_clean=old.search_competitive_results(q,{2,3},*source,score,all);
+    require(competitive_clean.size()==normal.size() &&
+        competitive_clean[0].label==normal[0].label && competitive_clean[1].label==normal[1].label &&
+        competitive_clean[0].score==normal[0].score && competitive_clean[1].score==normal[1].score &&
+        old.size()==3 && calls[7]==1,"competitive filter changed captured view");
+
     // Model the bridge discovering a deleted record only in its hits.
     // With C=1, suppression must happen BEFORE global selection so the
     // next hit can be returned instead of repeatedly selecting label 7.
@@ -265,6 +296,16 @@ void audit() {
             std::none_of(local.begin(),local.end(),[](const SearchResult& h){return h.label==7;}) &&
             current.find_offset(7) && old.find_offset(7),
             "retained filter resurrected predecessor or mutated pin");
+    const auto competitive_local=current.search_competitive_results(q,{4,4},*source,score,
+        [&](size_t label,const OffsetEntry& e) {
+            if (label==7) require(same(e,replacement),"competitive filter saw superseded coordinates");
+            return label!=7;
+        });
+    require(competitive_local.size()==3 &&
+            std::none_of(competitive_local.begin(),competitive_local.end(),
+                         [](const SearchResult& h){return h.label==7;}) &&
+            current.find_offset(7) && old.find_offset(7),
+            "competitive filter resurrected predecessor or mutated pin");
     // The local feedback must also hide a recycled current occupant
     // without uncovering the old row of the same label in an older segment.
     const size_t recycled_deleted[]{7};

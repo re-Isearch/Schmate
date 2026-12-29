@@ -5,6 +5,7 @@
 #include <memory>
 #include <iosfwd>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <vector>
 #include "hare_scoring.h"
@@ -124,6 +125,27 @@ public:
         std::span<const float> query, SearchOptions options,
         std::span<const VisibilityMask> visibility = {});
 
+    // Query-local row eligibility, after immutable masks and only when
+    // the row can enter the current best-C coarse heap. The predicate
+    // sees physical locators, at most once per row, and must be stable for
+    // the duration of this call. Rejected rows consume no C slots and
+    // are never refined. Under stable eligibility this is equivalent to
+    // intersecting visibility with the predicate over the entire corpus.
+    // The number of calls is data/order dependent (worst case all rows).
+    // No persistent visibility state or extra coarse scoring pass.
+    using RowFilter=std::function<bool(size_t,size_t)>;
+    static std::vector<SegmentSearchHit> search_segments_filtered(
+        std::span<const MemoryIndex* const> segments,
+        std::span<const float> query, SearchOptions options,
+        std::span<const VisibilityMask> visibility,const RowFilter& eligible);
+
+private:
+    template<bool Filtered>
+    static std::vector<SegmentSearchHit> search_segments_impl(
+        std::span<const MemoryIndex* const> segments,
+        std::span<const float> query,SearchOptions options,
+        std::span<const VisibilityMask> visibility,const RowFilter& eligible);
+public:
     // Out-of-place encoded consolidation, in segment-list/row order.
     // Same compatibility and caller provenance/lifetime contract as search.
     // The owning result contains every eligible input row, including

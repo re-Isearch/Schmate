@@ -92,6 +92,9 @@ public:
     // Opt-in retained-shortlist filtering; ordinary search/feedback unchanged.
     std::vector<SearchResult> search_with_source_filter(
         const std::string& query,const BertIndex::SourceFilter& visible,size_t k=0);
+    // Opt-in source-aware coarse heap with the same managed pin/lock rules.
+    std::vector<SearchResult> search_with_competitive_filter(
+        const std::string& query,const BertIndex::SourceFilter& visible,size_t k=0);
 
     BertIndex & current_shard();
     BertIndex & get_shard(size_t i) const;

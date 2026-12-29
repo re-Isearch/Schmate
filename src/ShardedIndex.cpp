@@ -623,6 +623,17 @@ std::vector<SearchResult> ShardedIndex::search_with_source_filter(
     return shards.front()->knn_with_source_filter(query,visible,k);
 }
 
+std::vector<SearchResult> ShardedIndex::search_with_competitive_filter(
+    const std::string& query,const BertIndex::SourceFilter& visible,size_t k) {
+    if (!hare_reader_)
+        throw std::logic_error("Source filtering requires a managed HARE reader");
+    std::lock_guard<std::mutex> guard(mtx);
+    if (cfg.default_search_mode!=SearchModes::Knn)
+        throw std::invalid_argument("HARE reader currently supports kNN only");
+    refresh_hare_reader_locked();
+    return shards.front()->knn_with_competitive_filter(query,visible,k);
+}
+
 vector<SearchResult> ShardedIndex::radius(const string & query, float minScore) {
     require_graph_shards();
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.radius(query,minScore,ef);});

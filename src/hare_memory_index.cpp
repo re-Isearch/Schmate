@@ -801,6 +801,22 @@ std::vector<SegmentSearchHit> MemoryIndex::search_segments(
     std::span<const MemoryIndex* const> segments,
     std::span<const float> query, SearchOptions options,
     std::span<const VisibilityMask> visibility) {
+    return search_segments_impl<false>(segments,query,options,visibility,{});
+}
+
+std::vector<SegmentSearchHit> MemoryIndex::search_segments_filtered(
+    std::span<const MemoryIndex* const> segments,
+    std::span<const float> query,SearchOptions options,
+    std::span<const VisibilityMask> visibility,const RowFilter& eligible) {
+    if (!eligible) throw std::invalid_argument("HARE competitive search requires row predicate");
+    return search_segments_impl<true>(segments,query,options,visibility,eligible);
+}
+
+template<bool Filtered>
+std::vector<SegmentSearchHit> MemoryIndex::search_segments_impl(
+    std::span<const MemoryIndex* const> segments,
+    std::span<const float> query,SearchOptions options,
+    std::span<const VisibilityMask> visibility,const RowFilter& eligible) {
     // Validate the entire segment set and masks before preparing the query.
     // An empty segment still has a codec identity.
     const auto shape=checked_segments(segments,visibility);
@@ -815,7 +831,7 @@ std::vector<SegmentSearchHit> MemoryIndex::search_segments(
     std::vector<uint8_t> encoded(d.query_stride);
     d.codec.quantize_query(query.data(),encoded.data());
     const PreparedQuery prepared(d.spec.dimension,encoded);
-    const size_t c=std::min(options.candidates,total), k=std::min(options.k,c);
+    const size_t c=std::min(options.candidates,total);
     if (!c) return {};
 
     // This ordering is exactly the old (score,concatenated row) order,
@@ -843,10 +859,16 @@ std::vector<SegmentSearchHit> MemoryIndex::search_segments(
             if (!row_eligible(mask,row)) continue;
             const SegmentSearchHit hit{si,row,output[row]};
             if (ranked.size()<c) {
+                if constexpr (Filtered) {
+                    if (!eligible(si,row)) continue;
+                }
                 ranked.push_back(hit);
                 if (ranked.size()==c && c<total)
                     std::make_heap(ranked.begin(),ranked.end(),less);
             } else if (less(hit,ranked.front())) {
+                if constexpr (Filtered) {
+                    if (!eligible(si,row)) continue;
+                }
                 std::pop_heap(ranked.begin(),ranked.end(),less);
                 ranked.back()=hit;
                 std::push_heap(ranked.begin(),ranked.end(),less);
@@ -854,6 +876,9 @@ std::vector<SegmentSearchHit> MemoryIndex::search_segments(
         }
     }
 
+    // The predicate may leave fewer than k eligible rows, including zero.
+    const size_t k=std::min(options.k,ranked.size());
+    if (!k) return {};
     std::vector<uint8_t> prefix(d.coarse_stride);
     for (auto& hit : ranked) {
         const auto& source=*segments[hit.segment]->impl_;

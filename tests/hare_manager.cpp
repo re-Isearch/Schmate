@@ -584,6 +584,18 @@ void audit() {
             model.calls==filter_before+1 &&
             manager.search(name,"right")[0].label==1,
             "managed retained shortlist filtering or inference count");
+    attempts.clear();
+    const auto competitive_before=model.calls;
+    const auto competitive=index->search_with_competitive_filter("right",
+        [&](size_t label,const OffsetEntry& e) {
+            attempts.push_back(label);
+            return e.sid!=102;
+        });
+    require(attempts==std::vector<size_t>({0,1,2}) && competitive.size()==1 &&
+            competitive[0].label==filtered[0].label && competitive[0].score==filtered[0].score &&
+            competitive[0].text=="right second" && model.calls==competitive_before+1 &&
+            manager.search(name,"right")[0].label==1,
+            "managed competitive coarse filter or inference count");
     require(index->hare_source_capture_count()==captures,
             "unchanged query rebuilt source visibility or retained deletion feedback");
     index->refresh_hare_reader();

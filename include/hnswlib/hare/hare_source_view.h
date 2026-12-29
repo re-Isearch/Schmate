@@ -74,6 +74,16 @@ public:
         SearchOptions options,SentenceStore& source,const DistanceToScore& score,
         const SourceVisible& visible,uint32_t shard=0) const;
 
+    // Source-aware coarse heap: retain C live coarse candidates rather
+    // than C physical candidates. Test only competitive rows in physical
+    // scan order, intersecting with this immutable source view's masks.
+    // With a stable predicate this matches a prefiltered view's results.
+    // Callback may inspect more than C rows (at most once per eligible
+    // physical row). No text reads for rejected or evicted candidates.
+    std::vector<SearchResult> search_competitive_results(std::span<const float> query,
+        SearchOptions options,SentenceStore& source,const DistanceToScore& score,
+        const SourceVisible& visible,uint32_t shard=0) const;
+
     // Occasional metadata access scans the cached eligible rows rather
     // than maintaining another permanent label/SID index. No reads from
     // the mutable OBN slot at retrieval time.

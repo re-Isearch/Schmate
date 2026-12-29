@@ -98,6 +98,15 @@ public:
         std::span<const float> query, SearchOptions options,
         std::span<const VisibilityMask> visibility = {});
 
+    // Competitive coarse eligibility, with immutable bound source
+    // coordinates rather than numerical row locators. The caller supplies
+    // the base generation masks (including latest-label eligibility).
+    using SourceFilter=std::function<bool(size_t,const OffsetEntry&)>;
+    static std::vector<BoundSearchHit> search_segments_filtered(
+        std::span<const BoundSegment* const> segments,
+        std::span<const float> query,SearchOptions options,
+        std::span<const VisibilityMask> visibility,const SourceFilter& eligible);
+
     // Keep eligible encoded rows AND their associated offsets in the same
     // order, with original labels and all six OffsetEntry fields unchanged.
     // Unfiltered merge preserves even superseded rows. For filtered merge

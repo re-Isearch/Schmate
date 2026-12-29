@@ -94,6 +94,25 @@ std::vector<BoundSearchHit> BoundSegment::search_segments(
     return result;
 }
 
+std::vector<BoundSearchHit> BoundSegment::search_segments_filtered(
+    std::span<const BoundSegment* const> segments,
+    std::span<const float> query,SearchOptions options,
+    std::span<const VisibilityMask> visibility,const SourceFilter& eligible) {
+    if (!eligible) throw std::invalid_argument("HARE competitive search requires source predicate");
+    const auto numerical=numerical_segments(segments);
+    const auto hits=MemoryIndex::search_segments_filtered(numerical,query,options,visibility,
+        [&](size_t si,size_t row) {
+            const auto& segment=*segments[si];
+            return eligible(segment.labels_[row],segment.offsets_[row]);
+        });
+    std::vector<BoundSearchHit> result;
+    result.reserve(hits.size());
+    for (const auto& hit : hits)
+        result.push_back({hit,segments[hit.segment]->offsets_[hit.row],
+                          segments[hit.segment]->labels_[hit.row]});
+    return result;
+}
+
 BoundSegment BoundSegment::merge_segments(
     std::span<const BoundSegment* const> segments,size_t max_payload_bytes,
     std::span<const VisibilityMask> visibility) {

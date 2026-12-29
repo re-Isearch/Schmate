@@ -117,11 +117,9 @@ std::vector<BoundSearchHit> SourceView::search(std::span<const float> query,
     return BoundSegment::search_segments(pin_->segments(),query,options,masks_);
 }
 
-std::vector<SearchResult> SourceView::search_results(std::span<const float> query,
-    SearchOptions options,SentenceStore& source,const DistanceToScore& score,
-    uint32_t shard) const {
-    if (!score) throw std::invalid_argument("HARE search requires a score conversion");
-    const auto hits=search(query,options);
+namespace {
+std::vector<SearchResult> materialize_hits(std::span<const BoundSearchHit> hits,
+    SentenceStore& source,const SourceView::DistanceToScore& score,uint32_t shard) {
     std::vector<SearchResult> result;
     result.reserve(hits.size());
     for (const auto& hit : hits) {
@@ -139,6 +137,27 @@ std::vector<SearchResult> SourceView::search_results(std::span<const float> quer
     std::stable_sort(result.begin(),result.end(),
         [](const SearchResult& a,const SearchResult& b){ return a.score>b.score; });
     return result;
+}
+
+} // namespace
+
+std::vector<SearchResult> SourceView::search_results(std::span<const float> query,
+    SearchOptions options,SentenceStore& source,const DistanceToScore& score,
+    uint32_t shard) const {
+    if (!score) throw std::invalid_argument("HARE search requires a score conversion");
+    const auto hits=search(query,options);
+    return materialize_hits(hits,source,score,shard);
+}
+
+std::vector<SearchResult> SourceView::search_competitive_results(
+    std::span<const float> query,SearchOptions options,SentenceStore& source,
+    const DistanceToScore& score,const SourceVisible& visible,uint32_t shard) const {
+    if (!score || !visible)
+        throw std::invalid_argument("HARE competitive search requires score and source callbacks");
+    // Empty-manifest validation remains identical to ordinary search.
+    const auto hits=pin_->segments().empty()?search(query,options):
+        BoundSegment::search_segments_filtered(pin_->segments(),query,options,masks_,visible);
+    return materialize_hits(hits,source,score,shard);
 }
 
 std::vector<SearchResult> SourceView::search_filtered_results(

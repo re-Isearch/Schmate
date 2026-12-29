@@ -2329,6 +2329,16 @@ std::vector<SearchResult> BertIndex::knn_with_deletion_feedback(
 
 std::vector<SearchResult> BertIndex::knn_with_source_filter(
     const std::string& query,const SourceFilter& visible,size_t k) {
+    return hare_knn_source_filter_impl(query,visible,k,false);
+}
+
+std::vector<SearchResult> BertIndex::knn_with_competitive_filter(
+    const std::string& query,const SourceFilter& visible,size_t k) {
+    return hare_knn_source_filter_impl(query,visible,k,true);
+}
+
+std::vector<SearchResult> BertIndex::hare_knn_source_filter_impl(
+    const std::string& query,const SourceFilter& visible,size_t k,bool competitive) {
 #if defined(SCHMATE_ENABLE_HARE_READER)
     if (!visible)
         throw std::invalid_argument("HARE source filter callback is required");
@@ -2340,10 +2350,12 @@ std::vector<SearchResult> BertIndex::knn_with_source_filter(
     if (!current->size() || !is_valid_query(query)) return {};
     const auto embedding=encode_text(query,/*search=*/true);
     if (embedding.empty() || embedding.size()!=embedder.embedding_dim()) return {};
-    return current->search_filtered_results(embedding,options,*sentences,
-        [this](float dist){return score_from_dist(std::max(0.0f,dist));},visible);
+    const auto score=[this](float dist){return score_from_dist(std::max(0.0f,dist));};
+    if (competitive)
+        return current->search_competitive_results(embedding,options,*sentences,score,visible);
+    return current->search_filtered_results(embedding,options,*sentences,score,visible);
 #else
-    (void)query; (void)visible; (void)k;
+    (void)query; (void)visible; (void)k; (void)competitive;
     throw std::logic_error("HARE reader disabled");
 #endif
 }
