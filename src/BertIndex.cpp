@@ -1757,10 +1757,12 @@ void BertIndex::remove(size_t label) {
             throw std::out_of_range("HARE remove label out of range");
         if (!current.is_valid()) return; // already cleared, no duplicate free slot
         if (!persisted_count) throw std::logic_error("HARE live row count underflow");
-        offsets->set(label,{});
-        --persisted_count;
-        try { free_labels.push(label); }
-        catch (...) { hare_batch_poisoned_=true; throw; }
+        // A failed positional write can leave uncertain slot contents.
+        try {
+            offsets->set(label,{});
+            --persisted_count;
+            free_labels.push(label);
+        } catch (...) { hare_batch_poisoned_=true; throw; }
         ++dirty_count;
         if (cfg.flush_offsets_each) offsets->flush(label);
         return;

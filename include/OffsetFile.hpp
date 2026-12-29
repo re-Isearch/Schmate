@@ -65,7 +65,8 @@ public:
     // Are any source entries populated? An allocated .obn file can be empty.
     bool has_entries() const;
 
-    // iterate through all valid entries
+    // Iterate all valid entries. The reference is valid only during
+    // the callback (retained appended-tail entries may be copied).
     void for_each(const std::function<void(size_t label, const OffsetEntry &)> &fn) const;
 
     void add_offset(off_t offset); // Increase by offset the file_start and file_end
@@ -86,7 +87,10 @@ public:
     // As with try_get, independent writers must be externally excluded.
     std::vector<OffsetEntry> snapshot_prefix(size_t limit) const;
     // Legacy borrowed pointer: caller must externally exclude writes,
-    // resize and destruction for its entire lifetime. Prefer copied reads.
+    // resize, sync, other get_mut calls and destruction for its lifetime.
+    // A retained writer may refresh its mapping here; do not request an
+    // unmapped tail pointer from inside a locked iteration callback.
+    // Prefer copied reads.
     OffsetEntry* get_mut(size_t label) const;
 
     size_t entry_address(size_t label) const {
@@ -96,7 +100,8 @@ public:
 
     void set(size_t label, const OffsetEntry &entry);
     void flush(size_t label = 0);
-    // Checked whole-file mapping sync for an explicit publication boundary.
+    // Checked whole-file sync for an explicit publication boundary.
+    // Retained writers refresh the mapping once for an appended tail.
     void sync();
 
     bool validate_offsets(bool fix = false, bool verbose = true);
@@ -110,6 +115,10 @@ public:
 private:
     // Caller holds rwmutex exclusively.
     void resize_unlocked(size_t new_capacity);
+    void require_usable_unlocked() const;
+    void remap_unlocked() const;
+    void read_unlocked(size_t label,OffsetEntry& entry) const;
+    void write_unlocked(size_t label,const OffsetEntry& entry);
     size_t detect_used_entries() const;
     size_t capacity(size_t length = 0) const {
       if (length == 0) length = filesize;
@@ -122,8 +131,12 @@ private:
     bool read_only = false;
     bool retain_capacity = false;
     int fd = -1;
-    void *map = nullptr;
+    mutable void *map = nullptr;
+    // Retained writers keep a mapped prefix plus an exact on-disk tail.
+    mutable size_t mapped_bytes = 0;
     size_t filesize = 0;
+    bool positional_dirty = false;
+    bool write_failed = false;
     const size_t entry_size = sizeof(OffsetEntry);
     const size_t header_size = 16; // sizeof(magic) + sizeof(entry_size)
     size_t max_entries;
