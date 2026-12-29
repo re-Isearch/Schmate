@@ -1,5 +1,6 @@
 // Encoded queue, restart and interrupted-publication regression gate.
 #include "hnswlib/hare/hare_durable_append.h"
+#include "hnswlib/hare/hare_queue_contract.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
@@ -159,6 +160,82 @@ void prepared_audit() {
     check_bundle(*pin.segments()[0],rows);
 }
 
+void pending_prefix_audit() {
+    using Lock=hnswlib::hare::detail::SourceStateLock;
+    const TempDir tmp;
+    ManifestStore store(tmp.path);
+    store.initialize(spec);
+    const auto rows=make_rows(4);
+    const auto input=std::span<const float>(rows);
+    const std::string name="seg-dq-prefix";
+    std::unique_ptr<DurableAppend> queue;
+    std::unique_ptr<const DurableAppend::PendingPrefix> first,full;
+    {
+        const Lock lock(tmp.path,Lock::Mode::SharedTry);
+        require(!DurableAppend::pin_pending_prefix(tmp.path,spec,3*width,3*bound_metadata_bytes),
+                "missing queue yielded pending prefix");
+    }
+    {
+        const Lock lock(tmp.path,Lock::Mode::Exclusive);
+        queue=std::make_unique<DurableAppend>(tmp.path,3*width,3*bound_metadata_bytes,name,true);
+        append_rows(*queue,input.first(spec.dimension));
+    }
+    {
+        const Lock lock(tmp.path,Lock::Mode::SharedTry);
+        reject([&]{ (void)DurableAppend::pin_pending_prefix(tmp.path,spec,0,3*bound_metadata_bytes); });
+        reject([&]{ (void)DurableAppend::pin_pending_prefix(tmp.path,spec,3*width,0); });
+        first=DurableAppend::pin_pending_prefix(tmp.path,spec,3*width,3*bound_metadata_bytes);
+        require(first && first->name()==name && first->size()==1,"prefix length/name");
+    }
+    const auto check=[&](const DurableAppend::PendingPrefix& prefix,size_t count,size_t start) {
+        size_t visited=0;
+        prefix.visit([&](size_t label,const OffsetEntry& e) {
+            require(visited<count && label==1000+(start+visited)*3 &&
+                    same(e,entry(start+visited)),"pending prefix row association");
+            ++visited;
+        });
+        require(visited==count,"pending prefix visit length");
+    };
+    {
+        const Lock lock(tmp.path,Lock::Mode::Exclusive);
+        append_rows(*queue,input.subspan(spec.dimension,2*spec.dimension),1);
+    }
+    // A later append does not extend an existing captured prefix.
+    check(*first,1,0);
+    {
+        const Lock lock(tmp.path,Lock::Mode::SharedTry);
+        full=DurableAppend::pin_pending_prefix(tmp.path,spec,3*width,3*bound_metadata_bytes);
+        require(full && full->size()==3,"fresh pending prefix missed suffix");
+        size_t visited=0;
+        const auto inspected=DurableAppend::inspect_pending(tmp.path,spec,3*width,
+            3*bound_metadata_bytes,[&](size_t label,const OffsetEntry& e) {
+                require(label==1000+visited*3 && same(e,entry(visited)),"inspection adapter");
+                ++visited;
+            });
+        require(inspected && *inspected==name && visited==3,"inspection adapter length");
+    }
+    // Publication unlinks the old queue, not its open inode. Starting
+    // the next batch must not change either older captured prefix.
+    require(bool(queue->flush()),"prefix fixture publish");
+    require(!std::filesystem::exists(queue_path(tmp.path,name)),"old pending file not removed");
+    {
+        const Lock lock(tmp.path,Lock::Mode::Exclusive);
+        queue->begin_next();
+        append_rows(*queue,input.last(spec.dimension),3);
+    }
+    check(*first,1,0);
+    check(*full,3,0);
+    {
+        const Lock lock(tmp.path,Lock::Mode::SharedTry);
+        const auto next=DurableAppend::pin_pending_prefix(tmp.path,spec,3*width,3*bound_metadata_bytes);
+        require(next && next->name()!=name && next->size()==1,"new pending prefix identity");
+        check(*next,1,3);
+    }
+    require(bool(queue->flush()),"second prefix fixture publish");
+    queue.reset();
+    check(*full,3,0);
+}
+
 void restart_audit() {
     const TempDir tmp;
     ManifestStore store(tmp.path);
@@ -303,6 +380,21 @@ void corruption_audit() {
       bad.replace(64,record,good.substr(64+record,record));
       bad.replace(64+record,record,good.substr(64,record));
       malformed(bad); }
+    // Capture a structurally valid but corrupt record prefix. Header
+    // admission alone must never be treated as full record validation.
+    {
+        auto bad=good;
+        bad[64+width]^=1;
+        write_file(path,bad);
+        std::unique_ptr<const DurableAppend::PendingPrefix> prefix;
+        {
+            const hnswlib::hare::detail::SourceStateLock state(tmp.path,
+                hnswlib::hare::detail::SourceStateLock::Mode::SharedTry);
+            prefix=DurableAppend::pin_pending_prefix(tmp.path,spec,2*width,2*bound_metadata_bytes);
+        }
+        require(prefix && prefix->size()==2,"corrupt prefix header fixture");
+        reject([&]{ prefix->visit([](size_t,const OffsetEntry&){}); });
+    }
     write_file(path,good);
     // A valid but unrelated bundle at the fixed name cannot be mistaken
     // for a previous publication, even with identical numerical codes.
@@ -355,6 +447,7 @@ void process_exit_audit() {
 int main() {
     try {
         prepared_audit();
+        pending_prefix_audit();
         restart_audit();
         interrupted_publication(false);
         interrupted_publication(true);

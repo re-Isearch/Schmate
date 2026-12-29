@@ -756,17 +756,19 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view_impl(
         // Publication after that read cannot invalidate this old pin.
         return previous;
     }
+    const auto pending=hare::DurableAppend::pin_pending_prefix(root,active.spec,
+        max_staged_bytes,max_metadata_bytes);
     std::unordered_set<size_t> pending_labels;
-    const auto pending=hare::DurableAppend::inspect_pending(root,active.spec,
-        max_staged_bytes,max_metadata_bytes,[&](size_t label,const OffsetEntry& e) {
+    const auto collect_pending=[&] {
+        if (!pending) return;
+        pending->visit([&](size_t label,const OffsetEntry& e) {
             if (!e.is_valid() || !pending_labels.insert(label).second)
                 throw std::invalid_argument("Invalid or repeated pending HARE label");
         });
-    // A committed but not yet removed pending file is not a visibility
-    // barrier. The manifest binds the immutable committed bundle.
-    if (pending) {
+        // A committed but not yet removed pending file is not a visibility
+        // barrier. The manifest binds the immutable committed bundle.
         for (const auto& entry : active.entries) {
-            if (entry.name!=*pending) continue;
+            if (entry.name!=pending->name()) continue;
             if (entry.rows!=pending_labels.size() || &entry!=&active.entries.back())
                 throw std::invalid_argument("HARE committed pending descriptor mismatch");
             // Refuse an inconsistent committed pending label set.
@@ -777,7 +779,10 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view_impl(
                 throw std::invalid_argument("HARE committed pending label mismatch");
             break;
         }
-    }
+    };
+    // Preserve the public arbitrary-predicate and sparse capture path:
+    // all queue validation and source traversal still occur under SH.
+    if (!copy_prefix) collect_pending();
     const auto path=name+IndexFileExtensions::offsets;
     std::unique_ptr<OffsetFile> snapshot;
     if (std::filesystem::exists(path) || std::filesystem::is_symlink(path))
@@ -795,15 +800,17 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view_impl(
     if (copy_prefix) {
         // Managed dense-label reader: the caller proved this prefix
         // covers every label of the pin and is bounded by physical rows.
-        // Capture the OBN and pending suppression together under SH,
-        // then release SH before allocating/building latest-label masks.
+        // Pin the complete pending prefix and copy the OBN under SH,
+        // then release SH before scanning records and building masks.
         if (snapshot) copied=snapshot->snapshot_prefix(*copy_prefix);
         snapshot.reset();
         verify_manifest();
         state.reset();
         // Subsequent source mutation cannot alter copied offsets, the
-        // captured pending set, or this immutable pin. The saved token
-        // identifies the capture point, not the end of mask construction.
+        // captured complete record prefix, or this immutable pin. The
+        // saved token identifies the capture point, not the end of mask
+        // construction. The descriptor remains readable after unlink.
+        collect_pending();
     }
     if (copy_prefix) {
         // Fold pending suppression into the private dense snapshot

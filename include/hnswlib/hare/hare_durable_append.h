@@ -42,6 +42,36 @@ public:
     // building a corpus. No reentrant queue operations in the callback.
     void visit_pending(const std::function<void(size_t,const OffsetEntry&)>& visit);
 
+    // Pin the current complete pending prefix by read-only descriptor,
+    // validated header, and captured row count. The caller must hold
+    // source SH while pinning and capturing the associated OBN state.
+    // Once pinned, the complete records in this prefix are immutable:
+    // cooperating writers append only beyond it, roll back only their
+    // failed suffix write, and unlink rather than rewrite on flush.
+    // visit() can therefore check the prefix after source SH is released,
+    // even after publication, unlink and creation of a new queue.
+    // No deferred owner lock, no mapping, no copy of the encoded corpus.
+    // The caller must validate its manifest at the capture boundary.
+    class PendingPrefix {
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+        friend class DurableAppend;
+        explicit PendingPrefix(std::unique_ptr<Impl> impl);
+    public:
+        ~PendingPrefix();
+        PendingPrefix(const PendingPrefix&)=delete;
+        PendingPrefix& operator=(const PendingPrefix&)=delete;
+        const std::string& name() const noexcept;
+        size_t size() const noexcept;
+        // Full existing per-record validation; visitor effects remain
+        // provisional until the entire visit succeeds. No external
+        // in-place edits or truncation of the captured prefix supported.
+        void visit(const std::function<void(size_t,const OffsetEntry&)>& visit) const;
+    };
+    static std::unique_ptr<const PendingPrefix> pin_pending_prefix(
+        const std::filesystem::path& root,IndexSpec spec,
+        size_t max_staged_bytes,size_t max_metadata_bytes);
+
     // Independent read-only inspection; no deferred owner lock, no queue
     // creation or mutation. Caller must hold the cooperating source-state
     // shared lock so records cannot be appended while inspected. Queue

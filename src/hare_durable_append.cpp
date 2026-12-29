@@ -413,34 +413,70 @@ void DurableAppend::visit_pending(const std::function<void(size_t,const OffsetEn
               decode_offset(d.record.data()+d.code_width));
     }
 }
+struct DurableAppend::PendingPrefix::Impl {
+    const std::string name;
+    const EncodedBatchBuilder encoder;
+    const size_t code_width,width;
+    const std::array<uint8_t,header_size> header;
+    Fd fd;
+    size_t rows=0;
+
+    Impl(const std::filesystem::path& root,std::string batch,IndexSpec spec,
+         size_t code_budget,size_t metadata_budget)
+        : name(std::move(batch)),encoder(spec,code_budget),
+          code_width(encoder.record_bytes()),width(code_width+metadata_size+checksum_size),
+          header(make_header(spec,name,code_width)),
+          fd(::open(detail::pending_path(root,name).c_str(),
+                    O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK)) {
+        if (fd.get()<0) io_error("HARE pending queue inspection open");
+        const size_t max_rows=std::min({code_budget/code_width,
+            metadata_budget/metadata_size,
+            static_cast<size_t>((std::numeric_limits<off_t>::max()-header_size)/width)});
+        // Capture the complete prefix length while the source lock
+        // excludes appends. Never reread its length after releasing SH.
+        rows=check_queue_header(fd.get(),header,width,max_rows);
+    }
+};
+DurableAppend::PendingPrefix::PendingPrefix(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+DurableAppend::PendingPrefix::~PendingPrefix()=default;
+const std::string& DurableAppend::PendingPrefix::name() const noexcept { return impl_->name; }
+size_t DurableAppend::PendingPrefix::size() const noexcept { return impl_->rows; }
+
+void DurableAppend::PendingPrefix::visit(
+    const std::function<void(size_t,const OffsetEntry&)>& visit) const {
+    if (!visit) throw std::invalid_argument("missing HARE pending visitor");
+    const auto& d=*impl_;
+    std::vector<uint8_t> record(d.width);
+    for (size_t i=0;i<d.rows;++i) {
+        read_checked_record(d.fd.get(),i,record,d.header,d.encoder);
+        visit(static_cast<size_t>(get(record.data()+d.code_width+36,8)),
+              decode_offset(record.data()+d.code_width));
+    }
+}
+
+std::unique_ptr<const DurableAppend::PendingPrefix> DurableAppend::pin_pending_prefix(
+    const std::filesystem::path& root,IndexSpec spec,
+    size_t max_staged_bytes,size_t max_metadata_bytes) {
+    auto name=find_pending(root);
+    if (!name) return {};
+    if (std::endian::native!=std::endian::little ||
+        sizeof(float)!=4 || !std::numeric_limits<float>::is_iec559)
+        throw std::runtime_error("HARE durable queue requires LE IEEE binary32");
+    return std::unique_ptr<const PendingPrefix>(new PendingPrefix(
+        std::make_unique<PendingPrefix::Impl>(root,std::move(*name),spec,
+                                             max_staged_bytes,max_metadata_bytes)));
+}
+
 std::optional<std::string> DurableAppend::inspect_pending(
     const std::filesystem::path& root,IndexSpec spec,
     size_t max_staged_bytes,size_t max_metadata_bytes,
     const std::function<void(size_t,const OffsetEntry&)>& visit) {
     if (!visit) throw std::invalid_argument("missing HARE pending visitor");
-    const auto name=find_pending(root);
-    if (!name) return std::nullopt;
-    if (std::endian::native!=std::endian::little ||
-        sizeof(float)!=4 || !std::numeric_limits<float>::is_iec559)
-        throw std::runtime_error("HARE durable queue requires LE IEEE binary32");
-    const EncodedBatchBuilder encoder(spec,max_staged_bytes);
-    const size_t code_width=encoder.record_bytes();
-    const size_t width=code_width+metadata_size+checksum_size;
-    const auto header=make_header(spec,*name,code_width);
-    const size_t max_rows=std::min({max_staged_bytes/code_width,
-        max_metadata_bytes/metadata_size,
-        static_cast<size_t>((std::numeric_limits<off_t>::max()-header_size)/width)});
-    Fd fd(::open(detail::pending_path(root,*name).c_str(),
-                 O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
-    if (fd.get()<0) io_error("HARE pending queue inspection open");
-    const size_t rows=check_queue_header(fd.get(),header,width,max_rows);
-    std::vector<uint8_t> record(width);
-    for (size_t i=0;i<rows;++i) {
-        read_checked_record(fd.get(),i,record,header,encoder);
-        visit(static_cast<size_t>(get(record.data()+code_width+36,8)),
-              decode_offset(record.data()+code_width));
-    }
-    return name;
+    const auto prefix=pin_pending_prefix(root,spec,max_staged_bytes,max_metadata_bytes);
+    if (!prefix) return std::nullopt;
+    prefix->visit(visit);
+    return prefix->name();
 }
 
 void DurableAppend::append(std::span<const float> row,size_t label,const OffsetEntry& offset) {
