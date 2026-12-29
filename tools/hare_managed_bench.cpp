@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <queue>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -78,15 +79,24 @@ struct Options {
     // A nonzero batch count selects the concurrent process workload.
     size_t batches=0,batch_rows=100,recycle_rows=50,pause_ms=25,deadline_seconds=300;
     bool consolidate=false,append_only=false;
+    // Fixed live corpus plus synthetic, logically deleted old versions.
+    bool tombstone_mode=false,clustered=false;
+    size_t dead_rows=0,hot_queries=0;
 };
 Options parse(int argc,char** argv) {
     Options o;
     if (argc==2 && (std::string(argv[1])=="--smoke" ||
                    std::string(argv[1])=="--concurrent-smoke" ||
-                   std::string(argv[1])=="--append-only-smoke")) {
+                   std::string(argv[1])=="--append-only-smoke" ||
+                   std::string(argv[1])=="--tombstone-smoke" ||
+                   std::string(argv[1])=="--tombstone-clustered-smoke")) {
         o.n=127; o.q=7; o.k=5; o.c=20; o.repeats=1; o.segment_rows=39;
         o.pageable=true; o.smoke=true;
-        if (std::string(argv[1])!="--smoke") {
+        const std::string mode(argv[1]);
+        if (mode=="--tombstone-smoke" || mode=="--tombstone-clustered-smoke") {
+            o.tombstone_mode=true; o.clustered=mode=="--tombstone-clustered-smoke";
+            o.dead_rows=64; o.hot_queries=1;
+        } else if (mode!="--smoke") {
             o.append_only=std::string(argv[1])=="--append-only-smoke";
             o.batches=3; o.batch_rows=8; o.recycle_rows=o.append_only?0:4;
             o.pause_ms=10; o.consolidate=true; o.deadline_seconds=30;
@@ -98,7 +108,9 @@ Options parse(int argc,char** argv) {
             "usage: hare_managed_bench N Q k C repeats base.fvecs query.fvecs "
             "[--segment-rows N] [--pageable] [--samples] "
             "[--concurrent-batches B --batch-rows R --recycle-rows R "
-            "--pause-ms P --consolidate --deadline-seconds S --append-only] | --smoke | --concurrent-smoke | --append-only-smoke");
+            "--pause-ms P --consolidate --deadline-seconds S --append-only] "
+            "[--tombstones N --tombstone-pattern scattered|clustered --hot-queries Q] "
+            "| --smoke | --concurrent-smoke | --append-only-smoke | --tombstone-smoke | --tombstone-clustered-smoke");
     o.n=positive(argv[1]); o.q=positive(argv[2]); o.k=positive(argv[3]);
     o.c=positive(argv[4]); o.repeats=positive(argv[5]);
     o.base=argv[6]; o.queries=argv[7]; o.segment_rows=o.n;
@@ -115,6 +127,18 @@ Options parse(int argc,char** argv) {
         else if (flag=="--deadline-seconds" && i+1<argc) o.deadline_seconds=positive(argv[++i]);
         else if (flag=="--consolidate") o.consolidate=true;
         else if (flag=="--append-only") o.append_only=true;
+        else if (flag=="--tombstones" && i+1<argc) {
+            o.tombstone_mode=true; o.dead_rows=nonnegative(argv[++i]);
+        } else if (flag=="--tombstone-pattern" && i+1<argc) {
+            const std::string pattern(argv[++i]);
+            if (pattern!="scattered" && pattern!="clustered")
+                throw std::invalid_argument("tombstone pattern must be scattered or clustered");
+            o.clustered=pattern=="clustered";
+            o.tombstone_mode=true;
+        } else if (flag=="--hot-queries" && i+1<argc) {
+            o.hot_queries=positive(argv[++i]);
+            o.tombstone_mode=true;
+        }
         else throw std::invalid_argument("unknown or incomplete benchmark option: "+flag);
     }
     if (!(o.k<=o.c && o.c<=o.n))
@@ -125,6 +149,16 @@ Options parse(int argc,char** argv) {
         std::max(sizeof(OffsetEntry),text_bytes);
     if (o.n>limit)
         throw std::length_error("fixture exceeds existing source coordinate range");
+    if (o.tombstone_mode) {
+        if (o.batches || o.consolidate || o.append_only)
+            throw std::invalid_argument("tombstone experiment is static, with implicit append-only policy");
+        if (o.dead_rows>limit-o.n || o.dead_rows>std::numeric_limits<size_t>::max()-o.n ||
+            1+(o.n+o.dead_rows-1)/o.segment_rows>max_segments)
+            throw std::length_error("tombstone fixture exceeds row/segment bounds");
+        if (!o.hot_queries) o.hot_queries=std::max(size_t(1),o.q/4);
+        if (o.hot_queries>o.q)
+            throw std::invalid_argument("hot queries exceed query count");
+    }
     if (o.append_only && (!o.batches || o.recycle_rows))
         throw std::invalid_argument("--append-only requires concurrent batches and --recycle-rows 0");
     if (o.batches) {
@@ -234,7 +268,8 @@ struct FvecEmbedder final : SBertGGML {
     }
 };
 
-size_t build_fixture(const Options& o,const std::string& name,Fvecs& base,
+template<class ReadRow>
+size_t build_fixture(const Options& o,const std::string& name,ReadRow&& read_row,
     const HnswConfig& cfg,IndexSpec spec,size_t stride) {
     const auto root=fs::path(name+".hare");
     fs::create_directory(root);
@@ -259,7 +294,7 @@ size_t build_fixture(const Options& o,const std::string& name,Fvecs& base,
         metadata.reserve(count); labels.reserve(count);
         for (size_t i=0;i<count;++i) {
             const size_t label=first+i;
-            base.read(row);
+            read_row(label,row);
             builder.append(row);
             const auto text=row_text(label);
             const int64_t start=source.append(text);
@@ -877,6 +912,305 @@ void run_concurrent(const Options& o,const std::string& name,FvecEmbedder& model
                  "match independent full capture.\n";
 }
 
+// Logical-tombstone workload. The live corpus and its exact nearest
+// neighbors never change. Old versions occupy a dense label/GP prefix;
+// their simulated MDT deletion status is separate from OBN and the pin.
+// Scattered versions choose anchors uniformly in the live corpus;
+// clustered versions choose from the exact live top-k of the first H
+// query rows. The latter is a deliberate query-conditioned stress test,
+// not an unbiased model of document updates or future query frequency.
+constexpr uint32_t version_seed=20261229u;
+constexpr double version_drift=0.02;
+constexpr size_t feedback_retries=8;
+
+struct TombstoneSample {
+    double ms=0.0,recall=0.0;
+    size_t first_hits=0,first_dead=0,batches=0,dead_hits=0,returned=0;
+};
+
+void run_tombstones(const Options& o,const std::string& name,Fvecs& base,
+    FvecEmbedder& model,HnswConfig& cfg,IndexSpec spec,size_t stride,
+    std::span<const float> queries) {
+    const size_t d=spec.dimension,physical=o.n+o.dead_rows;
+    const auto payload=product(physical,stride);
+    const auto metadata=product(physical,bound_metadata_bytes);
+    const auto measured=product(o.q,o.repeats);
+    const auto warmup=std::min(size_t(20),o.q);
+    const auto residency=o.pageable?ResidencyPolicy::Pageable:ResidencyPolicy::LockCoarse;
+    std::vector<std::vector<size_t>> oracle(o.q);
+    const auto oracle_start=Clock::now();
+    double oracle_ms=0.0,fixture_ms=0.0;
+    size_t segments=0,distinct_anchors=0;
+    {
+        // Raw normalized base vectors are temporary fixture/oracle memory
+        // only. Release them before timing; the reader has no FP32 sidecar.
+        std::vector<float> live(product(o.n,d));
+        for (size_t i=0;i<o.n;++i)
+            base.read(std::span<float>(live).subspan(i*d,d));
+        const auto live_row=[&](size_t i) {
+            return std::span<const float>(live).subspan(i*d,d);
+        };
+        // Exact squared L2 in FP64 on the normalized FP32 inputs. Ties
+        // broken by original live-row ordinal; no HARE scoring involved.
+        for (size_t q=0;q<o.q;++q) {
+            const auto query=queries.subspan(q*d,d);
+            using Neighbor=std::pair<double,size_t>;
+            std::priority_queue<Neighbor> nearest;
+            for (size_t i=0;i<o.n;++i) {
+                const auto row=live_row(i);
+                double distance=0.0;
+                for (size_t j=0;j<d;++j) {
+                    const double delta=double(query[j])-double(row[j]);
+                    distance+=delta*delta;
+                }
+                const Neighbor hit{distance,i};
+                if (nearest.size()<o.k) nearest.push(hit);
+                else if (hit<nearest.top()) {
+                    nearest.pop();
+                    nearest.push(hit);
+                }
+            }
+            auto& labels=oracle[q];
+            labels.resize(o.k);
+            for (size_t i=o.k;i>0;--i) {
+                labels[i-1]=nearest.top().second+o.dead_rows;
+                nearest.pop();
+            }
+        }
+        oracle_ms=elapsed(oracle_start);
+        std::vector<size_t> hot;
+        if (o.clustered) {
+            hot.reserve(product(o.hot_queries,o.k));
+            for (size_t q=0;q<o.hot_queries;++q)
+                for (size_t label : oracle[q]) hot.push_back(label-o.dead_rows);
+        }
+        std::mt19937 rng(version_seed);
+        const auto draw=[&](size_t count) {
+            const uint64_t bits=(uint64_t(rng())<<32)|uint64_t(rng());
+            return static_cast<size_t>(bits%count);
+        };
+        std::vector<size_t> anchors(o.dead_rows);
+        std::vector<bool> used(o.n,false);
+        for (auto& i : anchors) {
+            i=o.clustered?hot[draw(hot.size())]:draw(o.n);
+            if (!used[i]) { used[i]=true; ++distinct_anchors; }
+        }
+        std::vector<double> noise(d);
+        Options fixture=o;
+        fixture.n=physical;
+        fixture.append_only=true;
+        const auto build_start=Clock::now();
+        segments=build_fixture(fixture,name,[&](size_t label,std::span<float> row) {
+            if (label>=o.dead_rows) {
+                const auto original=live_row(label-o.dead_rows);
+                std::copy(original.begin(),original.end(),row.begin());
+                return;
+            }
+            const auto original=live_row(anchors[label]);
+            // Near duplicates, not identical copies with artificial
+            // distance ties. Add a fixed-length random perturbation and
+            // renormalize; live vectors themselves are unchanged.
+            double noise2=0.0;
+            for (double& v : noise) {
+                v=double(int(rng()%2049)-1024);
+                noise2+=v*v;
+            }
+            if (noise2==0.0) { noise.front()=1.0; noise2=1.0; }
+            const double scale=version_drift/std::sqrt(noise2);
+            double norm2=0.0;
+            for (size_t j=0;j<d;++j) {
+                row[j]=static_cast<float>(double(original[j])+scale*noise[j]);
+                norm2+=double(row[j])*row[j];
+            }
+            const double inv=1.0/std::sqrt(norm2);
+            for (float& v : row) v=static_cast<float>(double(v)*inv);
+        },cfg,spec,stride);
+        fixture_ms=elapsed(build_start);
+    }
+
+    ManifestStore store(name+".hare");
+    HareReadLimits limits;
+    limits.max_payload_bytes=payload;
+    limits.max_metadata_bytes=metadata;
+    limits.max_pending_code_bytes=0;
+    limits.max_pending_metadata_bytes=0;
+    limits.pageable=o.pageable;
+    std::cout << std::fixed << std::setprecision(6)
+              << "HARE logical tombstone benchmark; normalized fvecs, R6, QU8/T16 precise\n"
+              << "live_rows=" << o.n << " dead_rows=" << o.dead_rows
+              << " physical_rows=" << physical
+              << " dead_fraction=" << double(o.dead_rows)/physical
+              << " physical_amplification=" << double(physical)/o.n
+              << " pattern=" << (o.clustered?"clustered":"scattered")
+              << " distinct_version_anchors=" << distinct_anchors
+              << " target_queries=" << o.hot_queries
+              << " version_seed=" << version_seed << " pre_normalization_drift=" << version_drift << '\n'
+              << "Q=" << o.q << " D=" << d << " k=" << o.k << " C=" << o.c
+              << " repeats=" << o.repeats << " seed=" << transform_seed
+              << " segments=" << segments << " segment_rows=" << o.segment_rows
+              << " residency=" << (o.pageable?"pageable":"lock_coarse")
+              << " deletion_threshold=" << cfg.deletion_threshold_pc
+              << " max_retries=" << feedback_retries << " warmup=" << warmup << '\n'
+              << "base=" << std::quoted(o.base.string())
+              << " query=" << std::quoted(o.queries.string()) << '\n'
+              << "payload_bytes=" << payload << " serialized_metadata_bytes=" << metadata
+              << " exact_oracle_ms=" << oracle_ms << " fixture_build_ms=" << fixture_ms << '\n';
+
+    constexpr std::array<const char*,3> names{"known_live","filter_only","lazy_retry"};
+    std::array<std::vector<TombstoneSample>,names.size()> samples;
+    for (auto& s : samples) s.reserve(measured);
+    // Rotate stage order. Only one admitted pin at a time, as in the
+    // existing managed benchmark. No mutation, OBN reconciliation or
+    // previous-query exclusion cache in any timed path.
+    for (size_t rep=0;rep<o.repeats;++rep) {
+        for (size_t turn=0;turn<names.size();++turn) {
+            const size_t mode=(turn+rep)%names.size();
+            const auto measure=[&](auto&& search) {
+                const auto one=[&](size_t q,bool timed) {
+                    model.selected=queries.subspan(q*d,d);
+                    TombstoneSample s;
+                    const BertIndex::DeletionFeedback feedback=
+                        [&](const std::vector<SearchResult>& hits) {
+                            std::vector<size_t> deleted;
+                            for (const auto& hit : hits) {
+                                require(hit.label<physical &&
+                                    hit.sentence_id==static_cast<int64_t>(hit.label+1),
+                                    "tombstone feedback source association mismatch");
+                                // Simulated MDT lookup by source SID,
+                                // not physical removal or a mutable slot.
+                                if (static_cast<size_t>(hit.sentence_id)<=o.dead_rows)
+                                    deleted.push_back(hit.label);
+                            }
+                            if (!s.batches) {
+                                s.first_hits=hits.size();
+                                s.first_dead=deleted.size();
+                            }
+                            ++s.batches;
+                            s.dead_hits+=deleted.size();
+                            return deleted;
+                        };
+                    const auto start=Clock::now();
+                    const auto hits=search(feedback);
+                    s.ms=elapsed(start);
+                    const auto labels=public_labels(hits,physical);
+                    auto sorted=labels;
+                    std::sort(sorted.begin(),sorted.end());
+                    require(std::adjacent_find(sorted.begin(),sorted.end())==sorted.end(),
+                            "duplicate live result label");
+                    s.returned=labels.size();
+                    require(s.batches>=1 && s.batches<=(mode==2?1+feedback_retries:1) &&
+                            s.returned<=o.k && s.first_hits==o.k,
+                            "unexpected logical deletion search batch");
+                    size_t correct=0;
+                    for (size_t label : labels) {
+                        require(label>=o.dead_rows,"tombstoned row escaped result filtering");
+                        correct+=std::find(oracle[q].begin(),oracle[q].end(),label)!=oracle[q].end();
+                    }
+                    s.recall=double(correct)/o.k;
+                    if (mode==0)
+                        require(s.returned==o.k && !s.dead_hits,"known-live reference incomplete");
+                    if (mode==1)
+                        require(s.returned+s.first_dead==o.k,"filter-only count mismatch");
+                    if (!o.dead_rows)
+                        require(s.returned==o.k && s.batches==1 && !s.dead_hits,
+                                "clean corpus retried or lost a result");
+                    if (timed) samples[mode].push_back(s);
+                };
+                for (size_t q=0;q<warmup;++q) one(q,false);
+                for (size_t q=0;q<o.q;++q) one(q,true);
+            };
+            const auto admission=Clock::now();
+            if (mode==0) {
+                const auto pin=std::shared_ptr<const PinnedGeneration>(
+                    new PinnedGeneration(store.pin(payload,metadata,residency)));
+                if (rep==0) {
+                    const auto full=BertIndex::capture_hare_view(name,pin,0,0,
+                        [](size_t,const OffsetEntry&){return true;});
+                    require(full->size()==physical,"tombstone fixture lost a physical source row");
+                }
+                const auto view=std::make_shared<const SourceView>(pin,
+                    [&](size_t,const OffsetEntry& e) {
+                        return static_cast<uint64_t>(e.sid)>o.dead_rows;
+                    });
+                require(view->size()==o.n,"known-live mask population mismatch");
+                BertIndex reader(model,cfg,name,BertIndex::HareReadOnly{view});
+                std::cout << "tombstone_admission," << rep+1 << ',' << names[mode] << ','
+                          << elapsed(admission) << '\n';
+                measure([&](const BertIndex::DeletionFeedback& feedback) {
+                    return reader.knn_with_deletion_feedback("benchmark query",feedback,0,o.k);
+                });
+            } else {
+                BertIndexManager manager(model,cfg,1,true);
+                manager.set_hare_read_limits(limits);
+                auto* reader=manager.get(name);
+                require(reader && reader->is_hare_append_only() &&
+                        reader->hare_source_capture_count()==1 &&
+                        reader->get_shard(0).size()==physical,"wrong tombstone reader policy");
+                std::cout << "tombstone_admission," << rep+1 << ',' << names[mode] << ','
+                          << elapsed(admission) << '\n';
+                measure([&](const BertIndex::DeletionFeedback& feedback) {
+                    return reader->search_with_deletion_feedback("benchmark query",feedback,
+                        mode==1?0:feedback_retries,o.k);
+                });
+                require(reader->hare_source_capture_count()==1,
+                        "logical feedback invalidated the committed source view");
+            }
+        }
+    }
+    for (const auto& s : samples) require(s.size()==measured,"missing tombstone timing samples");
+    for (size_t i=0;i<measured;++i) {
+        require(samples[1][i].first_dead==samples[2][i].first_dead,
+                "retry changed the first batch's tombstone count");
+        if (!o.dead_rows)
+            require(samples[0][i].recall==samples[1][i].recall &&
+                    samples[1][i].recall==samples[2][i].recall,
+                    "clean retrieval policies disagree on live recall");
+    }
+    std::cout << "tombstone_summary,mode,query_group,samples,mean_recall_at_k,"
+                 "mean_returned,complete_requests,first_batch_dead_hits,all_dead_hits,"
+                 "requests_with_dead_hits,requests_retried,total_retries,max_retries,"
+                 "mean_ms,p50_ms,p95_ms,p99_ms,max_ms\n";
+    for (size_t mode=0;mode<names.size();++mode) {
+        for (size_t group=0;group<3;++group) {
+            std::vector<double> times;
+            double recall=0.0;
+            size_t returned=0,complete=0,first_dead=0,dead=0,affected=0,retried=0,retries=0,max_retry=0;
+            for (size_t i=0;i<measured;++i) {
+                const bool target=i%o.q<o.hot_queries;
+                if ((group==1 && !target) || (group==2 && target)) continue;
+                const auto& s=samples[mode][i];
+                times.push_back(s.ms);
+                recall+=s.recall; returned+=s.returned; complete+=s.returned==o.k;
+                first_dead+=s.first_dead; dead+=s.dead_hits; affected+=s.first_dead!=0;
+                retried+=s.batches>1; retries+=s.batches-1;
+                max_retry=std::max(max_retry,s.batches-1);
+            }
+            if (times.empty()) continue;
+            const size_t count=times.size();
+            std::cout << "tombstone_summary," << names[mode] << ','
+                      << (group==0?"all":group==1?"target":"other") << ','
+                      << count << ',' << recall/count << ',' << double(returned)/count << ','
+                      << complete << ',' << first_dead << ',' << dead << ',' << affected << ','
+                      << retried << ',' << retries << ',' << max_retry;
+            print_latencies(times);
+            std::cout << '\n';
+        }
+    }
+    if (o.samples) {
+        std::cout << "tombstone_sample,mode,repeat,query,first_hits,first_dead,batches,"
+                     "all_dead_hits,returned,recall_at_k,ms\n";
+        for (size_t mode=0;mode<names.size();++mode)
+            for (size_t i=0;i<measured;++i) {
+                const auto& s=samples[mode][i];
+                std::cout << "tombstone_sample," << names[mode] << ',' << i/o.q+1 << ','
+                          << i%o.q << ',' << s.first_hits << ',' << s.first_dead << ','
+                          << s.batches << ',' << s.dead_hits << ',' << s.returned << ','
+                          << s.recall << ',' << s.ms << '\n';
+            }
+    }
+    std::cout << "Logical tombstone source associations verified; committed views unchanged.\n";
+}
+
 void run(Options o) {
     if (std::endian::native!=std::endian::little ||
         sizeof(float)!=4 || !std::numeric_limits<float>::is_iec559)
@@ -915,8 +1249,13 @@ void run(Options o) {
     cfg.default_k=o.k;
     require(cfg.validate(),"invalid benchmark HARE config");
     const auto name=(scratch.path/"index").string();
+    if (o.tombstone_mode) {
+        run_tombstones(o,name,base,model,cfg,spec,stride,query_values);
+        return;
+    }
     const auto build_start=Clock::now();
-    const size_t segment_count=build_fixture(o,name,base,cfg,spec,stride);
+    const size_t segment_count=build_fixture(o,name,
+        [&](size_t,std::span<float> row){ base.read(row); },cfg,spec,stride);
     const double build_ms=elapsed(build_start);
     ManifestStore store(name+".hare");
     HareReadLimits limits;
