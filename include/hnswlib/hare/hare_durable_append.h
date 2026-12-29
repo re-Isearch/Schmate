@@ -53,6 +53,28 @@ public:
         size_t max_staged_bytes,size_t max_metadata_bytes,
         const std::function<void(size_t,const OffsetEntry&)>& visit);
     void append(std::span<const float> row,size_t label,const OffsetEntry& offset);
+
+    // One opaque, owned encoded row; no pending record, label allocation,
+    // revision change or source write. The serialized queue owner may
+    // prepare it before taking the source-state exclusive lock, then
+    // append it under that lock with its actual label and coordinates.
+    // Preparation uses the existing codec; only same-spec rows may be
+    // appended. Extra scratch is one native code per prepared row.
+    class PreparedRow {
+        friend class DurableAppend;
+        IndexSpec spec_;
+        std::vector<uint8_t> code_;
+        PreparedRow(IndexSpec spec,size_t width) : spec_(spec),code_(width) {}
+    public:
+        PreparedRow(const PreparedRow&)=delete;
+        PreparedRow& operator=(const PreparedRow&)=delete;
+        PreparedRow(PreparedRow&&) noexcept=default;
+        PreparedRow& operator=(PreparedRow&&) noexcept=default;
+    };
+    PreparedRow prepare_row(std::span<const float> row);
+    // Recheck queue state/capacity at commit. A prepared row may be
+    // reused with another label, but cannot bypass normal write checks.
+    void append_prepared(const PreparedRow& row,size_t label,const OffsetEntry& offset);
     void sync();
 
     // Caller flushes the existing source store first. Replay encoded

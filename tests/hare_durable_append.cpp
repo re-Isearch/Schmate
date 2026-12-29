@@ -9,6 +9,7 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -96,6 +97,68 @@ void check_bundle(const BoundSegment& segment,std::span<const float> rows,size_t
         require(same(segment.offsets()[i],entry(first+i)) &&
                 segment.labels()[i]==1000+(first+i)*3,"queue replay detached metadata/label");
 }
+void prepared_audit() {
+    const TempDir direct_dir, prepared_dir, other_dir;
+    ManifestStore direct_store(direct_dir.path),prepared_store(prepared_dir.path),
+                  other_store(other_dir.path);
+    direct_store.initialize(spec);
+    prepared_store.initialize(spec);
+    const IndexSpec different{spec.dimension,spec.residual_bits,spec.transform_seed+1};
+    other_store.initialize(different);
+    constexpr size_t n=3;
+    const auto rows=make_rows(n);
+    const auto input=std::span<const float>(rows);
+    const std::string name="seg-dq-prepared";
+    const auto path=queue_path(prepared_dir.path,name);
+    {
+        DurableAppend direct(direct_dir.path,n*width,n*bound_metadata_bytes,name);
+        DurableAppend queue(prepared_dir.path,n*width,n*bound_metadata_bytes,name);
+        DurableAppend other(other_dir.path,n*width,n*bound_metadata_bytes,name);
+        append_rows(direct,rows);
+        const auto empty=read_file(path);
+        auto first=queue.prepare_row(input.first(spec.dimension));
+        const auto second=queue.prepare_row(input.subspan(spec.dimension,spec.dimension));
+        require(queue.size()==0 && read_file(path)==empty &&
+                prepared_store.read().entries.empty(),"preparation changed persistent state");
+        const auto foreign=other.prepare_row(input.first(spec.dimension));
+        reject([&]{ queue.append_prepared(foreign,1000,entry(0)); });
+        reject([&]{ (void)queue.prepare_row(input.first(spec.dimension-1)); });
+        auto bad=std::vector<float>(spec.dimension,std::numeric_limits<float>::infinity());
+        reject([&]{ (void)queue.prepare_row(bad); });
+        require(queue.size()==0 && read_file(path)==empty,"rejected preparation changed queue");
+        const auto moved=std::move(first);
+        // A moved-from vector's size is unspecified; don't assume any
+        // particular implementation empties it. The moved-to row is valid.
+        queue.append_prepared(moved,1000,entry(0));
+        size_t visited=0;
+        queue.visit_pending([&](size_t label,const OffsetEntry& e) {
+            require(label==1000 && same(e,entry(0)),"prepared row association");
+            ++visited;
+        });
+        require(visited==1,"prepared pending row missing");
+        // visit_pending overwrites the queue's record scratch. The
+        // independently owned prepared row must still be correct.
+        queue.append_prepared(second,1003,entry(1));
+        queue.append(input.last(spec.dimension),1006,entry(2));
+        require(queue.size()==n && !queue.can_append() &&
+                read_file(path)==read_file(queue_path(direct_dir.path,name)),
+                "prepared and direct queue bytes differ");
+        const auto complete=read_file(path);
+        reject([&]{ queue.append_prepared(second,1009,entry(3)); });
+        reject([&]{ (void)queue.prepare_row(input.first(spec.dimension)); });
+        require(read_file(path)==complete,"capacity failure changed prepared queue");
+        queue.sync();
+    }
+    {
+        DurableAppend resumed(prepared_dir.path,n*width,n*bound_metadata_bytes);
+        require(resumed.size()==n,"prepared queue restart lost rows");
+        require(bool(resumed.flush(ValidationPolicy::Full)),"prepared queue flush failed");
+    }
+    const auto pin=prepared_store.pin(n*stride,n*bound_metadata_bytes,
+                                       ResidencyPolicy::Pageable,ValidationPolicy::Full);
+    check_bundle(*pin.segments()[0],rows);
+}
+
 void restart_audit() {
     const TempDir tmp;
     ManifestStore store(tmp.path);
@@ -291,6 +354,7 @@ void process_exit_audit() {
 
 int main() {
     try {
+        prepared_audit();
         restart_audit();
         interrupted_publication(false);
         interrupted_publication(true);

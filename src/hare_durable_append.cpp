@@ -345,6 +345,33 @@ struct DurableAppend::Impl {
         if (finished || poisoned)
             throw std::logic_error("HARE durable queue closed or requires recovery");
     }
+    void require_append() const {
+        require_open();
+        if (sealed) throw std::logic_error("HARE durable batch sealed for publication");
+        if (rows>=max_rows) throw std::length_error("HARE durable queue staging budget exhausted");
+    }
+
+    // The code prefix in record has already been encoded. Bind it to
+    // this queue, row ordinal and source metadata, then write once.
+    // Both the direct and prepared append paths share rollback semantics.
+    void append_record(size_t label,const OffsetEntry& offset) {
+        encode_offset(record.data()+code_width,offset);
+        put(record.data()+code_width+36,label,8);
+        put(record.data()+record_width-checksum_size,expected_hash(rows),8);
+        const auto pos=position(rows);
+        try {
+            write_exact(file.get(),pos,record);
+        } catch (...) {
+            // Ordinary short/failed writes roll back to the last complete row.
+            // If rollback fails, do not allow further writes in this instance.
+            int rc;
+            do { rc=::ftruncate(file.get(),pos); } while (rc!=0 && errno==EINTR);
+            if (rc!=0) poisoned=true;
+            throw;
+        }
+        ++rows;
+    }
+
     void finish() {
         // The pending path protects an active batch against consolidation
         // until this exact unlink. A failed unlink is retryable.
@@ -418,25 +445,28 @@ std::optional<std::string> DurableAppend::inspect_pending(
 
 void DurableAppend::append(std::span<const float> row,size_t label,const OffsetEntry& offset) {
     auto& d=*impl_;
-    d.require_open();
-    if (d.sealed) throw std::logic_error("HARE durable batch sealed for publication");
-    if (!can_append()) throw std::length_error("HARE durable queue staging budget exhausted");
+    d.require_append();
     d.encoder.encode_record(row,d.code());
-    encode_offset(d.record.data()+d.code_width,offset);
-    put(d.record.data()+d.code_width+36,label,8);
-    put(d.record.data()+d.record_width-checksum_size,d.expected_hash(d.rows),8);
-    const auto pos=d.position(d.rows);
-    try {
-        write_exact(d.file.get(),pos,d.record);
-    } catch (...) {
-        // Ordinary short/failed writes roll back to the last complete row.
-        // If rollback fails, do not allow further writes in this instance.
-        int rc;
-        do { rc=::ftruncate(d.file.get(),pos); } while (rc!=0 && errno==EINTR);
-        if (rc!=0) d.poisoned=true;
-        throw;
-    }
-    ++d.rows;
+    d.append_record(label,offset);
+}
+
+DurableAppend::PreparedRow DurableAppend::prepare_row(std::span<const float> row) {
+    auto& d=*impl_;
+    d.require_append();
+    PreparedRow result(d.spec,d.code_width);
+    d.encoder.encode_record(row,result.code_);
+    return result;
+}
+
+void DurableAppend::append_prepared(const PreparedRow& row,size_t label,const OffsetEntry& offset) {
+    auto& d=*impl_;
+    d.require_append();
+    // The bytes are owned and privately constructed by prepare_row.
+    // Reject incompatible or moved-from rows before touching the record.
+    if (!same_spec(d.spec,row.spec_) || row.code_.size()!=d.code_width)
+        throw std::invalid_argument("HARE prepared row codec or width mismatch");
+    std::copy(row.code_.begin(),row.code_.end(),d.code().begin());
+    d.append_record(label,offset);
 }
 void DurableAppend::sync() {
     impl_->require_open();

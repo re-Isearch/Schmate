@@ -643,6 +643,11 @@ size_t BertIndex::append_hare_chunk(const Chunk& chunk,const std::vector<float>&
         std::any_of(emb.begin(),emb.end(),[](float v){return !std::isfinite(v);}) ||
         std::all_of(emb.begin(),emb.end(),[](float v){return v==0.0f;}))
         throw std::invalid_argument("Invalid HARE append input");
+    // The retained queue owner and serialized shard wrapper exclude
+    // other writer operations. Encoding touches only private scratch;
+    // a reader can capture while it runs, and failed preparation has
+    // not acquired source EX or advanced its revision.
+    const auto prepared=hare_queue_->prepare_row(emb);
     const hare::detail::SourceStateLock state(name+".hare",
         hare::detail::SourceStateLock::Mode::Exclusive);
     const bool recycled=!free_labels.empty();
@@ -666,7 +671,7 @@ size_t BertIndex::append_hare_chunk(const Chunk& chunk,const std::vector<float>&
         // Leave the OBN slot cleared until the replacement is encoded
         // in the queue. Otherwise death before queue append could expose
         // an old vector whose source coordinates happen to be identical.
-        hare_queue_->append(emb,label,e);
+        hare_queue_->append_prepared(prepared,label,e);
         queued=true;
         deferred_count=hare_queue_->size();
         offsets->set(label,e);
