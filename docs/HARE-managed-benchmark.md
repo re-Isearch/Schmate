@@ -78,3 +78,107 @@ The data files, command, native build flags, CPU, OS, compiler and
 revision should be retained with any reported result. No native timing
 result has been asserted by the author of the benchmark.
 
+
+## Concurrent indexing and retrieval
+
+Maintainer checkpoint at cae307c: 41/41 native tests passed. The original
+100k Shakespeare / heldout development runs (D1024, R6, k10, C200,
+Q100 x3, lock_coarse, same native build) gave these observed means:
+
+| Segments | Numeric mean ms | Pinned public mean ms | Cached manager mean ms | Cached p95 ms | Uncached median ms |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1.611604 | 1.625539 | 1.696823 | 1.820625 | 6.376667 |
+| 7 | 1.607089 | 1.619942 | 1.677977 | 1.743084 | 6.456334 |
+| 100 | 1.671391 | 1.743905 | 1.751398 | 1.825500 | 6.533542 |
+
+All reported paths agreed on ordered labels and source association.
+The 7- and 100-segment uncached runs contained individual maxima of
+795.931666 and 413.324875 ms. Their causes are unknown. Retain the
+outliers rather than silently dropping them from the reported means.
+The static measurements do not justify a search-driven consolidation
+threshold of seven or even 100 segments for this fixture.
+
+The same tool now accepts a concurrent workload mode:
+
+```sh
+./hare_managed_bench 100000 100 10 200 3 \
+    bench/shakespeare-100k/base.fvecs \
+    bench/shakespeare-heldout/heldout.fvecs \
+    --segment-rows 16384 --concurrent-batches 20 \
+    --batch-rows 100 --recycle-rows 50 --pause-ms 25 --consolidate
+```
+
+With this command a separate forked writer process opens the same
+scratch namespace through the real writable BertIndexManager. The
+parent first admits and warms the managed reader and measures the
+usual Q x repeats baseline. It then releases the writer and issues
+queries sequentially until the writer exits. Each writer batch removes
+50 occupied initial slots, adds 100 one-chunk sources (reusing the 50
+free slots and creating 50 new slots), and explicitly flushes the
+encoded deferred queue. The precomputed query vectors cycle through
+the new source embeddings; no real inference and no independent
+recall experiment. Initial and replacement sources each have 128
+bytes. No mutation of the supplied fvecs or existing user indexes.
+Pause is before each batch and is excluded from writer operation
+times. Options allow zero recycled slots or zero pause; leave at
+least k initial slots eligible after recycling. The default active
+deadline is 300 seconds; parent error paths terminate and reap the
+child. Normal completion removes only the unique scratch namespace.
+
+If requested, after the last batch flush the writer consolidates the
+entire active ordered prefix into one immutable bundle using the
+existing unfiltered encoded merge and manifest replacement primitives.
+It maps merge inputs pageable, retains the old bundles and preserves
+physical row count (including obsolete incarnations). Retrieval
+continues throughout. This exercises search concurrent with ingestion,
+publication and consolidation; writer appends and consolidation are
+distinct phases, not simultaneous appends during a merge. No GC,
+filtered consolidation or automatic maintenance policy is implied.
+The parent may temporarily hold old and replacement coarse mappings
+during refresh; no silent pageable fallback on mlock failure.
+
+One active logical query makes at most nine attempts, with a 1 ms
+sleep between retryable failures. Only known busy-lock, stale/changed
+manifest and pending-file disappearance during committed cleanup are
+counted as retryable. If enumeration encounters a vanished pending
+entry as an invalid type, the harness checks that no invalid pending
+file remains in its private scratch namespace before retrying.
+Other exceptions fail the benchmark rather than silently
+be counted as contention. In particular this first harness does not
+introduce a production retry policy or change the IB API. Baseline
+and post-writer errors are not retried. A successful in-flight result
+may legitimately refer to a consistent capture that precedes a later
+write: its label, SID, token/byte range and exact source text must
+match a planned incarnation, not an unsafe read of the latest mutable
+OBN after query return. After child exit the benchmark separately
+captures all current source metadata, checks the planned final
+latest-slot association for every live slot, verifies all physical
+rows survived and compares the warmed final managed query results
+with that independent full capture. Repeats specifies the baseline
+and final passes, not the number of writer runs.
+
+Output:
+- concurrent_summary rows for baseline, during_writer, post_writer,
+  and overlapping writer_open, mutate, publish, consolidate and
+  between_phases categories. Counts distinguish successful attempts
+  from busy, manifest and pending-cleanup failures and count newly
+  installed full source captures. Latencies cover successful attempts
+  only (NA if none). A query can overlap multiple phases, so phase
+  counts cannot be added to recover the overall total. Post-writer
+  warmup may refresh the final generation before timed passes.
+- requests: successful and exhausted logical requests, active wall
+  time, successful requests per second, and latency of successful
+  requests including actual retry delays and prior failed attempts.
+- writer_event: each writer operation start, end and duration in
+  milliseconds on the shared native monotonic clock.
+- --samples: per-attempt timestamps, outcome and capture count, for
+  investigation of outliers and contention. Output is deferred until
+  the workload is over to avoid interfering with the timed loop.
+
+This tests a single sequential reader and a single writer process on
+a shared filesystem, not real-model, live IB, multi-reader or
+production service throughput. The writer also pays the current
+per-source queue and OBN costs. The new concurrent-smoke CTest uses a
+small deterministic fixture and checks correctness/exit status, not
+a contention count or latency threshold. Native execution and
+concurrent measurements pending.

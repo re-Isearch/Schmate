@@ -23,6 +23,12 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <cerrno>
+#include <csignal>
+#include <system_error>
+#include <thread>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
 #error The benchmark driver must retain finite-value checks and precise normalization
@@ -47,14 +53,19 @@ size_t product(size_t a,size_t b) {
         throw std::length_error("benchmark size overflow");
     return a*b;
 }
-size_t positive(const char* arg) {
+size_t nonnegative(const char* arg) {
     const std::string s(arg);
     if (s.empty() || s.find_first_not_of("0123456789")!=std::string::npos)
         throw std::invalid_argument("expected positive integer");
     const auto n=std::stoull(s);
-    if (!n || n>std::numeric_limits<size_t>::max())
-        throw std::invalid_argument("invalid positive integer");
+    if (n>std::numeric_limits<size_t>::max())
+        throw std::invalid_argument("integer outside size_t range");
     return static_cast<size_t>(n);
+}
+size_t positive(const char* arg) {
+    const auto value=nonnegative(arg);
+    if (!value) throw std::invalid_argument("expected positive integer");
+    return value;
 }
 double elapsed(Clock::time_point start) {
     return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
@@ -64,18 +75,28 @@ struct Options {
     size_t n=0,q=0,k=0,c=0,repeats=0,segment_rows=0;
     fs::path base,queries;
     bool pageable=false,samples=false,smoke=false;
+    // A nonzero batch count selects the concurrent process workload.
+    size_t batches=0,batch_rows=100,recycle_rows=50,pause_ms=25,deadline_seconds=300;
+    bool consolidate=false;
 };
 Options parse(int argc,char** argv) {
     Options o;
-    if (argc==2 && std::string(argv[1])=="--smoke") {
+    if (argc==2 && (std::string(argv[1])=="--smoke" ||
+                   std::string(argv[1])=="--concurrent-smoke")) {
         o.n=127; o.q=7; o.k=5; o.c=20; o.repeats=1; o.segment_rows=39;
         o.pageable=true; o.smoke=true;
+        if (std::string(argv[1])=="--concurrent-smoke") {
+            o.batches=3; o.batch_rows=8; o.recycle_rows=4;
+            o.pause_ms=10; o.consolidate=true; o.deadline_seconds=30;
+        }
         return o;
     }
     if (argc<8)
         throw std::invalid_argument(
             "usage: hare_managed_bench N Q k C repeats base.fvecs query.fvecs "
-            "[--segment-rows N] [--pageable] [--samples] | --smoke");
+            "[--segment-rows N] [--pageable] [--samples] "
+            "[--concurrent-batches B --batch-rows R --recycle-rows R "
+            "--pause-ms P --consolidate --deadline-seconds S] | --smoke | --concurrent-smoke");
     o.n=positive(argv[1]); o.q=positive(argv[2]); o.k=positive(argv[3]);
     o.c=positive(argv[4]); o.repeats=positive(argv[5]);
     o.base=argv[6]; o.queries=argv[7]; o.segment_rows=o.n;
@@ -85,15 +106,34 @@ Options parse(int argc,char** argv) {
             o.segment_rows=positive(argv[++i]);
         else if (flag=="--pageable") o.pageable=true;
         else if (flag=="--samples") o.samples=true;
+        else if (flag=="--concurrent-batches" && i+1<argc) o.batches=positive(argv[++i]);
+        else if (flag=="--batch-rows" && i+1<argc) o.batch_rows=positive(argv[++i]);
+        else if (flag=="--recycle-rows" && i+1<argc) o.recycle_rows=nonnegative(argv[++i]);
+        else if (flag=="--pause-ms" && i+1<argc) o.pause_ms=nonnegative(argv[++i]);
+        else if (flag=="--deadline-seconds" && i+1<argc) o.deadline_seconds=positive(argv[++i]);
+        else if (flag=="--consolidate") o.consolidate=true;
         else throw std::invalid_argument("unknown or incomplete benchmark option: "+flag);
     }
     if (!(o.k<=o.c && o.c<=o.n))
         throw std::invalid_argument("require k <= C <= N");
     if (1+(o.n-1)/o.segment_rows>max_segments)
         throw std::length_error("too many fixture segments");
-    if (o.n>(static_cast<uint64_t>(std::numeric_limits<int64_t>::max())-16)/
-        std::max(sizeof(OffsetEntry),text_bytes))
+    const auto limit=(static_cast<uint64_t>(std::numeric_limits<int64_t>::max())-16)/
+        std::max(sizeof(OffsetEntry),text_bytes);
+    if (o.n>limit)
         throw std::length_error("fixture exceeds existing source coordinate range");
+    if (o.batches) {
+        if (o.recycle_rows>std::min(o.n-o.k,o.batch_rows))
+            throw std::invalid_argument("recycle rows exceed batch or leave fewer than k initial slots");
+        const auto updates=product(o.batches,o.batch_rows);
+        if (updates>limit-o.n || updates>std::numeric_limits<size_t>::max()-o.n ||
+            o.batches>max_segments-(1+(o.n-1)/o.segment_rows))
+            throw std::length_error("concurrent fixture exceeds row/segment bounds");
+        if (o.pause_ms>60000 || o.deadline_seconds>86400)
+            throw std::invalid_argument("pause/deadline outside benchmark bounds");
+    } else if (o.consolidate) {
+        throw std::invalid_argument("--consolidate requires concurrent batches");
+    }
     return o;
 }
 
@@ -180,6 +220,12 @@ struct FvecEmbedder final : SBertGGML {
     std::vector<float> encode_text(const std::string&,bool=false) override {
         require(selected.size()==embedding_dim(),"missing benchmark query");
         return {selected.begin(),selected.end()};
+    }
+    std::vector<std::vector<float>> encode_batch(const std::vector<std::string>& texts,
+                                                bool=false) override {
+        require(selected.size()==embedding_dim(),"missing benchmark update embedding");
+        return std::vector<std::vector<float>>(texts.size(),
+                    std::vector<float>(selected.begin(),selected.end()));
     }
 };
 
@@ -272,6 +318,550 @@ double quantile(const std::vector<double>& sorted,double p) {
     return sorted[rank-1];
 }
 
+// Concurrent workload: same fixture, numerical policy and manager API
+// as the static benchmark, with an independent process performing actual
+// deferred writer operations. No production changes or broad exception
+// swallowing. Timing uses the native monotonic clock inherited at fork.
+constexpr size_t request_attempts=9;
+constexpr auto retry_pause=std::chrono::milliseconds(1);
+
+struct UpdatePlan {
+    const Options& o;
+    size_t physical_rows() const { return o.n+o.batches*o.batch_rows; }
+    size_t live_rows() const { return o.n+o.batches*(o.batch_rows-o.recycle_rows); }
+    size_t recycle_label(size_t batch,size_t i) const {
+        return (batch*o.recycle_rows+i)%o.n;
+    }
+    size_t label_for(size_t sid) const {
+        if (sid<=o.n) return sid-1;
+        const size_t ordinal=sid-o.n-1;
+        const size_t batch=ordinal/o.batch_rows,i=ordinal%o.batch_rows;
+        if (i<o.recycle_rows) return recycle_label(batch,i);
+        return o.n+batch*(o.batch_rows-o.recycle_rows)+i-o.recycle_rows;
+    }
+    size_t sid_for(size_t batch,size_t i) const {
+        return o.n+batch*o.batch_rows+i+1;
+    }
+    std::string text_for(size_t sid) const {
+        if (sid<=o.n) return row_text(sid-1);
+        // Exactly one non-whitespace token, same bytes as initial chunks.
+        // Never use a hexadecimal/base64/array embedding input here.
+        auto text="update-"+std::to_string(sid)+"-source-";
+        text.resize(text_bytes,'x');
+        return text;
+    }
+    OffsetEntry offset_for(size_t sid) const {
+        const auto start=static_cast<int64_t>(product(sid-1,text_bytes));
+        return {static_cast<int64_t>(sid),start,start+static_cast<int64_t>(text_bytes),
+                0,1,static_cast<uint32_t>(text_bytes)};
+    }
+    std::vector<size_t> latest_sids() const {
+        std::vector<size_t> latest(live_rows());
+        for (size_t i=0;i<o.n;++i) latest[i]=i+1;
+        for (size_t sid=o.n+1;sid<=physical_rows();++sid)
+            latest[label_for(sid)]=sid;
+        return latest;
+    }
+};
+
+enum class Phase { Open, Mutate, Publish, Consolidate, Count };
+constexpr size_t phase_count=static_cast<size_t>(Phase::Count);
+constexpr std::array<const char*,phase_count> phase_names{
+    "writer_open","mutate","publish","consolidate"
+};
+struct Event {
+    Phase phase;
+    size_t batch;
+    double start,end;
+};
+
+void run_writer(const Options& o,const UpdatePlan& plan,const std::string& name,
+    FvecEmbedder& model,HnswConfig& cfg,IndexSpec spec,size_t stride,
+    std::span<const float> queries,Clock::time_point epoch,const fs::path& report) {
+    std::ofstream out(report,std::ios::trunc);
+    require(bool(out),"cannot open writer report");
+    out << std::setprecision(17);
+    const auto event=[&](Phase phase,size_t batch,auto&& operation) {
+        const double start=elapsed(epoch);
+        operation();
+        const double end=elapsed(epoch);
+        out << static_cast<size_t>(phase) << ' ' << batch << ' '
+            << start << ' ' << end << '\n';
+        out.flush();
+        require(bool(out),"cannot write writer event");
+    };
+    ManifestStore store(name+".hare");
+    const auto initial=store.read();
+    const auto payload=product(plan.physical_rows(),stride);
+    const auto metadata=product(plan.physical_rows(),bound_metadata_bytes);
+    {
+        BertIndexManager manager(model,cfg,1,false);
+        manager.set_hare_write_limits({product(o.batch_rows,stride+8),
+                                      product(o.batch_rows,bound_metadata_bytes)});
+        ShardedIndex* writer=nullptr;
+        event(Phase::Open,0,[&]{
+            writer=&manager.getOrCreate(name);
+            require(writer->is_hare_writer() && writer->shard_count()==1 &&
+                    !writer->get_shard(0).graph_resident(),"writer did not select HARE");
+        });
+        for (size_t batch=0;batch<o.batches;++batch) {
+            // Fixed delay outside the timed writer operations; it gives
+            // the reader inter-publication as well as busy observations.
+            if (o.pause_ms) std::this_thread::sleep_for(std::chrono::milliseconds(o.pause_ms));
+            event(Phase::Mutate,batch+1,[&]{
+                for (size_t i=0;i<o.recycle_rows;++i)
+                    manager.remove(name,plan.recycle_label(batch,i));
+                for (size_t i=0;i<o.batch_rows;++i) {
+                    const size_t sid=plan.sid_for(batch,i);
+                    model.selected=queries.subspan(((sid-o.n-1)%o.q)*spec.dimension,spec.dimension);
+                    manager.append(name,plan.text_for(sid),static_cast<int64_t>(sid),
+                                   static_cast<uint32_t>(text_bytes));
+                }
+                require(writer->get_shard(0).pending_vectors()==o.batch_rows &&
+                        writer->get_shard(0).label_count()==o.n+(batch+1)*(o.batch_rows-o.recycle_rows),
+                        "unexpected batch capacity/recycling");
+            });
+            event(Phase::Publish,batch+1,[&]{
+                manager.flush(name);
+                require(writer->get_shard(0).pending_vectors()==0 &&
+                        writer->get_shard(0).size()==o.n+(batch+1)*(o.batch_rows-o.recycle_rows),
+                        "unexpected published live count");
+            });
+        }
+        // Keep the write and consolidation phases distinct. Retrieval
+        // continues during both. Consolidate only after the last flush;
+        // the writer retains ownership and has no pending rows.
+        if (o.consolidate) {
+            event(Phase::Consolidate,0,[&]{
+                const auto pin=store.pin(payload,metadata,ResidencyPolicy::Pageable);
+                const auto& base=pin.manifest();
+                const auto merged=BoundSegment::merge_segments(pin.segments(),payload);
+                require(merged.size()==plan.physical_rows(),"merge dropped physical rows");
+                const std::string merged_name="seg-bench-consolidated";
+                merged.publish_bundle(fs::path(name+".hare")/merged_name);
+                require(bool(store.replace_prefix(base,base.entries.size(),merged_name,
+                                                   payload,metadata)),"consolidation prefix changed");
+            });
+        }
+    }
+    const auto active=store.read();
+    require(active.generation==initial.generation+o.batches+(o.consolidate?1:0) &&
+            active.entries.size()==(o.consolidate?1:initial.entries.size()+o.batches),
+            "writer manifest generation/segment count mismatch");
+    out.close();
+    require(bool(out),"cannot close writer report");
+}
+
+// Start the writer before opening the reader (no inherited reader maps
+// or FILE streams). The pipe releases it only after warmed baseline
+// queries have completed. Always reap it on normal/error paths.
+class WriterProcess {
+    pid_t pid_=-1;
+    int start_fd_=-1;
+public:
+    template<class Work>
+    explicit WriterProcess(Work&& work) {
+        int gate[2];
+        if (::pipe(gate)!=0)
+            throw std::system_error(errno,std::generic_category(),"writer gate");
+        std::cout.flush();
+        std::cerr.flush();
+        pid_=::fork();
+        if (pid_<0) {
+            const int error=errno;
+            ::close(gate[0]); ::close(gate[1]);
+            throw std::system_error(error,std::generic_category(),"writer fork");
+        }
+        if (pid_==0) {
+            ::close(gate[1]);
+            char start=0;
+            ssize_t n;
+            do { n=::read(gate[0],&start,1); } while (n<0 && errno==EINTR);
+            ::close(gate[0]);
+            if (n!=1 || start!='s') ::_exit(2);
+            try {
+                work();
+                ::_exit(0);
+            } catch (const std::exception& e) {
+                std::cerr << "HARE benchmark writer: " << e.what() << '\n';
+            } catch (...) {
+                std::cerr << "HARE benchmark writer: unexpected exception\n";
+            }
+            ::_exit(1);
+        }
+        ::close(gate[0]);
+        start_fd_=gate[1];
+    }
+    WriterProcess(const WriterProcess&)=delete;
+    WriterProcess& operator=(const WriterProcess&)=delete;
+    ~WriterProcess() {
+        if (start_fd_>=0) ::close(start_fd_);
+        if (pid_>0) {
+            ::kill(pid_,SIGKILL);
+            int status;
+            while (::waitpid(pid_,&status,0)<0 && errno==EINTR) {}
+        }
+    }
+    void start() {
+        const char signal='s';
+        ssize_t n;
+        do { n=::write(start_fd_,&signal,1); } while (n<0 && errno==EINTR);
+        const int error=errno;
+        ::close(start_fd_);
+        start_fd_=-1;
+        if (n!=1) throw std::system_error(error,std::generic_category(),"writer start");
+    }
+    bool running() {
+        if (pid_<=0) return false;
+        int status=0;
+        pid_t result;
+        do { result=::waitpid(pid_,&status,WNOHANG); } while (result<0 && errno==EINTR);
+        if (!result) return true;
+        if (result<0) throw std::system_error(errno,std::generic_category(),"writer waitpid");
+        pid_=-1;
+        require(WIFEXITED(status) && WEXITSTATUS(status)==0,"concurrent writer failed");
+        return false;
+    }
+};
+
+enum class Outcome { Success, Busy, Manifest, PendingCleanup };
+const char* outcome_name(Outcome o) {
+    switch (o) {
+        case Outcome::Success: return "ok";
+        case Outcome::Busy: return "busy";
+        case Outcome::Manifest: return "manifest";
+        case Outcome::PendingCleanup: return "pending_cleanup";
+    }
+    return "invalid";
+}
+Outcome classify_capture_error(const std::exception& error,const fs::path& root) {
+    // Limit retry classification to the existing, specific capture
+    // races. Unexpected errors (including corruption, lock/open errors
+    // outside these cases, budgets and source mismatches) fail the run.
+    const std::string message=error.what();
+    if (const auto* io=dynamic_cast<const std::system_error*>(&error)) {
+        const auto code=io->code();
+        if ((code==std::errc::resource_unavailable_try_again ||
+             code==std::errc::operation_would_block) &&
+            message.rfind("HARE source state busy or lock failed",0)==0)
+            return Outcome::Busy;
+        if (code==std::errc::no_such_file_or_directory) {
+            if (message.rfind("HARE pending queue inspection open",0)==0)
+                return Outcome::PendingCleanup;
+            // A directory entry can disappear between enumeration and
+            // symlink_status when flush unlinks its committed queue.
+            if (const auto* fs_error=dynamic_cast<const fs::filesystem_error*>(&error)) {
+                const auto& path=fs_error->path1();
+                if (path.parent_path()==root &&
+                    path.filename().string().rfind(hnswlib::hare::detail::pending_prefix,0)==0)
+                    return Outcome::PendingCleanup;
+            }
+        }
+    }
+    if (message=="invalid HARE durable pending file type") {
+        // Some standard libraries report not_found as a file type,
+        // rather than throwing ENOENT. Only this benchmark's sole
+        // cooperating writer can create/unlink pending files. Refuse
+        // retry classification if any actual invalid pending file remains.
+        for (const auto& entry : fs::directory_iterator(root)) {
+            if (entry.path().filename().string().rfind(
+                    hnswlib::hare::detail::pending_prefix,0)!=0) continue;
+            std::error_code ec;
+            const auto status=entry.symlink_status(ec);
+            if (ec==std::errc::no_such_file_or_directory ||
+                (!ec && status.type()==fs::file_type::not_found)) continue;
+            if (ec || !fs::is_regular_file(status)) throw;
+        }
+        return Outcome::PendingCleanup;
+    }
+    if (message=="HARE capture requires the current manifest pin" ||
+        message=="HARE manifest changed during source capture; refresh and retry")
+        return Outcome::Manifest;
+    throw; // called only within the search exception handler
+}
+
+struct Attempt {
+    double start,end;
+    size_t query,captures;
+    Outcome outcome;
+};
+
+std::vector<size_t> concurrent_labels(const std::vector<SearchResult>& hits,
+    const UpdatePlan& plan,size_t k,const std::vector<size_t>* latest=nullptr) {
+    require(hits.size()==k,"concurrent result count mismatch");
+    std::vector<size_t> labels;
+    labels.reserve(hits.size());
+    for (const auto& hit : hits) {
+        require(hit.sentence_id>0 &&
+                static_cast<uint64_t>(hit.sentence_id)<=plan.physical_rows(),
+                "unexpected source incarnation");
+        const size_t sid=static_cast<size_t>(hit.sentence_id);
+        const auto e=plan.offset_for(sid);
+        require(hit.label==plan.label_for(sid) && hit.shard==0 &&
+                hit.file_start==e.file_start && hit.file_end==e.file_end &&
+                hit.token_start==static_cast<int>(e.start_tok) &&
+                hit.token_end==static_cast<int>(e.end_tok) &&
+                hit.span==static_cast<int32_t>(e.span) && std::isfinite(hit.score) &&
+                hit.text==plan.text_for(sid),"concurrent source association mismatch");
+        if (latest)
+            require(hit.label<latest->size() && (*latest)[hit.label]==sid,
+                    "quiescent reader returned an obsolete slot");
+        labels.push_back(hit.label);
+    }
+    auto sorted=labels;
+    std::sort(sorted.begin(),sorted.end());
+    require(std::adjacent_find(sorted.begin(),sorted.end())==sorted.end(),
+            "concurrent search returned duplicate slots");
+    return labels;
+}
+
+void print_latencies(const std::vector<double>& values) {
+    if (values.empty()) {
+        std::cout << ",NA,NA,NA,NA,NA";
+        return;
+    }
+    auto sorted=values;
+    std::sort(sorted.begin(),sorted.end());
+    std::cout << ',' << std::accumulate(sorted.begin(),sorted.end(),0.0)/sorted.size()
+              << ',' << quantile(sorted,0.5) << ',' << quantile(sorted,0.95)
+              << ',' << quantile(sorted,0.99) << ',' << sorted.back();
+}
+
+struct AttemptStats {
+    size_t attempts=0,busy=0,manifest=0,pending=0,captures=0;
+    std::vector<double> success_ms;
+    void add(const Attempt& a) {
+        ++attempts;
+        captures+=a.captures;
+        switch (a.outcome) {
+            case Outcome::Success: success_ms.push_back(a.end-a.start); break;
+            case Outcome::Busy: ++busy; break;
+            case Outcome::Manifest: ++manifest; break;
+            case Outcome::PendingCleanup: ++pending; break;
+        }
+    }
+    void print(const char* period) const {
+        std::cout << "concurrent_summary," << period << ',' << attempts << ','
+                  << success_ms.size() << ',' << busy << ',' << manifest << ','
+                  << pending << ',' << captures;
+        print_latencies(success_ms);
+        std::cout << '\n';
+    }
+};
+
+std::vector<Event> read_events(const fs::path& path,const Options& o) {
+    std::ifstream in(path);
+    require(bool(in),"cannot read writer events");
+    std::vector<Event> events;
+    size_t phase,batch;
+    double start,end;
+    while (in >> phase >> batch >> start >> end) {
+        require(phase<phase_count && std::isfinite(start) && std::isfinite(end) &&
+                start>=0 && end>=start && (events.empty() || start>=events.back().end),
+                "invalid writer event");
+        events.push_back({static_cast<Phase>(phase),batch,start,end});
+    }
+    require(in.eof() && events.size()==1+2*o.batches+(o.consolidate?1:0),
+            "incomplete writer report");
+    require(events.front().phase==Phase::Open,"writer open event missing");
+    for (size_t b=0;b<o.batches;++b)
+        require(events[1+2*b].phase==Phase::Mutate && events[1+2*b].batch==b+1 &&
+                events[2+2*b].phase==Phase::Publish && events[2+2*b].batch==b+1,
+                "writer batch events out of order");
+    if (o.consolidate) require(events.back().phase==Phase::Consolidate,"merge event missing");
+    return events;
+}
+
+void run_concurrent(const Options& o,const std::string& name,FvecEmbedder& model,
+    HnswConfig& cfg,IndexSpec spec,size_t stride,std::span<const float> queries,
+    const fs::path& scratch_path) {
+    const UpdatePlan plan{o};
+    const auto latest=plan.latest_sids();
+    const size_t payload=product(plan.physical_rows(),stride);
+    const size_t metadata=product(plan.physical_rows(),bound_metadata_bytes);
+    HareReadLimits limits;
+    limits.max_payload_bytes=payload;
+    limits.max_metadata_bytes=metadata;
+    limits.max_pending_code_bytes=product(o.batch_rows,stride+8);
+    limits.max_pending_metadata_bytes=product(o.batch_rows,bound_metadata_bytes);
+    limits.pageable=o.pageable;
+    ManifestStore store(name+".hare");
+    const auto report=scratch_path/"writer-events.txt";
+    const auto epoch=Clock::now();
+    // Only this benchmark executable changes its own SIGPIPE handling.
+    // If the gated child fails, report EPIPE rather than kill the parent.
+    if (std::signal(SIGPIPE,SIG_IGN)==SIG_ERR)
+        throw std::runtime_error("cannot set benchmark SIGPIPE handling");
+    WriterProcess writer([&]{
+        run_writer(o,plan,name,model,cfg,spec,stride,queries,epoch,report);
+    });
+    BertIndexManager manager(model,cfg,1,true);
+    manager.set_hare_read_limits(limits);
+    auto* reader=manager.get(name);
+    require(reader && reader->is_hare_reader(),"concurrent reader did not select HARE");
+    const auto one=[&](size_t q,bool allow_retry,const std::vector<size_t>* expected,
+                       std::vector<size_t>* returned) {
+        model.selected=queries.subspan(q*spec.dimension,spec.dimension);
+        const auto before=reader->hare_source_capture_count();
+        const double start=elapsed(epoch);
+        std::vector<SearchResult> hits;
+        Outcome outcome=Outcome::Success;
+        double end;
+        try {
+            hits=manager.knn(name,"benchmark query",o.k);
+            end=elapsed(epoch);
+        } catch (const std::exception& e) {
+            end=elapsed(epoch);
+            if (!allow_retry) throw;
+            outcome=classify_capture_error(e,fs::path(name+".hare"));
+        }
+        const auto captures=reader->hare_source_capture_count()-before;
+        if (outcome==Outcome::Success) {
+            auto labels=concurrent_labels(hits,plan,o.k,expected);
+            if (returned) *returned=std::move(labels);
+        }
+        return Attempt{start,end,q,captures,outcome};
+    };
+    const size_t warmup=std::min(size_t(20),o.q);
+    const size_t measured=product(o.q,o.repeats);
+    std::vector<size_t> initial(o.n);
+    std::iota(initial.begin(),initial.end(),size_t(1));
+    AttemptStats baseline,active,post;
+    for (size_t q=0;q<warmup;++q) (void)one(q,false,&initial,nullptr);
+    for (size_t i=0;i<measured;++i) baseline.add(one(i%o.q,false,&initial,nullptr));
+    require(reader->hare_source_capture_count()==1,"baseline recaptured unchanged source");
+    std::cout << "concurrent,batches=" << o.batches << " batch_rows=" << o.batch_rows
+              << " recycled_per_batch=" << o.recycle_rows << " pause_ms=" << o.pause_ms
+              << " consolidate=" << (o.consolidate?"yes":"no")
+              << " retry_attempts=" << request_attempts << " retry_pause_ms=1"
+              << " final_live_rows=" << plan.live_rows()
+              << " final_physical_rows=" << plan.physical_rows() << '\n';
+    std::cout.flush();
+
+    // An in-flight query owns a consistent view, not a guarantee of
+    // seeing the newest OBN state at result-return time. Validate each
+    // returned incarnation here, then require latest-slot equality
+    // against a fresh full capture after the writer exits.
+    std::vector<Attempt> attempts;
+    std::vector<double> request_ms;
+    size_t failed_requests=0,q=0;
+    const auto active_start=Clock::now();
+    writer.start();
+    while (writer.running()) {
+        if (elapsed(active_start)>1000.0*o.deadline_seconds)
+            throw std::runtime_error("concurrent workload deadline exceeded");
+        const double start=elapsed(epoch);
+        bool success=false;
+        for (size_t retry=0;retry<request_attempts;++retry) {
+            auto a=one(q,true,nullptr,nullptr);
+            active.add(a);
+            attempts.push_back(a);
+            if (a.outcome==Outcome::Success) {
+                request_ms.push_back(a.end-start);
+                success=true;
+                break;
+            }
+            if (retry+1<request_attempts)
+                std::this_thread::sleep_for(retry_pause);
+        }
+        if (!success) ++failed_requests;
+        q=(q+1)%o.q;
+    }
+    const double active_ms=elapsed(active_start);
+    require(!attempts.empty() && !request_ms.empty(),"no successful concurrent queries");
+    const auto events=read_events(report,o);
+
+    // Check latest source state independently, including every eligible
+    // row and all physical rows, after the child has released ownership.
+    // Use pageable admission here to avoid doubling locked coarse pages.
+    std::vector<std::vector<size_t>> final_labels(o.q);
+    {
+        const auto pin=std::shared_ptr<const PinnedGeneration>(
+            new PinnedGeneration(store.pin(payload,metadata,ResidencyPolicy::Pageable)));
+        const auto view=BertIndex::capture_hare_view(name,pin,limits.max_pending_code_bytes,
+            limits.max_pending_metadata_bytes,[](size_t,const OffsetEntry&){return true;});
+        require(view->size()==plan.live_rows(),"final full capture live count mismatch");
+        std::vector<bool> seen(latest.size(),false);
+        size_t rows=0;
+        for (size_t si=0;si<pin->segments().size();++si) {
+            const auto* segment=pin->segments()[si];
+            rows+=segment->size();
+            const auto mask=view->visibility()[si];
+            for (size_t r=0;r<segment->size();++r) {
+                if (!(mask[r/64]&(uint64_t(1)<<(r%64)))) continue;
+                const auto label=segment->labels()[r];
+                require(label<latest.size() && !seen[label],"final latest slot duplicate/range");
+                const auto expected=plan.offset_for(latest[label]);
+                const auto e=segment->offsets()[r];
+                require(e.sid==expected.sid && e.file_start==expected.file_start &&
+                        e.file_end==expected.file_end && e.start_tok==expected.start_tok &&
+                        e.end_tok==expected.end_tok && e.span==expected.span,
+                        "final latest offset mismatch");
+                seen[label]=true;
+            }
+        }
+        require(rows==plan.physical_rows() &&
+                std::all_of(seen.begin(),seen.end(),[](bool v){return v;}),
+                "final physical rows/latest slots mismatch");
+        const SearchOptions options{o.k,o.c,ScorePolicy::Precise};
+        for (size_t q=0;q<o.q;++q)
+            for (const auto& hit : view->search(queries.subspan(q*spec.dimension,spec.dimension),options))
+                final_labels[q].push_back(hit.label);
+    }
+    // Warm up the final generation before timing again. Full final
+    // capture above is an oracle, not included in query timing.
+    for (size_t q=0;q<warmup;++q) (void)one(q,false,&latest,nullptr);
+    for (size_t i=0;i<measured;++i) {
+        std::vector<size_t> returned;
+        post.add(one(i%o.q,false,&latest,&returned));
+        require(returned==final_labels[i%o.q],"final managed/full-capture results differ");
+    }
+    require(reader->get_shard(0).size()==latest.size() &&
+            reader->get_shard(0).label_count()==latest.size(),
+            "final managed population mismatch");
+
+    std::cout << "concurrent_summary,period,attempts,successes,busy,manifest,pending_cleanup,"
+                 "full_captures,mean_ms,p50_ms,p95_ms,p99_ms,max_ms\n";
+    baseline.print("baseline");
+    active.print("during_writer");
+    post.print("post_writer");
+    std::array<AttemptStats,phase_count> phases;
+    AttemptStats idle;
+    // Event overlaps are not exclusive. A long query may span several
+    // phases; count it once in each overlapping phase, never twice in one.
+    for (const auto& a : attempts) {
+        std::array<bool,phase_count> overlap{};
+        for (const auto& e : events)
+            if (a.start<e.end && e.start<a.end)
+                overlap[static_cast<size_t>(e.phase)]=true;
+        bool any=false;
+        for (size_t p=0;p<phase_count;++p) {
+            if (overlap[p]) { phases[p].add(a); any=true; }
+        }
+        if (!any) idle.add(a);
+    }
+    for (size_t p=0;p<phase_count;++p) phases[p].print(phase_names[p]);
+    idle.print("between_phases");
+    std::cout << "requests,successes,exhausted,active_wall_ms,success_qps,"
+                 "mean_ms,p50_ms,p95_ms,p99_ms,max_ms\n"
+              << "requests," << request_ms.size() << ',' << failed_requests << ',' << active_ms
+              << ',' << (active_ms>0.0?1000.0*request_ms.size()/active_ms:0.0);
+    print_latencies(request_ms);
+    std::cout << '\n';
+    std::cout << "writer_event,phase,batch,start_ms,end_ms,duration_ms\n";
+    for (const auto& e : events)
+        std::cout << "writer_event," << phase_names[static_cast<size_t>(e.phase)] << ','
+                  << e.batch << ',' << e.start << ',' << e.end << ',' << e.end-e.start << '\n';
+    if (o.samples) {
+        std::cout << "attempt,query,start_ms,end_ms,outcome,full_captures\n";
+        for (const auto& a : attempts)
+            std::cout << "attempt," << a.query << ',' << a.start << ',' << a.end << ','
+                      << outcome_name(a.outcome) << ',' << a.captures << '\n';
+    }
+    std::cout << "Concurrent source associations verified; final latest slots and query results "
+                 "match independent full capture.\n";
+}
+
 void run(Options o) {
     if (std::endian::native!=std::endian::little ||
         sizeof(float)!=4 || !std::numeric_limits<float>::is_iec559)
@@ -338,6 +928,10 @@ void run(Options o) {
               << " query=" << std::quoted(o.queries.string()) << '\n'
               << "payload_bytes=" << payload << " serialized_metadata_bytes=" << metadata
               << " fixture_build_ms=" << build_ms << '\n';
+    if (o.batches) {
+        run_concurrent(o,name,model,cfg,spec,stride,query_values,scratch.path);
+        return;
+    }
 
     // Rotate stage order per repetition; only one admitted numerical
     // mapping set at a time (important when coarse pages are locked).
