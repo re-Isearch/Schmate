@@ -265,6 +265,15 @@ public:
     std::vector<SearchResult> knn_with_deletion_feedback(
         const std::string& query,const DeletionFeedback& deleted_labels,
         size_t max_retries,size_t k=0);
+
+    // Explicit HARE-only retained-shortlist experiment. Source eligibility
+    // is checked on pinned coordinates before text retrieval, in refined
+    // order, until k eligible hits or exhaustion of the configured C.
+    // One embedding and numerical scan; no persistent suppression. The
+    // callback must not reenter the reader or mutate its configuration.
+    using SourceFilter=std::function<bool(size_t,const OffsetEntry&)>;
+    std::vector<SearchResult> knn_with_source_filter(
+        const std::string& query,const SourceFilter& visible,size_t k=0);
 private:
     std::vector<SearchResult> hare_knn_impl(const std::string& query,size_t k,
         const DeletionFeedback* feedback,size_t max_retries);

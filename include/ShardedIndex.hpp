@@ -89,6 +89,9 @@ public:
     std::vector<SearchResult> search_with_deletion_feedback(
         const std::string& query,const BertIndex::DeletionFeedback& feedback,
         size_t max_retries,size_t k=0);
+    // Opt-in retained-shortlist filtering; ordinary search/feedback unchanged.
+    std::vector<SearchResult> search_with_source_filter(
+        const std::string& query,const BertIndex::SourceFilter& visible,size_t k=0);
 
     BertIndex & current_shard();
     BertIndex & get_shard(size_t i) const;

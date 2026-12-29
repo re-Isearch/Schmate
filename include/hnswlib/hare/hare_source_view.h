@@ -62,6 +62,18 @@ public:
         SearchOptions options,SentenceStore& source,const DistanceToScore& score,
         uint32_t shard=0) const;
 
+    // Experimental single-pass post-refinement filtering. Retain the best
+    // C coarse candidates in refined distance order, inspect their copied
+    // coordinates, and select up to k source-visible rows before reading
+    // their text. The predicate is query-local and must remain consistent
+    // for the call; it is not retained and cannot change the pinned view.
+    // A dead row still consumes a C slot. If C is exhausted, return fewer
+    // hits; never rescan, expand C or resurrect an older label incarnation.
+    // As with search_results, empty text is omitted from the selected k.
+    std::vector<SearchResult> search_filtered_results(std::span<const float> query,
+        SearchOptions options,SentenceStore& source,const DistanceToScore& score,
+        const SourceVisible& visible,uint32_t shard=0) const;
+
     // Occasional metadata access scans the cached eligible rows rather
     // than maintaining another permanent label/SID index. No reads from
     // the mutable OBN slot at retrieval time.

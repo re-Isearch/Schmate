@@ -925,7 +925,10 @@ constexpr size_t feedback_retries=8;
 
 struct TombstoneSample {
     double ms=0.0,recall=0.0;
-    size_t first_hits=0,first_dead=0,batches=0,dead_hits=0,returned=0;
+    size_t first_hits=0,first_dead=0,batches=0,dead_hits=0,returned=0,checks=0;
+    double known_live_overlap=0.0;
+    bool known_live_ordered=false;
+    std::vector<size_t> labels;
 };
 
 void run_tombstones(const Options& o,const std::string& name,Fvecs& base,
@@ -1056,7 +1059,8 @@ void run_tombstones(const Options& o,const std::string& name,Fvecs& base,
               << "payload_bytes=" << payload << " serialized_metadata_bytes=" << metadata
               << " exact_oracle_ms=" << oracle_ms << " fixture_build_ms=" << fixture_ms << '\n';
 
-    constexpr std::array<const char*,3> names{"known_live","filter_only","lazy_retry"};
+    constexpr std::array<const char*,4> names{
+        "known_live","filter_only","lazy_retry","retained_shortlist"};
     std::array<std::vector<TombstoneSample>,names.size()> samples;
     for (auto& s : samples) s.reserve(measured);
     // Rotate stage order. Only one admitted pin at a time, as in the
@@ -1086,13 +1090,28 @@ void run_tombstones(const Options& o,const std::string& name,Fvecs& base,
                                 s.first_dead=deleted.size();
                             }
                             ++s.batches;
+                            s.checks+=hits.size();
                             s.dead_hits+=deleted.size();
                             return deleted;
                         };
+                    const BertIndex::SourceFilter visible=
+                        [&](size_t label,const OffsetEntry& e) {
+                            require(label<physical && e.sid==static_cast<int64_t>(label+1),
+                                    "retained shortlist source association mismatch");
+                            const bool live=static_cast<uint64_t>(e.sid)>o.dead_rows;
+                            if (s.checks<o.k) {
+                                ++s.first_hits;
+                                s.first_dead+=!live;
+                            }
+                            ++s.checks;
+                            s.dead_hits+=!live;
+                            return live;
+                        };
+                    if (mode==3) s.batches=1; // single numerical pass
                     const auto start=Clock::now();
-                    const auto hits=search(feedback);
+                    const auto hits=search(feedback,visible);
                     s.ms=elapsed(start);
-                    const auto labels=public_labels(hits,physical);
+                    auto labels=public_labels(hits,physical);
                     auto sorted=labels;
                     std::sort(sorted.begin(),sorted.end());
                     require(std::adjacent_find(sorted.begin(),sorted.end())==sorted.end(),
@@ -1111,10 +1130,17 @@ void run_tombstones(const Options& o,const std::string& name,Fvecs& base,
                         require(s.returned==o.k && !s.dead_hits,"known-live reference incomplete");
                     if (mode==1)
                         require(s.returned+s.first_dead==o.k,"filter-only count mismatch");
+                    if (mode==3)
+                        require(s.checks==s.returned+s.dead_hits && s.checks<=o.c &&
+                                (s.returned==o.k || s.checks==o.c),
+                                "retained shortlist returned early or exceeded C");
                     if (!o.dead_rows)
                         require(s.returned==o.k && s.batches==1 && !s.dead_hits,
                                 "clean corpus retried or lost a result");
-                    if (timed) samples[mode].push_back(s);
+                    if (timed) {
+                        s.labels=std::move(labels);
+                        samples[mode].push_back(std::move(s));
+                    }
                 };
                 for (size_t q=0;q<warmup;++q) one(q,false);
                 for (size_t q=0;q<o.q;++q) one(q,true);
@@ -1136,7 +1162,8 @@ void run_tombstones(const Options& o,const std::string& name,Fvecs& base,
                 BertIndex reader(model,cfg,name,BertIndex::HareReadOnly{view});
                 std::cout << "tombstone_admission," << rep+1 << ',' << names[mode] << ','
                           << elapsed(admission) << '\n';
-                measure([&](const BertIndex::DeletionFeedback& feedback) {
+                measure([&](const BertIndex::DeletionFeedback& feedback,
+                            const BertIndex::SourceFilter&) {
                     return reader.knn_with_deletion_feedback("benchmark query",feedback,0,o.k);
                 });
             } else {
@@ -1148,7 +1175,10 @@ void run_tombstones(const Options& o,const std::string& name,Fvecs& base,
                         reader->get_shard(0).size()==physical,"wrong tombstone reader policy");
                 std::cout << "tombstone_admission," << rep+1 << ',' << names[mode] << ','
                           << elapsed(admission) << '\n';
-                measure([&](const BertIndex::DeletionFeedback& feedback) {
+                measure([&](const BertIndex::DeletionFeedback& feedback,
+                            const BertIndex::SourceFilter& visible) {
+                    if (mode==3)
+                        return reader->search_with_source_filter("benchmark query",visible,o.k);
                     return reader->search_with_deletion_feedback("benchmark query",feedback,
                         mode==1?0:feedback_retries,o.k);
                 });
@@ -1159,22 +1189,35 @@ void run_tombstones(const Options& o,const std::string& name,Fvecs& base,
     }
     for (const auto& s : samples) require(s.size()==measured,"missing tombstone timing samples");
     for (size_t i=0;i<measured;++i) {
-        require(samples[1][i].first_dead==samples[2][i].first_dead,
-                "retry changed the first batch's tombstone count");
-        if (!o.dead_rows)
-            require(samples[0][i].recall==samples[1][i].recall &&
-                    samples[1][i].recall==samples[2][i].recall,
-                    "clean retrieval policies disagree on live recall");
+        require(samples[1][i].first_dead==samples[2][i].first_dead &&
+                samples[1][i].first_dead==samples[3][i].first_dead,
+                "first k numerical hits differ between lazy strategies");
+        // Compare to prefiltered HARE as well as independent exact recall.
+        // All comparisons occur outside query timings.
+        const auto& reference=samples[0][i].labels;
+        for (auto& series : samples) {
+            auto& s=series[i];
+            size_t overlap=0;
+            for (size_t label : s.labels)
+                overlap+=std::find(reference.begin(),reference.end(),label)!=reference.end();
+            s.known_live_overlap=double(overlap)/o.k;
+            s.known_live_ordered=s.labels==reference;
+            if (!o.dead_rows)
+                require(s.known_live_ordered && s.recall==samples[0][i].recall,
+                        "clean retrieval strategies disagree on ordered labels");
+        }
     }
     std::cout << "tombstone_summary,mode,query_group,samples,mean_recall_at_k,"
                  "mean_returned,complete_requests,first_batch_dead_hits,all_dead_hits,"
                  "requests_with_dead_hits,requests_retried,total_retries,max_retries,"
-                 "mean_ms,p50_ms,p95_ms,p99_ms,max_ms\n";
+                 "mean_ms,p50_ms,p95_ms,p99_ms,max_ms,source_checks,mean_source_checks,"
+                 "shortlist_exhausted,mean_known_live_overlap_at_k,known_live_ordered_matches\n";
     for (size_t mode=0;mode<names.size();++mode) {
         for (size_t group=0;group<3;++group) {
             std::vector<double> times;
-            double recall=0.0;
+            double recall=0.0,known_live_overlap=0.0;
             size_t returned=0,complete=0,first_dead=0,dead=0,affected=0,retried=0,retries=0,max_retry=0;
+            size_t checks=0,exhausted=0,ordered_matches=0;
             for (size_t i=0;i<measured;++i) {
                 const bool target=i%o.q<o.hot_queries;
                 if ((group==1 && !target) || (group==2 && target)) continue;
@@ -1184,6 +1227,9 @@ void run_tombstones(const Options& o,const std::string& name,Fvecs& base,
                 first_dead+=s.first_dead; dead+=s.dead_hits; affected+=s.first_dead!=0;
                 retried+=s.batches>1; retries+=s.batches-1;
                 max_retry=std::max(max_retry,s.batches-1);
+                checks+=s.checks; exhausted+=mode==3 && s.returned<o.k;
+                known_live_overlap+=s.known_live_overlap;
+                ordered_matches+=s.known_live_ordered;
             }
             if (times.empty()) continue;
             const size_t count=times.size();
@@ -1193,19 +1239,24 @@ void run_tombstones(const Options& o,const std::string& name,Fvecs& base,
                       << complete << ',' << first_dead << ',' << dead << ',' << affected << ','
                       << retried << ',' << retries << ',' << max_retry;
             print_latencies(times);
-            std::cout << '\n';
+            std::cout << ',' << checks << ',' << double(checks)/count
+                      << ',' << exhausted << ',' << known_live_overlap/count
+                      << ',' << ordered_matches << '\n';
         }
     }
     if (o.samples) {
         std::cout << "tombstone_sample,mode,repeat,query,first_hits,first_dead,batches,"
-                     "all_dead_hits,returned,recall_at_k,ms\n";
+                     "all_dead_hits,returned,recall_at_k,ms,source_checks,shortlist_exhausted,"
+                     "known_live_overlap_at_k,known_live_ordered_match\n";
         for (size_t mode=0;mode<names.size();++mode)
             for (size_t i=0;i<measured;++i) {
                 const auto& s=samples[mode][i];
                 std::cout << "tombstone_sample," << names[mode] << ',' << i/o.q+1 << ','
                           << i%o.q << ',' << s.first_hits << ',' << s.first_dead << ','
                           << s.batches << ',' << s.dead_hits << ',' << s.returned << ','
-                          << s.recall << ',' << s.ms << '\n';
+                          << s.recall << ',' << s.ms << ',' << s.checks
+                          << ',' << (mode==3 && s.returned<o.k)
+                          << ',' << s.known_live_overlap << ',' << s.known_live_ordered << '\n';
             }
     }
     std::cout << "Logical tombstone source associations verified; committed views unchanged.\n";

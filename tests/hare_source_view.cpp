@@ -164,6 +164,42 @@ void audit() {
         return std::numeric_limits<float>::infinity(); }); });
     require(calls[7]==1,"search re-evaluated source visibility");
 
+    // Retain already refined C candidates; test deletion before reading
+    // text, count only the selected k, and do not exceed C when all die.
+    external.empty=false;
+    external.gets=0;
+    std::vector<size_t> checked;
+    const auto filtered=old.search_filtered_results(q,{2,3},external,score,
+        [&](size_t label,const OffsetEntry& e) {
+            checked.push_back(label);
+            require(same(e,obn.get(label)),"filter did not see pinned coordinates");
+            return label!=7;
+        },9);
+    require(checked==std::vector<size_t>({7,11,13}) && external.gets==2 &&
+            filtered.size()==2 && filtered[0].label==11 && filtered[1].label==13 &&
+            filtered[0].shard==9 && filtered[0].sentence_id==42,
+            "retained candidates did not replace deleted hit before text read");
+    checked.clear();
+    external.gets=0;
+    const auto exhausted=old.search_filtered_results(q,{1,2},external,score,
+        [&](size_t label,const OffsetEntry&) { checked.push_back(label); return false; });
+    require(exhausted.empty() && checked==std::vector<size_t>({7,11}) &&
+            external.gets==0,"filter exceeded C or fetched deleted text");
+    external.empty=true;
+    external.gets=0;
+    require(old.search_filtered_results(q,{1,3},external,score,all).empty() &&
+            external.gets==1,"filter changed empty-source omission semantics");
+    external.empty=false;
+    reject([&]{(void)old.search_filtered_results(q,{2,1},external,score,all);});
+    reject([&]{(void)old.search_filtered_results(q,{1,3},external,score,{});});
+    reject([&]{(void)old.search_filtered_results(q,{1,3},external,{},all);});
+    const auto clean=old.search_filtered_results(q,{2,3},*source,score,all);
+    const auto normal=old.search_results(q,{2,3},*source,score);
+    require(clean.size()==2 && normal.size()==2 &&
+            clean[0].label==normal[0].label && clean[1].label==normal[1].label &&
+            clean[0].score==normal[0].score && clean[1].score==normal[1].score &&
+            old.size()==3 && calls[7]==1,"filter changed clean retrieval or cached view");
+
     // Model the bridge discovering a deleted record only in its hits.
     // With C=1, suppression must happen BEFORE global selection so the
     // next hit can be returned instead of repeatedly selecting label 7.
@@ -218,6 +254,17 @@ void audit() {
     require(current.find_labels_by_sid(42,0)==std::vector<size_t>{11} &&
             current.find_labels_by_sid(99,20)==std::vector<size_t>{7},
             "recycled label metadata lookup");
+    // The retained shortlist must likewise never expose the predecessor
+    // when the query-local predicate rejects the current occupant.
+    const auto local=current.search_filtered_results(q,{4,4},*source,score,
+        [&](size_t label,const OffsetEntry& e) {
+            if (label==7) require(same(e,replacement),"filter saw superseded coordinates");
+            return label!=7;
+        });
+    require(local.size()==3 &&
+            std::none_of(local.begin(),local.end(),[](const SearchResult& h){return h.label==7;}) &&
+            current.find_offset(7) && old.find_offset(7),
+            "retained filter resurrected predecessor or mutated pin");
     // The local feedback must also hide a recycled current occupant
     // without uncovering the old row of the same label in an older segment.
     const size_t recycled_deleted[]{7};

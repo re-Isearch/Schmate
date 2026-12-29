@@ -2327,6 +2327,27 @@ std::vector<SearchResult> BertIndex::knn_with_deletion_feedback(
     return hare_knn_impl(query,k?k:cfg.default_k,&deleted_labels,max_retries);
 }
 
+std::vector<SearchResult> BertIndex::knn_with_source_filter(
+    const std::string& query,const SourceFilter& visible,size_t k) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!visible)
+        throw std::invalid_argument("HARE source filter callback is required");
+    auto current=hare_view_;
+    if (!current)
+        throw std::logic_error("Source filtering requires an explicit HARE reader");
+    check_hare_reader_config(cfg,embedder.embedding_dim(),*current);
+    const auto options=hare_search_options(cfg,k?k:cfg.default_k,current->size());
+    if (!current->size() || !is_valid_query(query)) return {};
+    const auto embedding=encode_text(query,/*search=*/true);
+    if (embedding.empty() || embedding.size()!=embedder.embedding_dim()) return {};
+    return current->search_filtered_results(embedding,options,*sentences,
+        [this](float dist){return score_from_dist(std::max(0.0f,dist));},visible);
+#else
+    (void)query; (void)visible; (void)k;
+    throw std::logic_error("HARE reader disabled");
+#endif
+}
+
 std::vector<SearchResult> BertIndex::hare_knn_impl(const std::string& query,size_t k,
     const DeletionFeedback* feedback,size_t max_retries) {
 #if defined(SCHMATE_ENABLE_HARE_READER)

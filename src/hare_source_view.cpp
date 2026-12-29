@@ -141,6 +141,45 @@ std::vector<SearchResult> SourceView::search_results(std::span<const float> quer
     return result;
 }
 
+std::vector<SearchResult> SourceView::search_filtered_results(
+    std::span<const float> query,SearchOptions options,SentenceStore& source,
+    const DistanceToScore& score,const SourceVisible& visible,uint32_t shard) const {
+    if (!score || !visible)
+        throw std::invalid_argument("HARE filtered search requires score and source callbacks");
+    if (!options.k || options.candidates<options.k)
+        throw std::invalid_argument("invalid HARE filtered search candidate budget");
+    const size_t k=options.k;
+    // The existing numerical search already refines all C candidates.
+    // Request their full ordering instead of throwing away C-k scores.
+    // No new coarse scan, query transform, residual pass or source mask.
+    options.k=options.candidates;
+    const auto hits=search(query,options);
+    std::vector<SearchResult> result;
+    result.reserve(std::min(k,hits.size()));
+    size_t accepted=0;
+    for (const auto& hit : hits) {
+        if (!visible(hit.label,hit.offset)) continue;
+        ++accepted;
+        const float value=score(hit.hit.distance);
+        if (!std::isfinite(value))
+            throw std::invalid_argument("nonfinite HARE public score");
+        check_public_coordinates(hit.offset);
+        auto text=source.get(hit.offset);
+        if (!text.empty()) {
+            const auto& e=hit.offset;
+            result.push_back({value,e.file_start,e.file_end,hit.label,
+                              static_cast<int>(e.start_tok),static_cast<int>(e.end_tok),
+                              e.sid,static_cast<int32_t>(e.span),shard,std::move(text)});
+        }
+        // Select k eligible numerical hits, not k readable texts. Empty
+        // source reads retain the existing search_results omission policy.
+        if (accepted==k) break;
+    }
+    std::stable_sort(result.begin(),result.end(),
+        [](const SearchResult& a,const SearchResult& b){ return a.score>b.score; });
+    return result;
+}
+
 std::optional<OffsetEntry> SourceView::find_offset(size_t label) const {
     std::optional<OffsetEntry> result;
     visit_visible(pin_->segments(),masks_,[&](size_t candidate,const OffsetEntry& e) {

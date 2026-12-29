@@ -572,6 +572,18 @@ void audit() {
     require(attempts==std::vector<size_t>({1,2}) && retry.size()==1 &&
             retry[0].label==2 && model.calls==before+1 &&
             manager.search(name,"right")[0].label==1,"managed deletion feedback");
+    attempts.clear();
+    const auto filter_before=model.calls;
+    const auto filtered=index->search_with_source_filter("right",
+        [&](size_t label,const OffsetEntry& e) {
+            attempts.push_back(label);
+            return e.sid!=102;
+        });
+    require(attempts==std::vector<size_t>({1,2}) && filtered.size()==1 &&
+            filtered[0].label==2 && filtered[0].text=="right second" &&
+            model.calls==filter_before+1 &&
+            manager.search(name,"right")[0].label==1,
+            "managed retained shortlist filtering or inference count");
     require(index->hare_source_capture_count()==captures,
             "unchanged query rebuilt source visibility or retained deletion feedback");
     index->refresh_hare_reader();
