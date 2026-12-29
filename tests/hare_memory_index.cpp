@@ -287,8 +287,16 @@ void visibility_invalid_and_concurrent() {
     require(index.search(q,{1,1})[0].row==0,"visibility modified source");
     reject([&]{(void)MemoryIndex::search_segments_filtered(list,q,{1,1},{},{});});
     // A callback must propagate failure instead of returning a partial list.
-    reject([&]{(void)MemoryIndex::search_segments_filtered(list,q,{1,1},{},
-        [](size_t,size_t)->bool {throw std::runtime_error("source failure");});});
+    // reject() above handles invalid_argument only, so check the callback's
+    // runtime_error independently.
+    bool propagated=false;
+    try {
+        (void)MemoryIndex::search_segments_filtered(list,q,{1,1},{},
+            [](size_t,size_t)->bool {throw std::runtime_error("source failure");});
+    } catch (const std::runtime_error& e) {
+        propagated=std::string(e.what())=="source failure";
+    }
+    require(propagated,"competitive source predicate failure was not propagated");
 
     const VisibilityMask wrong_count[]{old_words};
     const uint64_t too_short[]{1}, too_long[]{1,1,0}, bad_padding[]{0,2};
