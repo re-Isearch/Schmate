@@ -26,6 +26,12 @@ struct HareReadLimits {
     bool pageable=false;
 };
 
+// Runtime budgets for one encoded batch, never for the entire corpus.
+struct HareWriteLimits {
+    size_t max_staged_bytes=64u*1024u*1024u;
+    size_t max_metadata_bytes=8u*1024u*1024u;
+};
+
 class ShardedIndex {
     SBertGGML & embedder;
     hnswlib::HnswConfig & cfg;
@@ -42,6 +48,7 @@ class ShardedIndex {
     mutable std::mutex mtx;
     // One logical shard, with a stable BertIndex object across refresh.
     bool hare_reader_=false;
+    bool hare_writer_=false;
     HareReadLimits hare_limits_;
     std::shared_ptr<const hnswlib::hare::PinnedGeneration> hare_pin_;
     void refresh_hare_reader_locked();
@@ -52,8 +59,11 @@ public:
 	bool searchOnly = false, void *ptr = nullptr,
         InsertionPolicy policy = InsertionPolicy::Immediate);
     ShardedIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& name,
-        bool searchOnly,void* ptr,InsertionPolicy policy,HareReadLimits limits);
+        bool searchOnly,void* ptr,InsertionPolicy policy,HareReadLimits limits,
+        HareWriteLimits write_limits={});
     bool is_hare_reader() const noexcept { return hare_reader_; }
+    bool is_hare_writer() const noexcept { return hare_writer_; }
+    bool is_hare() const noexcept { return hare_reader_ || hare_writer_; }
 
     // Search and kNN refresh automatically. Direct get_shard() use must
     // not race with refresh or search; wrapper calls serialize HARE.
@@ -80,9 +90,9 @@ public:
     // Pass the pointer to our shards...
     void set_opaque_ptr(void *ptr) {
 std::cerr << "Setting OPAQUE POINTER to " << (long long) ptr << std::endl;
-      if (hare_reader_ && ptr!=opaque_ptr)
+      if (is_hare() && ptr!=opaque_ptr)
           throw std::logic_error("Cannot switch a managed HARE source context");
-      if (hare_reader_) return;
+      if (is_hare()) return;
       opaque_ptr = ptr;
       for (auto &shard : shards)
         shard->set_opaque_ptr(ptr);

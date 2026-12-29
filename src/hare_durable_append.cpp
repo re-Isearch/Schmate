@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <utility>
+#include <random>
 #include <cstdlib>
 #include <cstdio>
 #include <fcntl.h>
@@ -238,7 +239,7 @@ struct DurableAppend::Impl {
     const bool retain_owner_lock;
 
     Impl(const std::filesystem::path& directory,size_t code_limit,size_t metadata_limit,
-         std::optional<std::string> new_name,bool retain)
+         std::optional<std::string> new_name,bool retain,OpenMode mode)
         : root(std::filesystem::absolute(directory)),store(root),lock(queue_lock(root)),
           spec(store.read().spec),encoder(spec,code_limit),code_width(encoder.record_bytes()),
           record_width(code_width+metadata_size+checksum_size),
@@ -250,6 +251,14 @@ struct DurableAppend::Impl {
             sizeof(float)!=4 || !std::numeric_limits<float>::is_iec559)
             throw std::runtime_error("HARE durable queue requires LE IEEE binary32");
         const auto pending=find_pending(root);
+        if (mode==OpenMode::ResumeOrCreate) {
+            if (new_name || !retain_owner_lock)
+                throw std::invalid_argument("Managed HARE queue requires automatic name and retained owner");
+            if (!max_rows) throw std::length_error("Managed HARE batch cannot hold one row");
+            if (!pending) new_name=fresh_name();
+        } else if (mode!=OpenMode::Explicit) {
+            throw std::invalid_argument("Invalid HARE queue open mode");
+        }
         if (new_name) {
             detail::check_queue_name(*new_name);
             if (pending) throw std::invalid_argument("HARE durable pending batch already exists");
@@ -274,6 +283,50 @@ struct DurableAppend::Impl {
             for (size_t i=0;i<rows;++i) read_record(i);
         }
         sealed=detail::path_present(root/name);
+    }
+
+    std::string fresh_name() const {
+        // Unique names also survive compaction and empty batch flushes.
+        // Generate under the deferred owner lock and check active and
+        // on-disk names; the namespace must not be independently edited.
+        std::random_device random;
+        const auto active=store.read();
+        static constexpr char hex[]="0123456789abcdef";
+        for (unsigned attempt=0;attempt<32;++attempt) {
+            std::string candidate="seg-dq-managed-";
+            for (unsigned i=0;i<4;++i) {
+                const uint32_t word=static_cast<uint32_t>(random());
+                for (unsigned j=0;j<8;++j)
+                    candidate+=hex[(word>>(j*4))&15];
+            }
+            if (candidate==name || detail::path_present(root/candidate) ||
+                detail::path_present(detail::pending_path(root,candidate))) continue;
+            if (std::none_of(active.entries.begin(),active.entries.end(),
+                    [&](const auto& entry){return entry.name==candidate;}))
+                return candidate;
+        }
+        throw std::runtime_error("Cannot choose unique managed HARE batch name");
+    }
+
+    void begin_next() {
+        if (!finished || poisoned || !retain_owner_lock || lock.get()<0)
+            throw std::logic_error("HARE next batch requires finished retained owner");
+        if (!max_rows) throw std::length_error("HARE batch cannot hold one row");
+        if (!same_spec(store.read().spec,spec) || find_pending(root))
+            throw std::invalid_argument("HARE next batch state changed unexpectedly");
+        // Prepare everything before publishing a new pending inode. The
+        // moves below cannot allocate. On failure keep the finished state.
+        auto next_name=fresh_name();
+        auto next_path=detail::pending_path(root,next_name);
+        const auto next_header=make_header(spec,next_name,code_width);
+        auto next_file=create_queue(root,next_path,next_header);
+        name.swap(next_name);
+        path.swap(next_path);
+        header=next_header;
+        file=std::move(next_file);
+        rows=0;
+        sealed=false;
+        finished=false;
     }
 
     off_t position(size_t ordinal) const noexcept {
@@ -304,9 +357,10 @@ struct DurableAppend::Impl {
 };
 
 DurableAppend::DurableAppend(const std::filesystem::path& root,size_t max_staged_bytes,
-    size_t max_metadata_bytes,std::optional<std::string> new_name,bool retain_owner_lock)
+    size_t max_metadata_bytes,std::optional<std::string> new_name,bool retain_owner_lock,
+    OpenMode mode)
     : impl_(std::make_unique<Impl>(root,max_staged_bytes,max_metadata_bytes,
-                                   std::move(new_name),retain_owner_lock)) {}
+                                   std::move(new_name),retain_owner_lock,mode)) {}
 DurableAppend::~DurableAppend()=default;
 const std::string& DurableAppend::name() const noexcept { return impl_->name; }
 IndexSpec DurableAppend::spec() const noexcept { return impl_->spec; }
@@ -320,6 +374,8 @@ bool DurableAppend::can_append() const noexcept {
 size_t DurableAppend::remaining_rows() const noexcept {
     return can_append()?impl_->max_rows-impl_->rows:0;
 }
+size_t DurableAppend::batch_capacity() const noexcept { return impl_->max_rows; }
+void DurableAppend::begin_next() { impl_->begin_next(); }
 void DurableAppend::visit_pending(const std::function<void(size_t,const OffsetEntry&)>& visit) {
     auto& d=*impl_;
     d.require_open();

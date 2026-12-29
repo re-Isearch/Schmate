@@ -470,8 +470,8 @@ BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
 
 BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
                      HareWriteBatch batch,void* ptr)
-    : embedder(emb),cfg(c),name(n),insertion_policy(InsertionPolicy::Deferred),
-      opaque_ptr(ptr),searchOnly(false) {
+    : embedder(emb),cfg(c),hare_managed_writer_(batch.managed),name(n),
+      insertion_policy(InsertionPolicy::Deferred),opaque_ptr(ptr),searchOnly(false) {
 #if defined(SCHMATE_ENABLE_HARE_READER)
     initialize_model_profile();
     metric=Metric::L2;
@@ -492,7 +492,9 @@ BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
     // Acquire the durable batch owner BEFORE opening the mutable OBN.
     // Keep ownership even after successful queue publication.
     hare_queue_=std::make_shared<hare::DurableAppend>(
-        root,batch.max_staged_bytes,batch.max_metadata_bytes,std::move(batch.new_name),true);
+        root,batch.max_staged_bytes,batch.max_metadata_bytes,std::move(batch.new_name),true,
+        batch.managed?hare::DurableAppend::OpenMode::ResumeOrCreate
+                     :hare::DurableAppend::OpenMode::Explicit);
     check_hare_codec_config(cfg,emb.embedding_dim(),hare_queue_->spec());
     const auto manifest=store.read();
     bool already_committed=false;
@@ -551,6 +553,27 @@ BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
 #else
     (void)batch;
     throw std::logic_error("HARE BertIndex writer was not enabled at build time");
+#endif
+}
+
+void BertIndex::ensure_hare_batch(size_t rows) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!hare_managed_writer_ || !hare_queue_ || hare_batch_poisoned_)
+        throw std::logic_error("Managed HARE batch unavailable or requires recovery");
+    if (rows>hare_queue_->batch_capacity())
+        throw std::length_error("Source exceeds entire HARE batch budget");
+    if (!hare_batch_finished_ &&
+        (!hare_queue_->can_append() || rows>hare_queue_->remaining_rows()))
+        flush(); // bounded, no old numerical corpus admission
+    if (hare_batch_finished_) {
+        const hare::detail::SourceStateLock state(name+".hare",
+            hare::detail::SourceStateLock::Mode::Exclusive);
+        hare_queue_->begin_next();
+        hare_batch_finished_=false;
+    }
+#else
+    (void)rows;
+    throw std::logic_error("HARE writer disabled");
 #endif
 }
 
@@ -802,6 +825,14 @@ void BertIndex::clear() {
 
 
 BertIndex::~BertIndex() {
+    if (hare_managed_writer_) {
+        // Preserve the manager's existing best-effort close semantics.
+        // A failed publish keeps its pending recovery evidence.
+        try { flush(); }
+        catch (const std::exception& e) {
+            LOG_ERROR_S() << "HARE managed close could not publish " << name << ": " << e.what();
+        } catch (...) {}
+    }
     if (!searchOnly && !is_hare_writer()) {
         try {
             search_ctrl.save(name);
@@ -1076,7 +1107,8 @@ std::vector<Chunk> BertIndex::chunk_tokens(const std::string &sentence) {
 
 size_t BertIndex::append(const string_view sentence) {
     if (!is_hare_writer()) require_graph_operation();
-    if (is_hare_writer() && (hare_batch_finished_ || hare_batch_poisoned_))
+    if (is_hare_writer() && (hare_batch_poisoned_ ||
+                            (hare_batch_finished_ && !hare_managed_writer_)))
         throw std::logic_error("HARE batch closed or requires recovery");
    if (auto_sentence_id == 0) {
      // compute max SID
@@ -1254,7 +1286,8 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
         throw std::logic_error("Cannot append to a read-only index: " + name);
 #if defined(SCHMATE_ENABLE_HARE_READER)
     if (hare_queue_) {
-        if (hare_batch_finished_ || hare_batch_poisoned_ || !hare_queue_->can_append())
+        if (hare_batch_poisoned_ || (!hare_managed_writer_ &&
+                (hare_batch_finished_ || !hare_queue_->can_append())))
             throw std::logic_error("HARE batch closed, sealed or full");
         check_hare_codec_config(cfg,embedder.embedding_dim(),hare_queue_->spec());
         if (!span && sentence.size()>UINT32_MAX)
@@ -1295,6 +1328,14 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
         chunks = chunk_tokens(sentence);
     }
 
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_managed_writer_) {
+        if (chunks.empty()) return 0;
+        // Reject an oversized logical source before inference or any
+        // source writes. Rotate without recomputing its embeddings.
+        ensure_hare_batch(chunks.size());
+    }
+#endif
     // Make sure sentence_id is monotonic
     if (sentence_id > auto_sentence_id) auto_sentence_id = sentence_id;
 
@@ -1605,6 +1646,10 @@ std::vector<size_t> BertIndex::find_labels_by_sid(int64_t sid) const
 void BertIndex::remove(size_t label) {
 #if defined(SCHMATE_ENABLE_HARE_READER)
     if (hare_queue_) {
+        if (hare_managed_writer_) {
+            if (hare_pending_labels_.count(label)) flush();
+            ensure_hare_batch(0);
+        }
         if (hare_batch_finished_ || hare_batch_poisoned_)
             throw std::logic_error("HARE batch closed or requires recovery");
         const hare::detail::SourceStateLock state(name+".hare",

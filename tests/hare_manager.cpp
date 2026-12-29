@@ -1,4 +1,4 @@
-// Managed HARE reader: exercise the existing manager and shard APIs
+// Managed HARE reader and writer: exercise existing manager/shard APIs
 // with actual encoded publication and source-store/OBN visibility.
 #include "BertIndexManager.hpp"
 #include "hnswlib/hare/hare_manifest.h"
@@ -33,7 +33,7 @@ struct TempDir {
     ~TempDir() { std::error_code ec; std::filesystem::remove_all(path,ec); }
 };
 struct MockEmbedder final : SBertGGML {
-    size_t calls=0;
+    size_t calls=0,batch_calls=0;
     MockEmbedder() : SBertGGML(size_t(32)) { name="e5-fixture"; arch="bert"; }
     static std::vector<float> make(const std::string& text) {
         std::vector<float> x(32,0.015625f);
@@ -45,6 +45,7 @@ struct MockEmbedder final : SBertGGML {
     }
     std::vector<std::vector<float>> encode_batch(const std::vector<std::string>& texts,
                                                 bool=false) override {
+        ++batch_calls;
         std::vector<std::vector<float>> result;
         for (const auto& text : texts) result.push_back(make(text));
         return result;
@@ -74,6 +75,120 @@ void cache_growth() {
     cache.put(4,std::make_shared<size_t>(1));
     require(evicted==std::vector<int>({2,1}) && cache.size()==2 &&
             cache.contains(3) && cache.contains(4),"LRU eviction charge");
+}
+
+void audit_writer() {
+    const TempDir tmp;
+    const auto a=(tmp.path/"field-a").string();
+    const auto b=(tmp.path/"field-b").string();
+    std::filesystem::create_directory(a+".hare");
+    std::filesystem::create_directory(b+".hare");
+    ManifestStore as(a+".hare"),bs(b+".hare");
+    as.initialize(spec);
+    bs.initialize(spec);
+    MockEmbedder model;
+    HnswConfig cfg;
+    cfg.set_metric(Metric::L2);
+    cfg.hare.residual=HareResidual::R6;
+    cfg.hare.seed=42;
+    cfg.hare.candidates=8;
+    cfg.default_k=1;
+    cfg.max_elements=1;
+    cfg.cache_size=1;
+    cfg.insertion_policy=InsertionPolicy::Immediate;
+    cfg.max_tokens_per_chunk=4;
+    cfg.overlap_percent=0;
+    const auto rows=[](const ManifestStore& store) {
+        size_t count=0;
+        for (const auto& e : store.read().entries) count+=e.rows;
+        return count;
+    };
+    const auto exact=[](const std::string& name,size_t count) {
+        require(std::filesystem::file_size(name+".obn")==16+count*sizeof(OffsetEntry),
+                "managed OBN grew beyond required slots or shrank");
+    };
+    // Resume an existing explicitly named queue; a managed open must
+    // neither discard it nor invent a new queue when one exists.
+    {
+        BertIndex writer(model,cfg,a,fresh(2,"seg-dq-resume"));
+        writer.append("left pending",101);
+    }
+    {
+        BertIndexManager manager(model,cfg,1,false);
+        manager.set_hare_write_limits({2*width,2*bound_metadata_bytes});
+        auto& index=manager.getOrCreate(a);
+        require(index.is_hare_writer() && !index.is_hare_reader() &&
+                index.shard_count()==1 && index.get_shard(0).pending_vectors()==1 &&
+                !index.get_shard(0).graph_resident(),"managed writer recovery");
+        auto* stable=&index.get_shard(0);
+        manager.append(a,"right second",102);
+        require(stable->pending_vectors()==2 && rows(as)==0,"batch published early");
+        const auto calls=model.batch_calls;
+        reject([&]{ manager.append(a,"one two three four five six seven eight nine",999); });
+        require(model.batch_calls==calls && stable->pending_vectors()==2 &&
+                stable->label_count()==2 && rows(as)==0,"oversize source mutated batch");
+        manager.append(a,"left third",103);
+        require(rows(as)==2 && stable->pending_vectors()==1 &&
+                model.batch_calls==calls+1 && as.read().entries[0].name=="seg-dq-resume",
+                "batch rotation or repeated inference");
+        manager.flush(a);
+        require(rows(as)==3 && stable->pending_vectors()==0,"explicit managed flush");
+        reject([&]{ BertIndex other(model,cfg,a,fresh(1,"seg-dq-competing")); });
+        manager.append(a,"right fourth",104);
+        require(&index.get_shard(0)==stable && stable->pending_vectors()==1 &&
+                stable->label_count()==4,"continued append after flush");
+        exact(a,4);
+        reject([&]{ (void)manager.search(a,"right"); });
+        reject([&]{ (void)index.merge(); });
+        reject([&]{ index.undelete(0,OffsetEntry{}); });
+
+        // A second field evicts A and publishes only A's current batch.
+        manager.append(b,"left field b",201);
+        require(rows(as)==4 && rows(bs)==0,"LRU did not flush evicted writer");
+        exact(b,1);
+        // Temporarily hide an old numerical file. A cold writer open
+        // must not map old vectors; restore it before reader admission.
+        const auto old=std::filesystem::path(a+".hare")/as.read().entries.front().name/"vectors.hare";
+        const auto hidden=std::filesystem::path(old.string()+".test-hidden");
+        std::filesystem::rename(old,hidden);
+        try {
+            manager.append(a,"left fifth",105);
+        } catch (...) {
+            std::filesystem::rename(hidden,old);
+            throw;
+        }
+        std::filesystem::rename(hidden,old);
+        require(rows(bs)==1 && rows(as)==4,"reopen loaded vectors or missed field eviction");
+        auto& reopened=manager.getOrCreate(a);
+        require(reopened.get_shard(0).label_count()==5 &&
+                reopened.get_shard(0).pending_vectors()==1,"reopened labels");
+        // Removing a pending label first publishes its current batch;
+        // the existing free-list then supplies that exact slot.
+        manager.remove(a,4);
+        require(rows(as)==5 && reopened.get_sentence_id(4)==-1,
+                "managed pending deletion did not seal its batch");
+        manager.append(a,"right recycled",106);
+        require(reopened.get_sentence_id(4)==106 &&
+                reopened.get_shard(0).label_count()==5,"managed recycled slot");
+        manager.flush(a);
+        require(rows(as)==6 && reopened.get_shard(0).size()==5,"physical/live row accounting");
+        exact(a,5);
+        manager.append(b,"right field b",202);
+        require(rows(bs)==1,"second field published before close");
+        // Managed close flushes B, matching the existing manager lifecycle.
+    }
+    require(rows(bs)==2 && rows(as)==6,"managed close lost pending vectors");
+    exact(a,5); exact(b,2);
+    HareReadLimits limits;
+    limits.pageable=true;
+    BertIndexManager reader(model,cfg,1,true);
+    reader.set_hare_read_limits(limits);
+    require(reader.knn(a,"right",5).size()==5 &&
+            reader.get_sentence_id(a,4)==106 &&
+            reader.reconstruct_label(a,4)=="right recycled" &&
+            reader.knn(b,"right",2).size()==2,"managed publications not searchable");
+    require(!std::filesystem::exists(a+".hix") && !std::filesystem::exists(b+".hix"),
+            "managed writer created HIX");
 }
 
 void audit() {
@@ -184,7 +299,6 @@ void audit() {
     reject([&]{ (void)index->merge(); });
     reject([&]{ (void)index->get_offset_entry(0,2); });
     reject([&]{ (void)index->radius("right"); });
-    reject([&]{ ShardedIndex wrong(model,cfg,name,false); });
     require(!std::filesystem::exists(name+".hix"),"managed route created HIX");
 
     auto too_small=limits;
@@ -208,7 +322,8 @@ void audit() {
 int main() {
     try {
         audit();
-        std::cout << "HARE manager: existing namespace dispatch, one global shard, lazy deletion retries, refreshed source views and cache weights passed\n";
+        audit_writer();
+        std::cout << "HARE manager: read dispatch, deletion retries, deferred writer rotation, LRU field eviction, recovery and recycling passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "HARE manager: " << e.what() << '\n';

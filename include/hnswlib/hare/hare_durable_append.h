@@ -16,10 +16,12 @@ class DurableAppend {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 public:
+    enum class OpenMode { Explicit, ResumeOrCreate };
     DurableAppend(const std::filesystem::path& root,size_t max_staged_bytes,
                   size_t max_metadata_bytes,
                   std::optional<std::string> new_name=std::nullopt,
-                  bool retain_owner_lock=false);
+                  bool retain_owner_lock=false,
+                  OpenMode mode=OpenMode::Explicit);
     ~DurableAppend();
     DurableAppend(const DurableAppend&)=delete;
     DurableAppend& operator=(const DurableAppend&)=delete;
@@ -31,6 +33,11 @@ public:
     size_t staged_metadata_bytes() const noexcept;
     bool can_append() const noexcept;
     size_t remaining_rows() const noexcept;
+    size_t batch_capacity() const noexcept;
+    // After a successful flush, a retained owner can create a new batch
+    // without releasing its lock or rebuilding its encoder. Caller
+    // serializes the operation with source-state capture.
+    void begin_next();
     // Checked streaming visit of the pending label/offset pairs, without
     // building a corpus. No reentrant queue operations in the callback.
     void visit_pending(const std::function<void(size_t,const OffsetEntry&)>& visit);

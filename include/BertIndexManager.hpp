@@ -48,6 +48,7 @@ class BertIndexManager {
     void               *opaque_ptr;
     InsertionPolicy insertion_policy = InsertionPolicy::Immediate;
     HareReadLimits hare_read_limits_;
+    HareWriteLimits hare_write_limits_;
 #if USE_LRUCACHE
     LRUCache<std::string, ShardedIndex> index_cache;
 #else
@@ -67,6 +68,8 @@ public:
     void set_insertion_policy(InsertionPolicy policy) { insertion_policy = policy; }
     // Limits apply to subsequently opened HARE readers.
     void set_hare_read_limits(HareReadLimits limits) { hare_read_limits_=limits; }
+    // Limits apply to subsequently opened writable HARE fields.
+    void set_hare_write_limits(HareWriteLimits limits) { hare_write_limits_=limits; }
 
     void clear(const std::string &name);
 

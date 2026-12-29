@@ -56,6 +56,8 @@ friend class ShardedIndex;
     // Queue ownership outlives the source/offset handles declared below.
     std::shared_ptr<hnswlib::hare::DurableAppend> hare_queue_;
     bool hare_batch_finished_=false;
+    bool hare_managed_writer_=false;
+    void ensure_hare_batch(size_t rows);
     bool hare_batch_poisoned_=false;
     std::unordered_set<size_t> hare_pending_labels_;
     void require_graph_operation() const;
@@ -128,6 +130,10 @@ public:
         size_t max_staged_bytes;
         size_t max_metadata_bytes;
         std::optional<std::string> new_name;
+        // Managed mode atomically resumes or creates under the owner
+        // lock. Flush can be followed by another append; rotate only at
+        // whole-source boundaries. Explicit batch behavior is unchanged.
+        bool managed=false;
     };
     BertIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& n,
               HareWriteBatch batch,void* ptr=nullptr);

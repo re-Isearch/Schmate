@@ -244,7 +244,7 @@ size_t EmbeddingIndexer::deleteDeleted(const STRING &filename)
         if (!index) return 0;
         // HARE uses authoritative MDT deletion checks on returned hits,
         // not persistent graph tombstones or destructive OBN recycling.
-        if (index->is_hare_reader()) return 0;
+        if (index->is_hare()) return 0;
         const size_t      shard_count = index->shard_count();
 
         std::vector<std::future<size_t>> futures;
@@ -277,7 +277,7 @@ size_t  EmbeddingIndexer::deleteDeleted(const STRING &filename)
     auto               index       = manager->get(name);
 
     if (!index) return 0;
-    if (index->is_hare_reader()) return 0;
+    if (index->is_hare()) return 0;
     const size_t       shard_count = index->shard_count ();
     // We need to handle all the shards!
     for (size_t i = 0; i<= shard_count; i++) {
@@ -342,7 +342,7 @@ PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
     // constexpr float DELETION_THRESHOLD_PCT = cfg.deletion_threshold_pc;  // retry if >% deleted
 #endif
 
-    const bool hare=index->is_hare_reader();
+    const bool hare=index->is_hare();
     auto results = hare ? std::vector<SearchResult>{} : index->search(query.toStdString());
 
 #ifdef DEBUG
