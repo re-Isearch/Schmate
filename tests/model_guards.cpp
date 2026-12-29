@@ -110,6 +110,22 @@ int main() {
     FixtureEmbedder same(2, "model-A");
     auto cfg = test_config();
     {
+        auto graphless=cfg;
+        graphless.M=0;
+        graphless.set_metric(Metric::L2);
+        require(graphless.validate(),"M=0 configuration rejected");
+        bool rejected=false;
+        try { BertIndex wrong(same,graphless,"graphless-direct"); }
+        catch (const std::exception&) { rejected=true; }
+        require(rejected && !fs::exists("graphless-direct.obn") &&
+                !fs::exists("graphless-direct.txt") && !fs::exists("graphless-direct.hix"),
+                "direct graph constructor accepted M=0");
+        rejected=false;
+        try { UnifiedIndex wrong(UnifiedIndexMeta(2,graphless)); }
+        catch (const std::exception&) { rejected=true; }
+        require(rejected,"UnifiedIndex accepted M=0");
+    }
+    {
         BertIndex index(same, cfg, "original");
         index.append("An original source passage", 101);
         index.flush();

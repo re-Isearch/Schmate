@@ -122,9 +122,12 @@ struct HnswConfig {
     // with the fitted CRP2 codebook in HIX.
     size_t rabitq_centroid_k = 10;
     size_t rabitq_training_sample = 4096;
-    // Research preferences only: do not activate a production HIX codec.
+    // HARE preferences are independent of HIX codecs. M=0 explicitly
+    // selects HARE for new managed namespaces; M>0 retains HNSW.
+    // The existing on-disk namespace is authoritative when reopening.
     HareConfig hare;
     size_t M = 16;
+    bool selects_hare() const noexcept { return M==0; }
     size_t ef_construction = 200;
 
 /*   ef_search Rule of Thumb:

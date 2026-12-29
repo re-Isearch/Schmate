@@ -274,7 +274,7 @@ int main(int argc, char **argv) {
 
 if (line.rfind("search ", 0) == 0) {
    string txt = line.substr(7);
-   auto res = manager->search(current, txt);
+   auto res = active->search_manager()->search(current, txt);
    printResults(res, effective_cfg.debug);
    continue;
 }
@@ -286,7 +286,7 @@ if (line.rfind("knn", 0) == 0) {
     if (!parsed.args.empty()) parseInt(parsed.args[0], k);
     std::cerr << "[DEBUG] knn k=" << k << " q='" << parsed.query << "'\n";
 
-    auto res = manager->knn(current, parsed.query, k);
+    auto res = active->search_manager()->knn(current, parsed.query, k);
 
     printResults(res, effective_cfg.debug);
 
@@ -358,10 +358,11 @@ if (line.rfind("epsilon", 0) == 0) {
         // --- New: showfull command ---
         if (line.rfind("showfull ", 0) == 0) {
             std::string q = line.substr(9);
-            auto results = manager->knn(current, q, effective_cfg.default_k);
+            auto* search_manager=active->search_manager();
+            auto results = search_manager->knn(current, q, effective_cfg.default_k);
             std::cout << "Results for '" << q << "' (full sentences):\n";
             for (auto &r : results) {
-                std::string sentence = manager->get_text(current, r, true); // full sentence
+                std::string sentence = search_manager->get_text(current, r, true); // full sentence
 
                 std::cout << " - [score=" << r.score
                           << " sid=" << r.sentence_id

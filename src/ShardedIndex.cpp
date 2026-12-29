@@ -2,6 +2,12 @@
 #include "ShardedIndex.hpp"
 #if defined(SCHMATE_ENABLE_HARE_READER)
 #include "hnswlib/hare/hare_source_view.h"
+#include <cerrno>
+#include <cstdlib>
+#include <fstream>
+#include <system_error>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 #include <thread>
 #include <future>
@@ -59,6 +65,107 @@ void ShardedIndex::add_shard(size_t id, bool searchOnly) {
     shard_tuners.emplace_back(std::make_unique<EfSearchTuner>(cfg.ef_search));
 }
 
+#if defined(SCHMATE_ENABLE_HARE_READER)
+namespace {
+bool path_present(const std::filesystem::path& path) {
+    return std::filesystem::symlink_status(path).type()!=std::filesystem::file_type::not_found;
+}
+
+// Do not adopt a partial or older graph namespace, even if a shard is
+// missing or its HIX header is unreadable. A new HARE root also requires
+// virgin source filenames. Existing HARE roots legitimately own the
+// base OBN and source file. Only exact base/shard names are considered.
+bool conflicting_hare_files(const std::string& name,bool creating) {
+    namespace fs=std::filesystem;
+    const auto base=fs::absolute(name);
+    const auto stem=base.filename().string();
+    for (const auto& entry : fs::directory_iterator(base.parent_path())) {
+        const auto filename=entry.path().filename().string();
+        if (filename.rfind(stem,0)!=0) continue;
+        auto suffix=filename.substr(stem.size());
+        bool shard=false;
+        if (suffix.rfind("_s",0)==0) {
+            const auto end=suffix.find_first_not_of("0123456789",2);
+            if (end==2 || end==std::string::npos) continue;
+            suffix.erase(0,end);
+            shard=true;
+        }
+        if (suffix==IndexFileExtensions::hnsw ||
+            suffix==std::string(IndexFileExtensions::hnsw)+".deferred") return true;
+        if ((creating || shard) &&
+            (suffix==IndexFileExtensions::offsets ||
+             suffix==IndexFileExtensions::sentences ||
+             suffix==IndexFileExtensions::lock ||
+             suffix==IndexFileExtensions::tuner ||
+             suffix==IndexFileExtensions::eps ||
+             suffix==IndexFileExtensions::hyparam ||
+             suffix==".hare")) return true;
+    }
+    return false;
+}
+
+void create_hare_namespace(const std::string& name,const HnswConfig& cfg,
+    const SBertGGML& model,const HareWriteLimits& limits) {
+    namespace fs=std::filesystem;
+    if (name.empty() || !cfg.selects_hare() || !cfg.validate())
+        throw std::invalid_argument("Invalid M=0 HARE creation configuration");
+    const auto dim=model.embedding_dim();
+    const auto bits=static_cast<unsigned>(cfg.hare.residual);
+    if (dim<8 || dim>32768 || (dim&(dim-1)) || bits<2 || bits>6)
+        throw std::invalid_argument("HARE requires power-of-two embedding dimension 8..32768 and residual depth 2..6");
+    const size_t code_width=dim/8+16+dim*bits/8+8;
+    if (limits.max_staged_bytes<code_width ||
+        limits.max_metadata_bytes<hare::bound_metadata_bytes)
+        throw std::length_error("HARE batch budgets cannot hold one row");
+    // Use the same identifier contract as HIX and the HF mapper.
+    if (model.model_name().size()>=HFModelMap::MAX_MODEL_ID_LENGTH ||
+        model.model_name().find('\0')!=std::string_view::npos)
+        throw std::invalid_argument("Invalid HARE model identifier");
+    const auto root=fs::absolute(name+".hare");
+    if (conflicting_hare_files(name,true) || path_present(root))
+        throw std::invalid_argument("HARE creation requires a virgin namespace: "+name);
+
+    // Stage both the creation config and the empty manifest as siblings
+    // of the final root. Do not publish a root with missing identity.
+    auto pattern=(root.parent_path()/".hare-create-XXXXXX").string();
+    if (!::mkdtemp(pattern.data()))
+        throw std::system_error(errno,std::generic_category(),"HARE creation staging directory");
+    const fs::path stage(pattern);
+    struct Cleanup {
+        const fs::path& path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path,ec); }
+    } cleanup{stage};
+    HnswConfig saved=cfg;
+    saved.model_name=std::string(model.model_name());
+    // The HIX storage specification is not HARE's codec. Persist the
+    // FP32 input/L2 contract and the actual HARE codec preferences.
+    saved.specification=SpecificationString{};
+    saved.set_metric(Metric::L2);
+    const auto config_path=stage/"config.bin";
+    {
+        std::ofstream out(config_path,std::ios::binary|std::ios::trunc);
+        if (!out) throw std::runtime_error("Cannot write HARE creation config");
+        saved.save(out);
+        out.close();
+        if (!out) throw std::runtime_error("Cannot finish HARE creation config");
+    }
+    const int fd=::open(config_path.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) throw std::system_error(errno,std::generic_category(),"HARE creation config open");
+    int synced;
+    do { synced=::fsync(fd); } while (synced!=0 && errno==EINTR);
+    const int error=errno;
+    ::close(fd);
+    if (synced!=0) throw std::system_error(error,std::generic_category(),"HARE creation config sync");
+    hare::ManifestStore(stage).initialize({dim,bits,cfg.hare.seed});
+    // Cooperating creators publish complete nonempty directories; an
+    // existing namespace wins. Never replace or clean it on failure.
+    if (conflicting_hare_files(name,true) || path_present(root))
+        throw std::invalid_argument("HARE namespace appeared during creation: "+name);
+    fs::rename(stage,root);
+}
+}
+#endif
+
 // Creator
 ShardedIndex::ShardedIndex(SBertGGML & emb, HnswConfig & c, const string & name,
     bool searchOnly, void *ptr, InsertionPolicy policy)
@@ -70,14 +177,20 @@ ShardedIndex::ShardedIndex(SBertGGML& emb,HnswConfig& c,const string& name,
     : embedder(emb),cfg(c),base_name(name),opaque_ptr(ptr),
       insertion_policy(policy),hare_limits_(limits) {
     const auto root=std::filesystem::path(name+".hare");
-    if (std::filesystem::exists(root) || std::filesystem::is_symlink(root)) {
-        // Persisted HARE identity, never an implicit new HIX.
+    const bool existing_hare=std::filesystem::exists(root) || std::filesystem::is_symlink(root);
+    if (existing_hare || cfg.selects_hare()) {
+        // Persisted HARE identity, or explicit M=0 creation. Never
+        // interpret an existing graph as HARE or fall back to HNSW.
 #if defined(SCHMATE_ENABLE_HARE_READER)
+        if (!existing_hare) {
+            if (searchOnly)
+                throw std::invalid_argument("Search-only HARE open requires an existing namespace");
+            create_hare_namespace(name,cfg,embedder,write_limits);
+        } else if (cfg.selects_hare() && !cfg.validate()) {
+            throw std::invalid_argument("Invalid M=0 HARE configuration");
+        }
         if (!std::filesystem::is_directory(std::filesystem::symlink_status(root)) ||
-            std::filesystem::exists(name+IndexFileExtensions::hnsw) ||
-            std::filesystem::is_symlink(name+IndexFileExtensions::hnsw) ||
-            std::filesystem::exists(name+IndexFileExtensions::hnsw+".deferred") ||
-            std::filesystem::exists(name+"_s1"+IndexFileExtensions::hnsw))
+            conflicting_hare_files(name,false))
             throw std::invalid_argument("Invalid or mixed HARE/HIX namespace: "+name);
         if (searchOnly) {
             hare_reader_=true;
@@ -94,7 +207,7 @@ ShardedIndex::ShardedIndex(SBertGGML& emb,HnswConfig& c,const string& name,
         }
         return;
 #else
-        throw std::logic_error("HARE reader was not enabled at build time");
+        throw std::logic_error("HARE backend was not enabled at build time");
 #endif
     }
     size_t found = discover_shards(base_name);

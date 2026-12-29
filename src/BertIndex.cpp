@@ -263,6 +263,8 @@ float BertIndex::score_from_dist(float dist) const {
 BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, void *ptr, InsertionPolicy policy) :
 	embedder(emb), cfg(c), name(n), insertion_policy(policy), searchOnly(s), opaque_ptr(ptr)
 {
+    if (cfg.selects_hare())
+        throw std::invalid_argument("M=0 requires managed HARE creation or an explicit HARE constructor");
     // Do not open a dedicated HARE namespace as a virgin HIX.
     const auto hare_root=std::filesystem::path(n+".hare");
     if (std::filesystem::exists(hare_root) || std::filesystem::is_symlink(hare_root))
@@ -405,6 +407,31 @@ void check_hare_codec_config(const HnswConfig& cfg,size_t dimension,hare::IndexS
         (cfg.hare.search==HareSearch::TwoStage && !cfg.hare.candidates))
         throw std::invalid_argument("invalid HARE reader candidate policy");
 }
+// Configuration-created namespaces retain the actual model name in
+// the existing binary config format. Legacy explicit roots have no such
+// sidecar; their source/model provenance remains caller-established.
+void check_hare_model_identity(const std::filesystem::path& root,
+    const HnswConfig& cfg,const SBertGGML& model,hare::IndexSpec spec) {
+    const auto path=root/"config.bin";
+    const auto status=std::filesystem::symlink_status(path);
+    if (status.type()==std::filesystem::file_type::not_found) {
+        if (cfg.selects_hare())
+            throw std::invalid_argument("Configured HARE namespace lacks its creation config; explicit legacy open required");
+        return;
+    }
+    if (!std::filesystem::is_regular_file(status))
+        throw std::invalid_argument("Invalid HARE creation config file");
+    std::ifstream input(path,std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot read HARE creation config");
+    HnswConfig saved;
+    saved.load(input);
+    if (input.peek()!=std::char_traits<char>::eof() || input.bad() ||
+        !saved.selects_hare() || saved.model_name!=model.model_name() ||
+        saved.hare.residual!=cfg.hare.residual ||
+        static_cast<unsigned>(saved.hare.residual)!=spec.residual_bits ||
+        saved.hare.seed!=spec.transform_seed)
+        throw std::invalid_argument("HARE creation config/model identity mismatch");
+}
 void check_hare_reader_config(const HnswConfig& cfg,size_t dimension,
                               const hare::SourceView& view) {
     check_hare_codec_config(cfg,dimension,view.pin().manifest().spec);
@@ -445,6 +472,8 @@ BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
     if (!hare_view_)
         throw std::invalid_argument("HARE reader requires a pinned source view");
     check_hare_reader_config(cfg,embedder.embedding_dim(),*hare_view_);
+    check_hare_model_identity(hare_view_->pin().root(),cfg,embedder,
+        hare_view_->pin().manifest().spec);
     if (cfg.default_search_mode!=SearchModes::Knn)
         throw std::invalid_argument("HARE reader currently supports kNN only");
     initialize_model_profile();
@@ -484,7 +513,9 @@ BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
         throw std::invalid_argument("HARE writer cannot share an existing HIX namespace");
     const auto root=std::filesystem::path(name+".hare");
     hare::ManifestStore store(root);
-    check_hare_codec_config(cfg,emb.embedding_dim(),store.read().spec);
+    const auto spec=store.read().spec;
+    check_hare_codec_config(cfg,emb.embedding_dim(),spec);
+    check_hare_model_identity(root,cfg,emb,spec);
     // Serialize queue creation and initial OBN admission with independent
     // source capture. Owner acquisition is nonblocking, so a competing
     // writer cannot deadlock with an existing owner waiting for this lock.

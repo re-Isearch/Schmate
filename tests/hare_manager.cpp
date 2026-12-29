@@ -77,6 +77,109 @@ void cache_growth() {
             cache.contains(3) && cache.contains(4),"LRU eviction charge");
 }
 
+void audit_config_creation() {
+    namespace fs=std::filesystem;
+    const TempDir tmp;
+    const auto name=(tmp.path/"configured").string();
+    MockEmbedder model;
+    HnswConfig cfg;
+    require(cfg.set("M",std::string("0")) && cfg.selects_hare(),"M=0 setter");
+    require(!cfg.set("M",std::string("0garbage")) &&
+            !cfg.set("M",std::string("-0")) && cfg.M==0,"ambiguous backend setter");
+    require(!cfg.validate(),"IP HARE config accepted");
+    cfg.set_metric(Metric::L2);
+    cfg.max_elements=0;
+    cfg.ef_construction=0;
+    cfg.ef_search=0;
+    cfg.hare.residual=HareResidual::R6;
+    cfg.hare.seed=42;
+    cfg.hare.candidates=8;
+    cfg.default_k=1;
+    cfg.model_name="/not/the/actual/model.gguf";
+    cfg.max_tokens_per_chunk=4;
+    require(cfg.validate(),"valid graphless configuration rejected");
+    auto invalid=cfg;
+    invalid.hare.candidates=0;
+    require(!invalid.validate(),"zero candidate budget accepted");
+    invalid=cfg; invalid.default_search_mode=SearchModes::Radius;
+    require(!invalid.validate(),"unsupported search mode accepted");
+    invalid=cfg; invalid.normalize_embeddings=true;
+    require(!invalid.validate(),"normalization accepted");
+    invalid=cfg; invalid.M=1;
+    require(!invalid.validate(),"HNSW zero capacity accepted");
+    HareReadLimits read_limits;
+    read_limits.pageable=true;
+    {
+        BertIndexManager reader(model,cfg,1,true);
+        require(!reader.get(name),"search-only get created namespace");
+        reject([&]{ (void)reader.getOrCreate(name); });
+        require(!fs::exists(name+".hare") && !fs::exists(name+".obn"),"read-only create");
+    }
+    {
+        BertIndexManager writer(model,cfg,1,false);
+        writer.set_hare_write_limits({2*width,2*bound_metadata_bytes});
+        writer.append(name,"right first",101);
+        writer.append(name,"left second",102);
+        require(writer.getOrCreate(name).is_hare_writer() &&
+                writer.shard_count(name)==1 &&
+                fs::file_size(name+".obn")==16+2*sizeof(OffsetEntry),
+                "configured HARE allocation");
+        writer.flush(name);
+    }
+    require(!fs::exists(name+".hix") && fs::exists(name+".hare/active.hman"),
+            "wrong backend created");
+    HnswConfig saved;
+    require(saved.load_from_file(name+".hare/config.bin") &&
+            saved.selects_hare() && saved.model_name==model.model_name() &&
+            saved.hare.residual==HareResidual::R6 && saved.hare.seed==42,
+            "actual model identity not persisted");
+    require(ManifestStore(name+".hare").read().entries[0].rows==2,"configured batch");
+    {
+        BertIndexManager reader(model,saved,1,true);
+        reader.set_hare_read_limits(read_limits);
+        require(reader.knn(name,"right",1).front().sentence_id==101,"configured reopen");
+    }
+    // Same-dimensional different models must fail before source writes.
+    MockEmbedder wrong; wrong.name="different-model";
+    reject([&]{ ShardedIndex bad(wrong,saved,name,true,nullptr,
+                                InsertionPolicy::Immediate,read_limits); });
+    reject([&]{ ShardedIndex bad(wrong,saved,name,false); });
+    auto positive=saved; positive.M=16;
+    {
+        ShardedIndex reopened(model,positive,name,true,nullptr,
+                              InsertionPolicy::Immediate,read_limits);
+        require(reopened.is_hare_reader(),"persisted HARE identity lost");
+    }
+    reject([&]{ ShardedIndex bad(wrong,positive,name,false); });
+
+    const auto untouched=[&](const std::string& base) {
+        require(!fs::exists(base+".hare") && !fs::exists(base+".obn") &&
+                !fs::exists(base+".txt"),"invalid creation wrote source files");
+    };
+    const auto bad=(tmp.path/"bad-dimension").string();
+    MockEmbedder nonpower; nonpower.n_embd=384;
+    reject([&]{ ShardedIndex wrong_dim(nonpower,cfg,bad,false); });
+    untouched(bad);
+    const auto too_small=(tmp.path/"small-batch").string();
+    reject([&]{ ShardedIndex small(model,cfg,too_small,false,nullptr,
+            InsertionPolicy::Immediate,read_limits,{0,0}); });
+    untouched(too_small);
+    const auto bad_id=(tmp.path/"bad-id").string();
+    MockEmbedder long_id; long_id.name.assign(HFModelMap::MAX_MODEL_ID_LENGTH,'X');
+    reject([&]{ ShardedIndex bad_model(long_id,cfg,bad_id,false); });
+    untouched(bad_id);
+
+    // Reject even incomplete graph namespaces and gapped shard files.
+    for (const std::string ext : {".hix",".hix.deferred","_s7.hix","_s3.obn"}) {
+        const auto base=(tmp.path/"collision").string();
+        { std::ofstream out(base+ext); out<<"existing"; }
+        reject([&]{ ShardedIndex collision(model,cfg,base,false); });
+        untouched(base);
+        require(fs::file_size(base+ext)==8,"HIX collision modified old data");
+        fs::remove(base+ext);
+    }
+}
+
 void audit_writer() {
     const TempDir tmp;
     const auto a=(tmp.path/"field-a").string();
@@ -323,7 +426,8 @@ int main() {
     try {
         audit();
         audit_writer();
-        std::cout << "HARE manager: read dispatch, deletion retries, deferred writer rotation, LRU field eviction, recovery and recycling passed\n";
+        audit_config_creation();
+        std::cout << "HARE manager: configured creation, model identity, read/write dispatch, deletion retries, LRU rotation and recycling passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "HARE manager: " << e.what() << '\n';

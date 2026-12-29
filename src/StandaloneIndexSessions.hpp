@@ -33,6 +33,30 @@ read_index_metadata(const std::string& index_name) {
     return meta;
 }
 
+// Configuration-created HARE namespaces have the same model identifier
+// convention as HIX. Reuse the existing binary config reader and resolver;
+// the core writer/reader additionally checks the manifest codec.
+inline std::optional<hnswlib::HnswConfig>
+read_hare_creation_config(const std::string& index_name) {
+    namespace fs=std::filesystem;
+    const auto root=fs::path(index_name+".hare");
+    if (fs::symlink_status(root).type()==fs::file_type::not_found)
+        return std::nullopt;
+    if (!fs::is_directory(fs::symlink_status(root)))
+        throw std::invalid_argument("Invalid HARE namespace: "+index_name);
+    const auto path=root/"config.bin";
+    if (!fs::is_regular_file(fs::symlink_status(path)))
+        throw std::invalid_argument("HARE namespace lacks a valid creation config: "+index_name);
+    std::ifstream input(path,std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot read HARE creation config");
+    hnswlib::HnswConfig saved;
+    saved.load(input);
+    if (input.peek()!=std::char_traits<char>::eof() || input.bad() ||
+        !saved.selects_hare())
+        throw std::invalid_argument("Invalid HARE creation config: "+index_name);
+    return saved;
+}
+
 // Existing HIX metadata is authoritative for vector representation. New
 // standalone indexes retain the previous sbert_search convention: if the GGUF
 // has non-FP32 weights, initially select the corresponding PASS vector storage.
@@ -43,7 +67,7 @@ inline hnswlib::HnswConfig config_for_index(
     const std::optional<hnswlib::UnifiedIndexMeta>& saved,
     const std::string& model_file = {}) {
     if (!saved) {
-        if (!model_file.empty()) {
+        if (!defaults.selects_hare() && !model_file.empty()) {
             const auto [storage, _] = get_model_quant(model_file);
             if (storage != hnswlib::StorageType::FLOAT32) {
                 defaults.set_storage_type(storage);
@@ -196,6 +220,23 @@ struct IndexSession {
     std::shared_ptr<SBertGGML> embedder;
     hnswlib::HnswConfig config;
     std::unique_ptr<BertIndexManager> manager;
+    std::unique_ptr<BertIndexManager> hare_reader;
+
+    // The standalone REPL can append and then search in one session.
+    // Keep the existing writer/allocator alive; publish its current batch
+    // and use a separate read-only manager with retained numerical pins.
+    BertIndexManager* search_manager() {
+        if (!config.selects_hare()) return manager.get();
+        manager->flush(index_name);
+        if (!hare_reader) {
+#if USE_LRUCACHE
+            hare_reader=std::make_unique<BertIndexManager>(*embedder,config,1,true);
+#else
+            hare_reader=std::make_unique<BertIndexManager>(*embedder,config,true);
+#endif
+        }
+        return hare_reader.get();
+    }
 
     IndexSession(std::string name, std::string path,
                  std::shared_ptr<SBertGGML> model, hnswlib::HnswConfig cfg)
@@ -274,10 +315,14 @@ public:
         }
 
         const auto saved = read_index_metadata(name);
-        const auto id = saved ? saved->identifier() : default_model_;
+        const auto saved_hare=read_hare_creation_config(name);
+        if (saved && saved_hare)
+            throw std::invalid_argument("Mixed HIX/HARE namespace: "+name);
+        const std::string id=saved_hare?saved_hare->model_name:
+            saved?saved->identifier():default_model_;
         if (id.empty())
             throw std::runtime_error(
-                "HIX has no model identifier; text search cannot select an embedder: " + name);
+                "Index has no model identifier; text search cannot select an embedder: " + name);
 
         auto located = chosen_path
             ? std::pair{*chosen_path, GGML_TYPE::GGUF}
@@ -294,17 +339,18 @@ public:
         // dimension, and the HIX representation guards below; it does not have
         // to use the same encoding for weights as for stored index vectors.
         auto model = model_cache_.get(path);
+        const auto check_identity=[&](const SBertGGML& candidate) {
+            if ((saved || saved_hare) && candidate.model_name()!=id)
+                throw std::runtime_error("GGUF model identity differs from persisted index: "+name);
+        };
         if (!model) {
             model = std::make_shared<SBertGGML>(path);
             // Do not cache a different model merely because a mapping matched.
-            if (saved && model->model_name() != saved->identifier())
-                throw std::runtime_error(
-                    "GGUF model identity differs from HIX identifier for " + name);
+            check_identity(*model);
             model_cache_.put(path, model);
         }
+        check_identity(*model);
         if (saved) {
-            if (model->model_name() != saved->identifier())
-                throw std::runtime_error("Cached model identity differs from HIX: " + name);
             if (model->embedding_dim() != saved->dim_)
                 throw std::runtime_error(
                     "GGUF dimension differs from HIX for '" + name +
@@ -314,7 +360,7 @@ public:
 
         // Restore the original standalone creation policy for virgin indexes,
         // but never reinterpret or migrate an already persisted HIX.
-        auto config = config_for_index(defaults_, saved, path);
+        auto config = saved_hare ? *saved_hare : config_for_index(defaults_, saved, path);
         config.model_name = std::string(model->model_name());
         auto session = std::make_shared<IndexSession>(name, path, model, std::move(config));
         // Track the successfully opened session, and only then cache it.
@@ -373,7 +419,10 @@ inline bool changes_index_identity(const hnswlib::HnswConfig& previous,
            previous.max_elements != next.max_elements ||
            previous.M != next.M ||
            previous.ef_construction != next.ef_construction ||
-           previous.insertion_policy != next.insertion_policy;
+           previous.insertion_policy != next.insertion_policy ||
+           (previous.selects_hare() &&
+            (previous.hare.residual!=next.hare.residual ||
+             previous.hare.seed!=next.hare.seed));
 }
 
 } // namespace schmate_cli

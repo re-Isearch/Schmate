@@ -131,3 +131,7 @@ static-library CTests:
 
 Because `sbert_search` links **sbert_shared**, build the `sbert_search`
 target explicitly after changing standalone or shared-library source.
+
+## Experimental HARE namespaces
+
+With the HARE build option enabled, a new managed index configured with M=0 and L2 kNN is HARE. A configuration-created name.hare directory stores its actual embedder identifier in config.bin (the existing configuration format), together with its initial HARE preferences. On standalone reopen, the session uses that identifier in the same locate_model/find_model/ModelMap resolver used for HIX. The compiled models.bin mapping still chooses a local model filename; no HARE-specific map. HARE residual depth is not a GGUF weight quantization hint, so ambiguous variants require the existing mapping or explicit model selection. The loaded model name must match the persisted identifier and its dimension must match the manifest. This is not a byte-level model fingerprint. For search, kNN and showfull, the standalone writer flushes the pending batch and a separate search-only manager reuses admitted numerical mappings. Legacy explicit HARE roots without creation config need an explicit manager with caller-established provenance. No automatic migration of HIX or old source files.

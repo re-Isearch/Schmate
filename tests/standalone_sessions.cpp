@@ -211,10 +211,47 @@ int main() {
     require(rejected && !fs::exists("bad.obn") && !fs::exists("bad.txt"),
             "bad HIX was treated as a virgin index");
 
+    // HARE creation config carries the same identifier, not the weight
+    // path, and its codec is independent of GGUF weight quantization.
+    auto hare=defaults;
+    hare.M=0;
+    hare.set_metric(Metric::L2);
+    hare.max_elements=0;
+    hare.ef_search=0;
+    hare.model_name="bge-large-en-v1.5";
+    hare.hare.residual=HareResidual::R6;
+    hare.hare.seed=42;
+    require(hare.validate(),"valid graphless config rejected");
+    fs::create_directory("configured.hare");
+    require(hare.save_to_file("configured.hare/config.bin"),"HARE config save");
+    const auto hare_saved=schmate_cli::read_hare_creation_config("configured");
+    require(hare_saved && hare_saved->selects_hare() &&
+            hare_saved->model_name==read->identifier() &&
+            hare_saved->hare.residual==HareResidual::R6 &&
+            hare_saved->hare.seed==42,"HARE model/codec config round trip");
+    require(!schmate_cli::read_hare_creation_config("virgin"),"missing HARE config exists");
+    auto hare_runtime=*hare_saved;
+    hare_runtime.hare.candidates+=10;
+    require(!schmate_cli::changes_index_identity(*hare_saved,hare_runtime),
+            "candidate tuning changes identity");
+    hare_runtime.hare.seed++;
+    require(schmate_cli::changes_index_identity(*hare_saved,hare_runtime),
+            "HARE transform seed change not rejected");
+    fs::create_directory("incomplete.hare");
+    rejected=false;
+    try { (void)schmate_cli::read_hare_creation_config("incomplete"); }
+    catch (const std::exception&) { rejected=true; }
+    require(rejected,"incomplete HARE identity treated as virgin");
+
     // HIX storage INT8 and BGE model name resolve the Q8_0 GGUF variant,
     // not the Q4_K_M variant. Metadata, not filenames, drives this choice.
     write_test_gguf("bge-large-en-v1.5-q4_k_m.gguf", 15); // GGUF Q4_K_M
-    const auto unique = schmate_cli::locate_model("bge-large-en-v1.5", ".");
+    const auto hare_virgin=schmate_cli::config_for_index(
+        hare,std::nullopt,"bge-large-en-v1.5-q4_k_m.gguf");
+    require(hare_virgin.selects_hare() &&
+            hare_virgin.storage_type()==StorageType::FLOAT32,
+            "GGUF weight quantization selected HARE vector storage");
+    const auto unique = schmate_cli::locate_model(hare_saved->model_name, ".");
     require(unique.second == GGML_TYPE::GGUF &&
             fs::path(unique.first).filename() == "bge-large-en-v1.5-q4_k_m.gguf",
             "unique model filename variant was not resolved");

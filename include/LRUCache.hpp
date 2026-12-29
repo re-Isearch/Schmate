@@ -359,6 +359,9 @@ inline size_t est_bytes_per_vector(const hnswlib::HnswConfig &cfg, size_t dim)
 
 inline size_t determine_optimal_hnsw_cache_size(const hnswlib::HnswConfig &cfg, size_t dim = 384)
 {
+  // HARE has no reserved graph capacity. Use the existing deferred
+  // field-cache default instead of estimating max_elements * row bytes.
+  if (cfg.selects_hare()) return cfg.cache_size ? cfg.cache_size : 64;
   const size_t size = est_bytes_per_vector(cfg, dim);
   const size_t size_for_index = size*cfg.max_elements;
 

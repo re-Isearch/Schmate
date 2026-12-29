@@ -14,7 +14,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(USE_THREADPOOL "Use cached thread pool for parallel_search" OFF)
 option(SCHMATE_BUILD_ENERGY_TESTS "Build focused vector and search regression tests" OFF)
 option(SCHMATE_HARE_OMP_SIMD "Enable isolated HARE OpenMP SIMD research experiment" OFF)
-option(SCHMATE_ENABLE_HARE_READER "Enable explicit experimental read-only BertIndex HARE route" OFF)
+option(SCHMATE_ENABLE_HARE_READER "Enable experimental HARE backend (read and write)" OFF)
 
 
 # ====================================================================

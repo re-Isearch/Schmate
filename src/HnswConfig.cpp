@@ -4,6 +4,7 @@
 #include "Logger.hpp"
 #include <thread>
 #include <limits>
+#include <cmath>
 
 
 #ifndef WINDOWS
@@ -249,35 +250,63 @@ StorageType string_to_storage_type(const std::string& s)
     // Validation
     bool HnswConfig::validate() const {
         try {
-            // Research preferences are independent of the active HIX codec.
-            validate_hare_config(hare);
+            if (selects_hare()) {
+                // Runtime HARE uses fixed QU8/T16 precise scoring. The
+                // research layout/kernel/table precision are not selectors,
+                // but invalid serialized enum values must still be rejected.
+                (void)hare_lut_width(hare.kernel);
+                (void)hare_transpose(hare.layout);
+                if (hare.precision!=HarePrecision::FP32 && hare.precision!=HarePrecision::FP64)
+                    throw std::invalid_argument("invalid HARE table precision");
+                auto runtime=hare;
+                runtime.layout=runtime.search==HareSearch::Exhaustive
+                    ?HareLayout::Interleaved:HareLayout::Split;
+                runtime.kernel=runtime.search==HareSearch::Exhaustive
+                    ?HareKernel::Scalar:HareKernel::LUT8_U4;
+                runtime.precision=HarePrecision::FP64;
+                validate_hare_config(runtime,0,0,default_k);
+            } else {
+                // Research preferences remain independent of HIX codecs.
+                validate_hare_config(hare);
+            }
         } catch (const std::invalid_argument& e) {
             LOG_ERROR_S() << "Invalid HARE preferences: " << e.what();
             return false;
         }
-        if (max_elements == 0) {
-            LOG_ERROR_S() << "max_elements must be > 0";
-            return false;
-        }
-        if (M == 0 || M > 128) {
-            LOG_ERROR_S() << "M must be in range [1, 128]";
-            return false;
-        }
-        if (ef_construction < M * 2) {
-            LOG_WARN_S() << "ef_construction should be >= 2*M for good quality";
-        }
-        if (ef_search == 0) {
-            LOG_ERROR_S() << "ef_search must be > 0";
-            return false;
-        }
-	if (ef_search > 900) {
-	    if (ef_search < 1500)
-	      LOG_WARN_S() << "ef_search " << ef_search << " is at least 10x slower than 300-800";
-	    else 
-	      LOG_ERROR_S() << "ef_search " << ef_search << " seems wrong!";
-	    auto val = std::clamp(20 * std::sqrt(default_k), 50.0, 400.0);
-	    LOG_INFO_S() << "A value of " << val << " might be a better choice";
-	    if (ef_search > 1500) return false;
+        if (selects_hare()) {
+            if (metric()!=Metric::L2 || enable_rescoring() || normalize_embeddings ||
+                matryoshka_dim || default_search_mode!=SearchModes::Knn) {
+                LOG_ERROR_S() << "M=0 selects HARE: requires L2 kNN without extra normalization, Matryoshka or original-vector rescoring";
+                return false;
+            }
+            if (!std::isfinite(overlap_percent) || !std::isfinite(deletion_threshold_pc))
+                return false;
+            // No HNSW capacity or ef constraints for this graphless backend.
+        } else {
+            if (max_elements == 0) {
+                LOG_ERROR_S() << "max_elements must be > 0";
+                return false;
+            }
+            if (M > 128) {
+                LOG_ERROR_S() << "M must be in range [1, 128]";
+                return false;
+            }
+            if (ef_construction < M * 2) {
+                LOG_WARN_S() << "ef_construction should be >= 2*M for good quality";
+            }
+            if (ef_search == 0) {
+                LOG_ERROR_S() << "ef_search must be > 0";
+                return false;
+            }
+    	if (ef_search > 900) {
+    	    if (ef_search < 1500)
+    	      LOG_WARN_S() << "ef_search " << ef_search << " is at least 10x slower than 300-800";
+    	    else 
+    	      LOG_ERROR_S() << "ef_search " << ef_search << " seems wrong!";
+    	    auto val = std::clamp(20 * std::sqrt(default_k), 50.0, 400.0);
+    	    LOG_INFO_S() << "A value of " << val << " might be a better choice";
+    	    if (ef_search > 1500) return false;
+            }
         }
         if (overlap_percent < 0.0f || overlap_percent >= 1.0f) {
             LOG_ERROR_S() << "overlap_percent must be in [0, 1)";
@@ -292,7 +321,7 @@ StorageType string_to_storage_type(const std::string& s)
             LOG_ERROR_S() << "max_tokens_per_chunk must be > 0";
             return false;
         }
-        if (specification.mode_ == OptBinMode::RABITQ_CENTROID) {
+        if (!selects_hare() && specification.mode_ == OptBinMode::RABITQ_CENTROID) {
             if (rabitq_centroid_k == 0 || rabitq_centroid_k > 1024 ||
                 rabitq_training_sample == 0 ||
                 rabitq_training_sample > 1048576 ||
@@ -619,7 +648,7 @@ StorageType string_to_storage_type(const std::string& s)
 
     // Print configuration
     void HnswConfig::print(std::ostream& os) const {
-        os << "=== HNSW Configuration ===\n";
+        os << (selects_hare() ? "=== HARE Configuration (M=0) ===\n" : "=== HNSW Configuration ===\n");
         os << "Default search mode: " << search_mode_to_string(default_search_mode) << "\n";
         os << "\nIndex parameters:\n";
         os << "  max_elements: " << max_elements << "\n";
@@ -674,7 +703,9 @@ StorageType string_to_storage_type(const std::string& s)
         os << "  auto_tune_ef: " << (auto_tune_ef ? "yes" : "no") << "\n";
         os << "  auto_tune_eps: " << (auto_tune_eps ? "yes" : "no") << "\n"; 
         
-        os << "\nHARE research preferences (not an active HIX codec):\n";
+        os << (selects_hare()
+            ? "\nHARE runtime settings (residual/search/candidates/seed; fixed QU8/T16 precise backend):\n"
+            : "\nHARE research preferences (not an active HIX codec):\n");
         for (const auto& key : get_all_keys())
             if (key.rfind("hare_",0)==0) os << "  " << key << ": " << get(key) << "\n";
         os << "\nDebug: " << (debug ? "enabled" : "disabled") << "\n";
@@ -767,7 +798,16 @@ StorageType string_to_storage_type(const std::string& s)
             if (key == "rabitq_centroid_k") { rabitq_centroid_k = std::stoull(value); return true; }
             if (key == "rabitq_training_sample") { rabitq_training_sample = std::stoull(value); return true; }
             if (key == "max_elements") { max_elements = std::stoull(value); return true; }
-            if (key == "M") { M = std::stoull(value); return true; }
+            if (key == "M") {
+                // Zero now selects a backend; never accept a sign or
+                // trailing junk that stoull could silently parse as zero.
+                if (value.empty() || value.find_first_not_of("0123456789")!=std::string::npos)
+                    return false;
+                const auto n=std::stoull(value);
+                if (n>std::numeric_limits<size_t>::max()) return false;
+                M=static_cast<size_t>(n);
+                return true;
+            }
             if (key == "ef_construction") { ef_construction = std::stoull(value); return true; }
             if (key == "ef_search") { ef_search = std::stoull(value); return true; }
             if (key == "bert_n_threads") { bert_n_threads = std::stoull(value); return true; }
