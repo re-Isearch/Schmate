@@ -19,6 +19,8 @@
 namespace hnswlib::hare {
 namespace {
 constexpr size_t header_size=64, metadata_size=bound_metadata_bytes, checksum_size=8;
+// Bounded record-aligned I/O for read-only pending-prefix inspections.
+constexpr size_t pending_read_block_bytes=64*1024;
 constexpr std::array<uint8_t,8> magic={'H','A','R','E','Q','U','E','2'};
 static_assert(sizeof(size_t)<=sizeof(uint64_t));
 
@@ -187,11 +189,8 @@ size_t check_queue_header(int fd,std::span<const uint8_t> expected,
         throw std::invalid_argument("HARE queue header, codec or batch binding mismatch");
     return static_cast<size_t>(payload/record_width);
 }
-void read_checked_record(int fd,size_t ordinal,std::span<uint8_t> record,
-                         std::span<const uint8_t> header,const EncodedBatchBuilder& encoder) {
-    const auto offset=static_cast<off_t>(header_size)+
-                      static_cast<off_t>(ordinal)*static_cast<off_t>(record.size());
-    read_exact(fd,offset,record);
+void validate_checked_record(size_t ordinal,std::span<const uint8_t> record,
+                             std::span<const uint8_t> header,const EncodedBatchBuilder& encoder) {
     const auto expected=record_hash(record.first(record.size()-checksum_size),
                                     get(header.data()+56,8),ordinal);
     if (get(record.data()+record.size()-checksum_size,8)!=expected)
@@ -200,6 +199,13 @@ void read_checked_record(int fd,size_t ordinal,std::span<uint8_t> record,
     encoder.validate_record(record.first(code_width));
     if (get(record.data()+code_width+36,8)>std::numeric_limits<size_t>::max())
         throw std::invalid_argument("HARE queued label exceeds host range");
+}
+void read_checked_record(int fd,size_t ordinal,std::span<uint8_t> record,
+                         std::span<const uint8_t> header,const EncodedBatchBuilder& encoder) {
+    const auto offset=static_cast<off_t>(header_size)+
+                      static_cast<off_t>(ordinal)*static_cast<off_t>(record.size());
+    read_exact(fd,offset,record);
+    validate_checked_record(ordinal,record,header,encoder);
 }
 Fd create_queue(const std::filesystem::path& root,const std::filesystem::path& path,
                 std::span<const uint8_t> header) {
@@ -447,11 +453,27 @@ void DurableAppend::PendingPrefix::visit(
     const std::function<void(size_t,const OffsetEntry&)>& visit) const {
     if (!visit) throw std::invalid_argument("missing HARE pending visitor");
     const auto& d=*impl_;
-    std::vector<uint8_t> record(d.width);
-    for (size_t i=0;i<d.rows;++i) {
-        read_checked_record(d.fd.get(),i,record,d.header,d.encoder);
-        visit(static_cast<size_t>(get(record.data()+d.code_width+36,8)),
-              decode_offset(record.data()+d.code_width));
+    if (!d.rows) return;
+    // Read only complete records within the captured row count, using
+    // bounded scratch (at most 64 KiB, or one record if wider). Every
+    // record still receives its original absolute-ordinal checksum,
+    // native-code validation and host label range check before visiting.
+    const size_t block_rows=std::min(d.rows,
+        std::max(size_t{1},pending_read_block_bytes/d.width));
+    std::vector<uint8_t> block(block_rows*d.width);
+    for (size_t first=0;first<d.rows;) {
+        const size_t count=std::min(block_rows,d.rows-first);
+        auto bytes=std::span<uint8_t>(block).first(count*d.width);
+        const auto offset=static_cast<off_t>(header_size)+
+                          static_cast<off_t>(first)*static_cast<off_t>(d.width);
+        read_exact(d.fd.get(),offset,bytes);
+        for (size_t i=0;i<count;++i) {
+            const auto record=bytes.subspan(i*d.width,d.width);
+            validate_checked_record(first+i,record,d.header,d.encoder);
+            visit(static_cast<size_t>(get(record.data()+d.code_width+36,8)),
+                  decode_offset(record.data()+d.code_width));
+        }
+        first+=count;
     }
 }
 

@@ -236,6 +236,85 @@ void pending_prefix_audit() {
     check(*full,3,0);
 }
 
+void pending_block_audit() {
+    using Lock=hnswlib::hare::detail::SourceStateLock;
+    constexpr size_t record=width+bound_metadata_bytes+8;
+    constexpr size_t block_rows=64*1024/record;
+    // More than two full blocks and a partial final block. Distinct
+    // labels and coordinates expose an incorrect block-local ordinal.
+    constexpr size_t n=2*block_rows+3;
+    const TempDir tmp;
+    ManifestStore store(tmp.path);
+    store.initialize(spec);
+    const auto rows=make_rows(n+1);
+    const auto input=std::span<const float>(rows);
+    const std::string name="seg-dq-blocks";
+    const auto path=queue_path(tmp.path,name);
+    std::unique_ptr<DurableAppend> queue;
+    std::unique_ptr<const DurableAppend::PendingPrefix> prefix;
+    {
+        const Lock lock(tmp.path,Lock::Mode::Exclusive);
+        queue=std::make_unique<DurableAppend>(tmp.path,(n+1)*width,
+            (n+1)*bound_metadata_bytes,name);
+        append_rows(*queue,input.first(n*spec.dimension));
+    }
+    {
+        const Lock lock(tmp.path,Lock::Mode::SharedTry);
+        prefix=DurableAppend::pin_pending_prefix(tmp.path,spec,(n+1)*width,
+                                                 (n+1)*bound_metadata_bytes);
+        require(prefix && prefix->size()==n,"multi-block captured row count");
+    }
+    // A later row lies beyond the captured final partial block.
+    {
+        const Lock lock(tmp.path,Lock::Mode::Exclusive);
+        append_rows(*queue,input.last(spec.dimension),n);
+    }
+    const auto check=[&](const DurableAppend::PendingPrefix& p,size_t count) {
+        size_t seen=0;
+        p.visit([&](size_t label,const OffsetEntry& e) {
+            require(seen<count && label==1000+seen*3 && same(e,entry(seen)),
+                    "multi-block pending record order or association");
+            ++seen;
+        });
+        require(seen==count,"multi-block pending visit length");
+    };
+    check(*prefix,n);
+    require(bool(queue->flush()),"multi-block fixture publication");
+    require(!std::filesystem::exists(path),"multi-block pending inode not unlinked");
+    check(*prefix,n);
+    queue.reset();
+    prefix.reset();
+
+    // Independent corrupt-file fixture. Check failures both after a
+    // full block and at the final partial block. All earlier valid
+    // callbacks are provisional; the corrupted record is never visited.
+    const TempDir bad_dir;
+    ManifestStore bad_store(bad_dir.path);
+    bad_store.initialize(spec);
+    const auto bad_path=queue_path(bad_dir.path,name);
+    {
+        const Lock lock(bad_dir.path,Lock::Mode::Exclusive);
+        DurableAppend q(bad_dir.path,n*width,n*bound_metadata_bytes,name);
+        append_rows(q,input.first(n*spec.dimension));
+    }
+    const auto good=read_file(bad_path);
+    for (size_t ordinal : {block_rows,n-1}) {
+        auto bad=good;
+        bad[64+ordinal*record+width]^=1; // corrupt metadata, keep framing
+        write_file(bad_path,bad);
+        std::unique_ptr<const DurableAppend::PendingPrefix> damaged;
+        {
+            const Lock lock(bad_dir.path,Lock::Mode::SharedTry);
+            damaged=DurableAppend::pin_pending_prefix(bad_dir.path,spec,n*width,
+                                                      n*bound_metadata_bytes);
+        }
+        require(damaged && damaged->size()==n,"multi-block corruption fixture");
+        size_t seen=0;
+        reject([&]{ damaged->visit([&](size_t,const OffsetEntry&){++seen;}); });
+        require(seen==ordinal,"corrupt multi-block row reached visitor");
+    }
+}
+
 void restart_audit() {
     const TempDir tmp;
     ManifestStore store(tmp.path);
@@ -448,6 +527,7 @@ int main() {
     try {
         prepared_audit();
         pending_prefix_audit();
+        pending_block_audit();
         restart_audit();
         interrupted_publication(false);
         interrupted_publication(true);
