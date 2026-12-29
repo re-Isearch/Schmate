@@ -182,3 +182,14 @@ per-source queue and OBN costs. The new concurrent-smoke CTest uses a
 small deterministic fixture and checks correctness/exit status, not
 a contention count or latency threshold. Native execution and
 concurrent measurements pending.
+
+### Append-only control and source-lock experiment
+
+At 804786f, native 42/42 and final concurrent source checks passed. The same 20 x 100-row publication workload with seven initial segments, 25 ms pauses and final consolidation gave:
+
+| Workload | Busy attempts / total | Exhausted requests / total | Full captures | Successful attempt mean ms | Successful attempt p95 ms | Consolidate ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Recycle 50 per batch | 228/672 | 11/435 | 57 | 2.442842 | 6.640209 | 344.297750 |
+| Append only | 336/776 | 24/444 | 51 | 2.360923 | 6.596875 | 343.337875 |
+
+Recycling is not necessary to reproduce contention. This is a single run of each workload (different net growth; scheduling variability), not proof of the relative cost of each internal operation. The next change moves dense OBN-based visibility construction out of the reader's shared source lock while preserving capture-point semantics and full pending validation. Compare both workloads again with identical arguments, especially busy/exhausted counts, attempt and request tails, and mutation duration. Do not compare successful-only latency without reporting failures. Native measurements pending.

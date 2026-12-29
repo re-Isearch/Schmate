@@ -68,6 +68,19 @@ void audit() {
         require(offsets.try_get(1,copy) && !copy.is_valid(),"zeroed slot");
         offsets.set(1,c);
         require(same(offsets.get(1),c),"recycled slot overwrite");
+        require(offsets.snapshot_prefix(0).empty(),"empty snapshot prefix");
+        offsets.set(1,{});
+        const auto saved=offsets.snapshot_prefix(3);
+        require(saved.size()==3 && same(saved[0],a) && !saved[1].is_valid() &&
+                same(saved[2],c),"snapshot prefix lost zero or occupied slots");
+        const auto current_capacity=OffsetFile::current_capacity(std::filesystem::file_size(path));
+        require(offsets.snapshot_prefix(std::numeric_limits<size_t>::max()).size()==current_capacity,
+                "snapshot prefix not capped by mapping capacity");
+        offsets.set(1,b);
+        offsets.resize(current_capacity+1);
+        require(!saved[1].is_valid() && same(saved[2],c),
+                "owned snapshot changed after overwrite/remap");
+        offsets.set(1,c);
 
         // A writer repeatedly changes one slot and forces further mapping
         // growth; copied readers must never see a torn OffsetEntry or
@@ -83,6 +96,10 @@ void audit() {
                     OffsetEntry read{};
                     require(offsets.try_get(0,read) && (same(read,a)||same(read,b)),
                             "copied read observed torn slot");
+                    const auto prefix=offsets.snapshot_prefix(3);
+                    require(prefix.size()==3 && (same(prefix[0],a)||same(prefix[0],b)) &&
+                            same(prefix[1],c) && same(prefix[2],c),
+                            "bulk snapshot observed torn slots");
                     const auto matches=offsets.find_by_sid(303);
                     for (const auto& match : matches)
                         require(same(match.second,c),"SID scan observed torn slot");
@@ -114,6 +131,9 @@ void audit() {
         OffsetFile reopened(path,0,true);
         require(same(reopened.get(0),a) && !reopened.get(1).is_valid() &&
                 same(reopened.get(9999),c),"OBN reopen after recycle and growth");
+        const auto prefix=reopened.snapshot_prefix(3);
+        require(prefix.size()==3 && same(prefix[0],a) && !prefix[1].is_valid() &&
+                same(prefix[2],c),"read-only prefix capture");
         reject([&]{ reopened.set(0,b); });
         reject([&]{ reopened.resize(20000); });
     }

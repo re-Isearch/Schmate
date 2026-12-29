@@ -65,14 +65,17 @@ friend class ShardedIndex;
     void validate_hare_pending();
     // Cache reuse is private to the managed reader's fixed all-true
     // source predicate and unchanged admission limits. Public captures
-    // always evaluate their supplied predicate afresh.
+    // always evaluate their supplied predicate afresh under the source
+    // lock. A managed dense-label capture may copy a bounded OBN prefix
+    // and finish mask construction after releasing that lock.
     static std::shared_ptr<const hnswlib::hare::SourceView> capture_hare_view_impl(
         const std::string& name,
         std::shared_ptr<const hnswlib::hare::PinnedGeneration> pin,
         size_t max_staged_bytes,size_t max_metadata_bytes,
         const std::function<bool(size_t,const OffsetEntry&)>& visible,
         const std::shared_ptr<const hnswlib::hare::SourceView>& previous,
-        std::optional<uint64_t>& revision);
+        std::optional<uint64_t>& revision,
+        std::optional<size_t> copy_prefix);
     size_t append_hare_chunk(const Chunk& chunk,const std::vector<float>& embedding,
                             int64_t sid,uint32_t span);
 

@@ -253,6 +253,28 @@ void ShardedIndex::refresh_hare_reader_locked(bool force) {
                 store.refresh(*next,limits.max_payload_bytes,limits.max_metadata_bytes)));
         }
     }
+    // Determine the admitted label high-water mark outside source SH.
+    // Normally retained OBN slots are dense and high <= physical rows.
+    // An explicitly constructed sparse label namespace may not satisfy
+    // that bound; retain its per-slot checked capture instead of copying
+    // an arbitrarily large prefix of a sparse file.
+    size_t high=shards.empty()?0:shards.front()->next_label;
+    if (next!=hare_pin_) {
+        for (const auto* segment : next->segments()) {
+            for (size_t label : segment->labels()) {
+                if (label==std::numeric_limits<size_t>::max())
+                    throw std::length_error("HARE label exceeds label_count range");
+                high=std::max(high,label+1);
+            }
+        }
+    }
+    size_t physical_rows=0;
+    for (const auto& entry : next->manifest().entries) {
+        if (entry.rows>std::numeric_limits<size_t>::max()-physical_rows)
+            throw std::length_error("HARE physical row count overflow");
+        physical_rows+=entry.rows;
+    }
+    const auto copy_prefix=high<=physical_rows?std::optional<size_t>(high):std::nullopt;
     // An unchanged manifest alone is not enough: deletions and pending
     // recycled slots can change OBN visibility without a publication.
     const auto old_view=shards.empty()
@@ -261,7 +283,7 @@ void ShardedIndex::refresh_hare_reader_locked(bool force) {
     auto view=BertIndex::capture_hare_view_impl(base_name,next,
         limits.max_pending_code_bytes,limits.max_pending_metadata_bytes,
         [](size_t,const OffsetEntry&){return true;},
-        (!force && limits.cache_source_visibility)?old_view:nullptr,revision);
+        (!force && limits.cache_source_visibility)?old_view:nullptr,revision,copy_prefix);
     if (view==old_view) return; // identical pin and revision
     if (shards.empty()) {
         auto reader=std::make_unique<BertIndex>(
@@ -269,16 +291,6 @@ void ShardedIndex::refresh_hare_reader_locked(bool force) {
         shards.emplace_back(std::move(reader));
     } else {
         auto& reader=*shards.front();
-        size_t high=reader.next_label;
-        if (next!=hare_pin_) {
-            for (const auto* segment : next->segments()) {
-                for (size_t label : segment->labels()) {
-                    if (label==std::numeric_limits<size_t>::max())
-                        throw std::length_error("HARE label exceeds label_count range");
-                    high=std::max(high,label+1);
-                }
-            }
-        }
         // All admission succeeded before updating the stable reader.
         reader.next_label=high;
         reader.persisted_count=view->size();

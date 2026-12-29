@@ -725,7 +725,7 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view(
     const std::function<bool(size_t,const OffsetEntry&)>& visible) {
     std::optional<uint64_t> revision;
     return capture_hare_view_impl(name,std::move(pin),max_staged_bytes,
-                                  max_metadata_bytes,visible,{},revision);
+                                  max_metadata_bytes,visible,{},revision,std::nullopt);
 }
 
 std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view_impl(
@@ -733,16 +733,17 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view_impl(
     size_t max_staged_bytes,size_t max_metadata_bytes,
     const std::function<bool(size_t,const OffsetEntry&)>& visible,
     const std::shared_ptr<const hare::SourceView>& previous,
-    std::optional<uint64_t>& revision) {
+    std::optional<uint64_t>& revision,std::optional<size_t> copy_prefix) {
 #if defined(SCHMATE_ENABLE_HARE_READER)
     if (!pin || !visible)
         throw std::invalid_argument("HARE capture requires a pin and visibility predicate");
     const auto root=std::filesystem::absolute(name+".hare");
     hare::ManifestStore store(root);
-    const hare::detail::SourceStateLock state(root,hare::detail::SourceStateLock::Mode::SharedTry);
+    std::optional<hare::detail::SourceStateLock> state(std::in_place,root,
+        hare::detail::SourceStateLock::Mode::SharedTry);
     const auto active=store.read();
     require_hare_capture_pin(root,*pin,active);
-    const auto current_revision=state.revision();
+    const auto current_revision=state->revision();
     if (previous && &previous->pin()==pin.get() &&
         current_revision && current_revision==revision) {
         // Source state is stable under the shared lock. The current
@@ -778,23 +779,47 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view_impl(
         snapshot=std::make_unique<OffsetFile>(path,0,true);
     else if (!active.entries.empty())
         throw std::invalid_argument("HARE source capture missing retained OBN");
+    const auto verify_manifest=[&] {
+        // Publication/cleanup of an immutable pending queue does not
+        // require the source lock. Validate the capture's generation
+        // before allowing it to escape.
+        if (!same_hare_manifest(active,store.read()))
+            throw std::runtime_error("HARE manifest changed during source capture; refresh and retry");
+    };
+    std::vector<OffsetEntry> copied;
+    if (copy_prefix) {
+        // Managed dense-label reader: the caller proved this prefix
+        // covers every label of the pin and is bounded by physical rows.
+        // Capture the OBN and pending suppression together under SH,
+        // then release SH before allocating/building latest-label masks.
+        if (snapshot) copied=snapshot->snapshot_prefix(*copy_prefix);
+        snapshot.reset();
+        verify_manifest();
+        state.reset();
+        // Subsequent source mutation cannot alter copied offsets, the
+        // captured pending set, or this immutable pin. The saved token
+        // identifies the capture point, not the end of mask construction.
+    }
     auto result=std::make_shared<const hare::SourceView>(std::move(pin),
         [&](size_t label,const OffsetEntry& e) {
             if (pending_labels.count(label)) return false;
             OffsetEntry current{};
-            return snapshot && snapshot->try_get(label,current) && current.is_valid() &&
-                   same_hare_offset(current,e) && visible(label,e);
+            if (copy_prefix) {
+                if (label>=copied.size()) return false;
+                current=copied[label];
+            } else if (!snapshot || !snapshot->try_get(label,current)) {
+                return false;
+            }
+            return current.is_valid() && same_hare_offset(current,e) && visible(label,e);
         });
-    // The writer can publish and remove its now-immutable queue without
-    // the source lock. If that changed the manifest since we began, the
-    // pending file/OBN selection may belong to another generation.
-    if (!same_hare_manifest(active,store.read()))
-        throw std::runtime_error("HARE manifest changed during source capture; refresh and retry");
+    // Public arbitrary predicates and sparse-label fallback retain the
+    // original protected traversal and end-of-capture validation.
+    if (state) verify_manifest();
     revision=current_revision;
     return result;
 #else
     (void)name; (void)pin; (void)max_staged_bytes; (void)max_metadata_bytes; (void)visible;
-    (void)previous; (void)revision;
+    (void)previous; (void)revision; (void)copy_prefix;
     throw std::logic_error("HARE reader disabled");
 #endif
 }

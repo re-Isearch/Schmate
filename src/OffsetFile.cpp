@@ -165,6 +165,18 @@ bool OffsetFile::try_get(size_t label, OffsetEntry& entry) const {
     return true;
 }
 
+std::vector<OffsetEntry> OffsetFile::snapshot_prefix(size_t limit) const {
+    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    if (!map || map == MAP_FAILED) throw std::runtime_error("OffsetFile not opened");
+    const size_t count=std::min(limit,max_entries);
+    std::vector<OffsetEntry> entries(count);
+    if (count) {
+        const auto* base=static_cast<const char*>(map)+header_size;
+        std::memcpy(entries.data(),base,count*entry_size);
+    }
+    return entries;
+}
+
 OffsetEntry OffsetFile::get(size_t label) const {
     OffsetEntry entry{};
     if (!try_get(label, entry)) throw std::out_of_range("OffsetFile::get label OOB");

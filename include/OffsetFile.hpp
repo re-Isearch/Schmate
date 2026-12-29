@@ -5,6 +5,7 @@
 #include <functional>
 #include <shared_mutex>
 #include <mutex>
+#include <vector>
 
 
 
@@ -80,6 +81,10 @@ public:
     // Copy under the mapping's read lock; false for an out-of-range slot.
     // A cleared slot is still in range and returns its zero entry.
     bool try_get(size_t label, OffsetEntry& entry) const;
+    // Copy up to limit allocated slots, including cleared slots, in one
+    // mapping read lock. The returned values do not borrow the mapping.
+    // As with try_get, independent writers must be externally excluded.
+    std::vector<OffsetEntry> snapshot_prefix(size_t limit) const;
     // Legacy borrowed pointer: caller must externally exclude writes,
     // resize and destruction for its entire lifetime. Prefer copied reads.
     OffsetEntry* get_mut(size_t label) const;

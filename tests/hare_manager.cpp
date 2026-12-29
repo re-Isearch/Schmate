@@ -346,6 +346,62 @@ void audit_writer() {
             "managed writer created HIX");
 }
 
+void audit_sparse_capture() {
+    // Explicit bundle producers may use sparse labels. Managed
+    // readers must not hide a high slot or copy a huge sparse prefix.
+    const TempDir tmp;
+    const auto name=(tmp.path/"sparse").string();
+    const auto root=name+".hare";
+    std::filesystem::create_directory(root);
+    ManifestStore store(root);
+    store.initialize(spec);
+    constexpr size_t label=4096;
+    {
+        const hnswlib::hare::detail::SourceStateLock state(root,
+            hnswlib::hare::detail::SourceStateLock::Mode::Exclusive);
+        FileSentenceStore source(name+".txt");
+        const std::string text="right sparse";
+        const auto start=source.append(text);
+        require(start==0,"sparse source append");
+        source.flush();
+        const OffsetEntry e{901,start,start+static_cast<int64_t>(text.size()),0,2,
+                            static_cast<uint32_t>(text.size())};
+        OffsetFile offsets(name+".obn",label+1,false,true);
+        offsets.set(label,e);
+        offsets.sync();
+        const auto row=MockEmbedder::make(text);
+        auto index=std::make_shared<const MemoryIndex>(spec,row);
+        const BoundSegment segment(std::move(index),std::vector<OffsetEntry>{e},
+                                   std::vector<size_t>{label});
+        store.publish_append("seg-sparse",segment);
+    }
+    MockEmbedder model;
+    HnswConfig cfg;
+    cfg.set_metric(Metric::L2);
+    cfg.hare.residual=HareResidual::R6;
+    cfg.hare.seed=42;
+    cfg.hare.candidates=1;
+    cfg.default_k=1;
+    HareReadLimits limits;
+    limits.pageable=true;
+    limits.max_payload_bytes=stride;
+    limits.max_metadata_bytes=bound_metadata_bytes;
+    ShardedIndex reader(model,cfg,name,true,nullptr,InsertionPolicy::Immediate,limits);
+    const auto hits=reader.knn("right",1);
+    require(hits.size()==1 && hits[0].label==label && hits[0].sentence_id==901 &&
+            reader.get_shard(0).label_count()==label+1,
+            "sparse label lost in managed capture");
+    {
+        const hnswlib::hare::detail::SourceStateLock state(root,
+            hnswlib::hare::detail::SourceStateLock::Mode::Exclusive);
+        OffsetFile offsets(name+".obn",0,false,true);
+        offsets.set(label,{});
+        offsets.sync();
+    }
+    require(reader.knn("right",1).empty() && reader.hare_source_capture_count()==2,
+            "sparse label deletion not captured");
+}
+
 void audit() {
     cache_growth();
     const TempDir tmp;
@@ -553,6 +609,7 @@ void audit() {
 int main() {
     try {
         audit_source_revision();
+        audit_sparse_capture();
         audit();
         audit_writer();
         audit_config_creation();
