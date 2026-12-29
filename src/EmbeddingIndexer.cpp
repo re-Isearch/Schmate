@@ -7,6 +7,11 @@ This is the bridge re-Isearch <--> Schmate. This is the basis for DeepQuarry.
 #define GC_DEL /* Mark deleted re_Isearch to Vector DB */
 #define GC_DEL_UPDATE
 
+// Temporary native IB audit: coordinate-only vector retrieval.
+#ifndef TRACE_VECTOR_SOURCE_READS
+# define TRACE_VECTOR_SOURCE_READS 1
+#endif
+
 
 /* Can't have DEL_UPDATE without the DEL */
 #ifdef GC_DEL_UPDATE
@@ -343,6 +348,10 @@ PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
 #endif
 
     const bool hare=index->is_hare();
+#if TRACE_VECTOR_SOURCE_READS
+    message_log(LOG_INFO, "[VectorSource] search field=%s backend=%s",
+                fieldname.c_str(), hare ? "HARE" : "HNSW");
+#endif
     auto results = hare ? std::vector<SearchResult>{} : index->search(query.toStdString());
 
 #ifdef DEBUG
@@ -631,6 +640,11 @@ public:
         FC hit(e.sid, e.sid + e.span);
         
         // The engine fetches the content (tags and all)
+#if TRACE_VECTOR_SOURCE_READS
+        message_log(LOG_INFO, "[VectorSource] GetPeerContent gp=%lld span=%llu",
+                    static_cast<long long>(e.sid),
+                    static_cast<unsigned long long>(e.span));
+#endif
         STRING res = parent->GetPeerContent(hit);
         return std::string(res.c_str(), res.GetLength());
     }
