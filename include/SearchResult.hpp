@@ -15,5 +15,5 @@ struct SearchResult {
     int64_t sentence_id;
     int32_t span;
     uint32_t shard;
-    std::string text; // optional
+    std::string text; // optional; intentionally empty for coordinate-only hosts
 };

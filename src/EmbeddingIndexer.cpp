@@ -589,7 +589,8 @@ const char * EmbeddingIndexer::Description()
 //
 // Unlike the standalone SentenceStore, this does NOT persist text.
 // OffsetEntry::sid is the IB GP start and sid + span is the GP end.
-// Passage text is retrieved directly from the IB engine via GetPeerContent().
+// Search returns coordinates only. Explicit content requests retrieve
+// passage text directly from the IB engine via GetPeerContent().
 
 class ReIsearchSentenceStore : public SentenceStore {
 private:
@@ -599,6 +600,7 @@ public:
     ReIsearchSentenceStore(IDBOBJ* p) : parent(p) {}
 
     std::string_view backend_id() const noexcept override { return "re-Isearch"; }
+    bool include_search_text() const noexcept override { return false; }
 
     bool open(StoreOpenMode /*mode*/) override {
         // IB owns its source storage and has already supplied the context.
@@ -620,7 +622,7 @@ public:
     // Likely a No-op or throws an error in bridge mode
     int64_t append_from(SentenceStore& /*source*/) override { return 0; }
 
-    // THE ONLY ACTIVE GEAR:
+    // Explicit content retrieval; never required for building an IRSET.
     std::string get(const OffsetEntry& e) override {
         if (!parent) return "";
         

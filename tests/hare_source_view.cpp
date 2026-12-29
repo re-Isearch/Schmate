@@ -65,8 +65,9 @@ std::shared_ptr<const PinnedGeneration> refresh(ManifestStore& store,
 class ExternalStore final : public SentenceStore {
 public:
     size_t gets=0,reconstructions=0;
-    bool empty=false;
+    bool empty=false,include_text=true;
     std::string_view backend_id() const noexcept override { return "test-external"; }
+    bool include_search_text() const noexcept override { return include_text; }
     bool open(StoreOpenMode) override { return true; }
     void close() override {}
     int64_t append(std::string_view) override { throw std::logic_error("unexpected write"); }
@@ -230,6 +231,44 @@ void audit() {
         competitive_clean[0].label==normal[0].label && competitive_clean[1].label==normal[1].label &&
         competitive_clean[0].score==normal[0].score && competitive_clean[1].score==normal[1].score &&
         old.size()==3 && calls[7]==1,"competitive filter changed captured view");
+
+    // Coordinate-only hosts must not read passages during any search
+    // strategy, including when a source read would be empty. Preserve
+    // score, order and all public coordinates; explicit retrieval still
+    // delegates to the source backend.
+    external.include_text=false;
+    external.empty=true;
+    external.gets=0;
+    const auto coordinates=old.search_results(q,{3,3},external,score,9);
+    require(coordinates.size()==results.size() && external.gets==0,
+            "coordinate-only search fetched text or suppressed hits");
+    for (size_t i=0;i<results.size();++i) {
+        const auto& a=coordinates[i];
+        const auto& b=results[i];
+        require(a.label==b.label && a.score==b.score &&
+                a.sentence_id==b.sentence_id && a.span==b.span &&
+                a.file_start==b.file_start && a.file_end==b.file_end &&
+                a.token_start==b.token_start && a.token_end==b.token_end &&
+                a.shard==b.shard && a.text.empty(),"coordinate-only result changed metadata");
+    }
+    const auto live=[](size_t label,const OffsetEntry&){return label!=7;};
+    const auto coord_retained=old.search_filtered_results(q,{2,3},external,score,live,9);
+    const auto coord_heap=old.search_competitive_results(q,{2,3},external,score,live,9);
+    require(coord_retained.size()==2 && coord_heap.size()==2 && external.gets==0,
+            "coordinate-only filtered search fetched source text");
+    for (size_t i=0;i<coord_retained.size();++i)
+        require(coord_retained[i].label==filtered[i].label &&
+                coord_heap[i].label==filtered[i].label &&
+                coord_retained[i].score==filtered[i].score &&
+                coord_heap[i].score==filtered[i].score &&
+                coord_retained[i].text.empty() && coord_heap[i].text.empty(),
+                "coordinate-only filtered ordering/score");
+    external.empty=false;
+    require(old.get_text_by_label(7,external)=="external content" &&
+            external.gets==1,"coordinate policy disabled explicit retrieval");
+    require(old.reconstruct_source(42,0,external)=="complete field" &&
+            external.reconstructions==2,"coordinate policy disabled reconstruction");
+    external.include_text=true;
 
     // Model the bridge discovering a deleted record only in its hits.
     // With C=1, suppression must happen BEFORE global selection so the

@@ -2275,12 +2275,13 @@ std::vector<SearchResult> BertIndex::format_knn_results(
         r.token_end  = e.end_tok;
         r.file_start = e.file_start;
         r.file_end   = e.file_end;
-        // Use the same copied coordinates as the public result.
-        r.text       = sentences ? sentences->get(e) : std::string{};
-        r.span       = e.span; 
+        r.span       = e.span;
         r.shard      = 0;
 
-        if (!r.text.empty()) results.push_back(std::move(r));
+        // Coordinate-only hosts do not require a successful text read.
+        // Text-bearing standalone results retain the empty-read rule.
+        if (sentences && sentences->populate_search_text(e,r.text))
+            results.push_back(std::move(r));
     }
 
 
@@ -2603,11 +2604,9 @@ TYPICAL USE CASES:
         r.file_end   = e.file_end;
         r.span       = e.span;
         r.shard      = 0; 
-        // Use the same copied coordinates as the public result.
-        r.text       = sentences ? sentences->get(e) : std::string{};
-        
-
-        if (!r.text.empty()) results.push_back(std::move(r));
+        // Match the ordinary kNN result policy, including IB coordinates.
+        if (sentences && sentences->populate_search_text(e,r.text))
+            results.push_back(std::move(r));
     }
     std::sort(results.begin(), results.end(),
               [](auto &a, auto &b) { return a.score > b.score; });

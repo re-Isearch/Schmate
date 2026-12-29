@@ -127,8 +127,8 @@ std::vector<SearchResult> materialize_hits(std::span<const BoundSearchHit> hits,
         if (!std::isfinite(value))
             throw std::invalid_argument("nonfinite HARE public score");
         check_public_coordinates(hit.offset);
-        auto text=source.get(hit.offset);
-        if (text.empty()) continue;
+        std::string text;
+        if (!source.populate_search_text(hit.offset,text)) continue;
         const auto& e=hit.offset;
         result.push_back({value,e.file_start,e.file_end,hit.label,
                           static_cast<int>(e.start_tok),static_cast<int>(e.end_tok),
@@ -183,15 +183,16 @@ std::vector<SearchResult> SourceView::search_filtered_results(
         if (!std::isfinite(value))
             throw std::invalid_argument("nonfinite HARE public score");
         check_public_coordinates(hit.offset);
-        auto text=source.get(hit.offset);
-        if (!text.empty()) {
+        std::string text;
+        if (source.populate_search_text(hit.offset,text)) {
             const auto& e=hit.offset;
             result.push_back({value,e.file_start,e.file_end,hit.label,
                               static_cast<int>(e.start_tok),static_cast<int>(e.end_tok),
                               e.sid,static_cast<int32_t>(e.span),shard,std::move(text)});
         }
-        // Select k eligible numerical hits, not k readable texts. Empty
-        // source reads retain the existing search_results omission policy.
+        // Select k eligible numerical hits, not k readable texts. An
+        // empty read is omitted only in text-bearing mode; coordinates
+        // alone are sufficient for a coordinate-based host.
         if (accepted==k) break;
     }
     std::stable_sort(result.begin(),result.end(),
