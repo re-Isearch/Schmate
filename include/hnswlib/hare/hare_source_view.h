@@ -56,8 +56,9 @@ public:
     // Reuse the public SearchResult and existing SentenceStore. Caller
     // supplies the higher-is-better distance conversion policy. Preserve
     // label, SID/span and all source coordinates; reject narrowing that
-    // cannot fit the existing public result fields. Empty retrieved text
-    // is omitted (as in BertIndex), without fetching replacement hits.
+    // cannot fit the existing public result fields. Text follows the
+    // backend's search-output policy: coordinate-only hits need no read,
+    // while empty retrieved text is omitted in text-bearing mode.
     std::vector<SearchResult> search_results(std::span<const float> query,
         SearchOptions options,SentenceStore& source,const DistanceToScore& score,
         uint32_t shard=0) const;
@@ -69,7 +70,7 @@ public:
     // for the call; it is not retained and cannot change the pinned view.
     // A dead row still consumes a C slot. If C is exhausted, return fewer
     // hits; never rescan, expand C or resurrect an older label incarnation.
-    // As with search_results, empty text is omitted from the selected k.
+    // As with search_results, omit empty reads only in text-bearing mode.
     std::vector<SearchResult> search_filtered_results(std::span<const float> query,
         SearchOptions options,SentenceStore& source,const DistanceToScore& score,
         const SourceVisible& visible,uint32_t shard=0) const;
