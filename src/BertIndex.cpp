@@ -723,6 +723,17 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view(
     const std::string& name,std::shared_ptr<const hare::PinnedGeneration> pin,
     size_t max_staged_bytes,size_t max_metadata_bytes,
     const std::function<bool(size_t,const OffsetEntry&)>& visible) {
+    std::optional<uint64_t> revision;
+    return capture_hare_view_impl(name,std::move(pin),max_staged_bytes,
+                                  max_metadata_bytes,visible,{},revision);
+}
+
+std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view_impl(
+    const std::string& name,std::shared_ptr<const hare::PinnedGeneration> pin,
+    size_t max_staged_bytes,size_t max_metadata_bytes,
+    const std::function<bool(size_t,const OffsetEntry&)>& visible,
+    const std::shared_ptr<const hare::SourceView>& previous,
+    std::optional<uint64_t>& revision) {
 #if defined(SCHMATE_ENABLE_HARE_READER)
     if (!pin || !visible)
         throw std::invalid_argument("HARE capture requires a pin and visibility predicate");
@@ -731,6 +742,14 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view(
     const hare::detail::SourceStateLock state(root,hare::detail::SourceStateLock::Mode::SharedTry);
     const auto active=store.read();
     require_hare_capture_pin(root,*pin,active);
+    const auto current_revision=state.revision();
+    if (previous && &previous->pin()==pin.get() &&
+        current_revision && current_revision==revision) {
+        // Source state is stable under the shared lock. The current
+        // manifest read and revision establish the capture point.
+        // Publication after that read cannot invalidate this old pin.
+        return previous;
+    }
     std::unordered_set<size_t> pending_labels;
     const auto pending=hare::DurableAppend::inspect_pending(root,active.spec,
         max_staged_bytes,max_metadata_bytes,[&](size_t label,const OffsetEntry& e) {
@@ -771,9 +790,11 @@ std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view(
     // pending file/OBN selection may belong to another generation.
     if (!same_hare_manifest(active,store.read()))
         throw std::runtime_error("HARE manifest changed during source capture; refresh and retry");
+    revision=current_revision;
     return result;
 #else
     (void)name; (void)pin; (void)max_staged_bytes; (void)max_metadata_bytes; (void)visible;
+    (void)previous; (void)revision;
     throw std::logic_error("HARE reader disabled");
 #endif
 }

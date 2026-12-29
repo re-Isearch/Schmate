@@ -233,7 +233,7 @@ void ShardedIndex::require_graph_shards() const {
         throw std::logic_error("Operation is not supported by this managed HARE route");
 }
 
-void ShardedIndex::refresh_hare_reader_locked() {
+void ShardedIndex::refresh_hare_reader_locked(bool force) {
 #if defined(SCHMATE_ENABLE_HARE_READER)
     hare::ManifestStore store(base_name+".hare");
     const auto& limits=hare_limits_;
@@ -253,10 +253,16 @@ void ShardedIndex::refresh_hare_reader_locked() {
                 store.refresh(*next,limits.max_payload_bytes,limits.max_metadata_bytes)));
         }
     }
-    // OBN and pending state can change even on an unchanged manifest.
-    auto view=BertIndex::capture_hare_view(base_name,next,
+    // An unchanged manifest alone is not enough: deletions and pending
+    // recycled slots can change OBN visibility without a publication.
+    const auto old_view=shards.empty()
+        ?std::shared_ptr<const hare::SourceView>{}:shards.front()->hare_view_;
+    auto revision=hare_source_revision_;
+    auto view=BertIndex::capture_hare_view_impl(base_name,next,
         limits.max_pending_code_bytes,limits.max_pending_metadata_bytes,
-        [](size_t,const OffsetEntry&){return true;});
+        [](size_t,const OffsetEntry&){return true;},
+        (!force && limits.cache_source_visibility)?old_view:nullptr,revision);
+    if (view==old_view) return; // identical pin and revision
     if (shards.empty()) {
         auto reader=std::make_unique<BertIndex>(
             embedder,cfg,base_name,BertIndex::HareReadOnly{view},opaque_ptr);
@@ -279,7 +285,11 @@ void ShardedIndex::refresh_hare_reader_locked() {
         reader.hare_view_=std::move(view);
     }
     hare_pin_=std::move(next);
+    hare_source_revision_=revision;
+    if (hare_source_captures_!=std::numeric_limits<size_t>::max())
+        ++hare_source_captures_;
 #else
+    (void)force;
     throw std::logic_error("HARE reader disabled");
 #endif
 }
@@ -287,7 +297,13 @@ void ShardedIndex::refresh_hare_reader_locked() {
 void ShardedIndex::refresh_hare_reader() {
     if (!hare_reader_) throw std::logic_error("Not a HARE reader");
     std::lock_guard<std::mutex> guard(mtx);
-    refresh_hare_reader_locked();
+    refresh_hare_reader_locked(true);
+}
+
+size_t ShardedIndex::hare_source_capture_count() const {
+    if (!hare_reader_) throw std::logic_error("Not a HARE reader");
+    std::lock_guard<std::mutex> guard(mtx);
+    return hare_source_captures_;
 }
 
 void ShardedIndex::clear() {

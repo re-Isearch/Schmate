@@ -2,6 +2,10 @@
 // with actual encoded publication and source-store/OBN visibility.
 #include "BertIndexManager.hpp"
 #include "hnswlib/hare/hare_manifest.h"
+#include "hnswlib/hare/hare_queue_contract.h"
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
@@ -75,6 +79,54 @@ void cache_growth() {
     cache.put(4,std::make_shared<size_t>(1));
     require(evicted==std::vector<int>({2,1}) && cache.size()==2 &&
             cache.contains(3) && cache.contains(4),"LRU eviction charge");
+}
+
+// A separate process can advance the revision and die before any
+// source write. The reader must invalidate, even without a manifest
+// change; the kernel releases the lock on exit.
+void child_advance_revision(const std::filesystem::path& root) {
+    using Lock=hnswlib::hare::detail::SourceStateLock;
+    const auto child=::fork();
+    if (child<0) throw std::runtime_error("fork failed");
+    if (child==0) {
+        try {
+            const Lock lock(root,Lock::Mode::Exclusive);
+            ::_exit(0);
+        } catch (...) { ::_exit(1); }
+    }
+    int status=0;
+    pid_t waited;
+    do { waited=::waitpid(child,&status,0); } while (waited<0 && errno==EINTR);
+    require(waited==child && WIFEXITED(status) && WEXITSTATUS(status)==0,
+            "source revision child failed");
+}
+
+void audit_source_revision() {
+    using Lock=hnswlib::hare::detail::SourceStateLock;
+    const TempDir tmp;
+    {
+        const Lock lock(tmp.path,Lock::Mode::SharedTry);
+        require(!lock.revision(),"legacy source lock invented revision");
+    }
+    {
+        const Lock lock(tmp.path,Lock::Mode::Exclusive);
+        require(lock.revision()==1,"initial source revision");
+    }
+    child_advance_revision(tmp.path);
+    {
+        const Lock lock(tmp.path,Lock::Mode::SharedTry);
+        require(lock.revision()==2,"process-exit revision lost");
+    }
+    // A torn token must not silently reset to an earlier cached value.
+    {
+        std::ofstream corrupt(tmp.path/hnswlib::hare::detail::source_lock_name,
+                              std::ios::binary|std::ios::trunc);
+        corrupt.put('x');
+    }
+    reject([&]{ const Lock lock(tmp.path,Lock::Mode::SharedTry); (void)lock.revision(); });
+    reject([&]{ const Lock lock(tmp.path,Lock::Mode::Exclusive); });
+    require(std::filesystem::file_size(tmp.path/hnswlib::hare::detail::source_lock_name)==1,
+            "invalid source revision was overwritten");
 }
 
 void audit_config_creation() {
@@ -335,6 +387,8 @@ void audit() {
     auto* stable=&index->get_shard(0);
     require(!stable->graph_resident() && stable->size()==3 &&
             stable->label_count()==3,"logical shard population");
+    const auto captures=index->hare_source_capture_count();
+    require(captures==1,"initial full source capture");
     const auto initial_bytes=index->estimated_resident_bytes();
     require(initial_bytes>=3*stride,"HARE cache accounting omitted vectors");
     const auto first=manager.search(name,"right");
@@ -362,6 +416,23 @@ void audit() {
     require(attempts==std::vector<size_t>({1,2}) && retry.size()==1 &&
             retry[0].label==2 && model.calls==before+1 &&
             manager.search(name,"right")[0].label==1,"managed deletion feedback");
+    require(index->hare_source_capture_count()==captures,
+            "unchanged query rebuilt source visibility or retained deletion feedback");
+    index->refresh_hare_reader();
+    require(index->hare_source_capture_count()==captures+1,"explicit refresh did not scan");
+    {
+        // Even a warm reader must respect the source lock.
+        using Lock=hnswlib::hare::detail::SourceStateLock;
+        const Lock busy(root,Lock::Mode::Exclusive);
+        reject([&]{ (void)manager.search(name,"right"); });
+        require(index->hare_source_capture_count()==captures+1,"busy capture installed view");
+    }
+    require(manager.search(name,"right")[0].label==1 &&
+            index->hare_source_capture_count()==captures+2,"exclusive revision not observed");
+    child_advance_revision(root);
+    require(manager.search(name,"right")[0].label==1 &&
+            index->hare_source_capture_count()==captures+3,"cross-process revision not observed");
+    auto previous_captures=index->hare_source_capture_count();
 
     // New pending replacement must not expose old label 1 even though
     // the manifest has not yet changed. After commit the cached reader
@@ -373,6 +444,11 @@ void audit() {
         require(manager.search(name,"right")[0].label==2 &&
                 index->get_sentence_id(1)==-1 && index->get_shard(0).size()==2,
                 "same-generation pending visibility");
+        require(index->hare_source_capture_count()==previous_captures+1,
+                "same-generation pending update missed");
+        require(manager.search(name,"right")[0].label==2 &&
+                index->hare_source_capture_count()==previous_captures+1,
+                "unchanged pending queue rescanned");
         writer.flush();
         const auto all=manager.knn(name,"right",3);
         require(all.size()==3 && index->get_sentence_id(1)==104 &&
@@ -381,7 +457,10 @@ void audit() {
                 &index->get_shard(0)==stable && index->shard_count()==1 &&
                 index->estimated_resident_bytes()>initial_bytes,
                 "managed refresh after recycle");
+        require(index->hare_source_capture_count()==previous_captures+2,
+                "published replacement did not refresh");
     }
+    previous_captures=index->hare_source_capture_count();
     const auto generation=store.read().generation;
     {
         BertIndex writer(model,cfg,name,fresh(0,"seg-dq-delete-only"));
@@ -391,7 +470,24 @@ void audit() {
     require(store.read().generation==generation,"deletion-only manifest changed");
     require(manager.knn(name,"right",3).size()==2 &&
             index->get_sentence_id(2)==-1,"same-generation deleted slot refresh");
+    require(index->hare_source_capture_count()==previous_captures+1,
+            "deletion-only revision missed");
+    require(manager.knn(name,"right",3).size()==2 &&
+            index->hare_source_capture_count()==previous_captures+1,
+            "unchanged deletion-only view rescanned");
     index->refresh_hare_reader();
+    require(index->hare_source_capture_count()==previous_captures+2,
+            "forced capture after deletion");
+    {
+        auto uncached=limits;
+        uncached.cache_source_visibility=false;
+        ShardedIndex diagnostic(model,cfg,name,true,nullptr,
+                                InsertionPolicy::Immediate,uncached);
+        require(diagnostic.hare_source_capture_count()==1,"diagnostic initial capture");
+        require(diagnostic.knn("right",3).size()==2 &&
+                diagnostic.knn("right",3).size()==2 &&
+                diagnostic.hare_source_capture_count()==3,"cache opt-out ignored");
+    }
     index->flush(); // cache eviction and flush-all are read-only no-ops
 #if USE_LRUCACHE
     manager.flush_all();
@@ -420,14 +516,47 @@ void audit() {
     reject([&]{ ShardedIndex mixed(model,cfg,name,true,nullptr,
                              InsertionPolicy::Immediate,limits); });
     std::filesystem::remove(name+".hix");
+
+    // A legacy empty lock inode permits capture, but not cache reuse
+    // until a cooperating writer initializes its revision. Fixture
+    // rewrites the lock only BEFORE the first reader opens it.
+    const auto legacy=(tmp.path/"legacy").string();
+    std::filesystem::create_directory(legacy+".hare");
+    ManifestStore(legacy+".hare").initialize(spec);
+    {
+        BertIndex writer(model,cfg,legacy,fresh(1,"seg-dq-legacy"));
+        writer.append("right legacy",200);
+        writer.flush();
+    }
+    std::filesystem::resize_file(std::filesystem::path(legacy+".hare")/
+        hnswlib::hare::detail::source_lock_name,0);
+    {
+        ShardedIndex unversioned(model,cfg,legacy,true,nullptr,
+                                  InsertionPolicy::Immediate,limits);
+        require(unversioned.knn("right",1).size()==1 &&
+                unversioned.knn("right",1).size()==1 &&
+                unversioned.hare_source_capture_count()==3,"unversioned lock cached");
+        child_advance_revision(legacy+".hare");
+        require(unversioned.knn("right",1).size()==1 &&
+                unversioned.knn("right",1).size()==1 &&
+                unversioned.hare_source_capture_count()==4,"revision initialization not cached");
+    }
+    // A warm capture may never mask an invalid revision token.
+    {
+        std::ofstream corrupt(std::filesystem::path(root)/
+            hnswlib::hare::detail::source_lock_name,std::ios::binary|std::ios::trunc);
+        corrupt.put('x');
+    }
+    reject([&]{ (void)manager.search(name,"right"); });
 }
 }
 int main() {
     try {
+        audit_source_revision();
         audit();
         audit_writer();
         audit_config_creation();
-        std::cout << "HARE manager: configured creation, model identity, read/write dispatch, deletion retries, LRU rotation and recycling passed\n";
+        std::cout << "HARE manager: configured creation, model identity, revision-cached source views, deletion retries, LRU rotation and recycling passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "HARE manager: " << e.what() << '\n';

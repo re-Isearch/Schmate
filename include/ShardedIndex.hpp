@@ -6,6 +6,8 @@
 #include <memory>
 #include <mutex>
 #include <limits>
+#include <optional>
+#include <cstdint>
 
 // Both strategies write a NEW index namespace; neither rewrites source
 // shards or silently publishes a replacement of live .hix/.obn/.txt files.
@@ -24,6 +26,10 @@ struct HareReadLimits {
     size_t max_pending_code_bytes=std::numeric_limits<size_t>::max();
     size_t max_pending_metadata_bytes=std::numeric_limits<size_t>::max();
     bool pageable=false;
+    // Reuse a source capture only with unchanged manifest and revision.
+    // Disable for diagnostic scans or if an older writer can still open
+    // this namespace (all normal cooperating writers are revision-aware).
+    bool cache_source_visibility=true;
 };
 
 // Runtime budgets for one encoded batch, never for the entire corpus.
@@ -51,7 +57,9 @@ class ShardedIndex {
     bool hare_writer_=false;
     HareReadLimits hare_limits_;
     std::shared_ptr<const hnswlib::hare::PinnedGeneration> hare_pin_;
-    void refresh_hare_reader_locked();
+    std::optional<uint64_t> hare_source_revision_;
+    size_t hare_source_captures_=0;
+    void refresh_hare_reader_locked(bool force=false);
     void require_graph_shards() const;
 
 public:
@@ -67,7 +75,11 @@ public:
 
     // Search and kNN refresh automatically. Direct get_shard() use must
     // not race with refresh or search; wrapper calls serialize HARE.
+    // Explicit refresh always performs a full source/queue capture.
     void refresh_hare_reader();
+    // Number of successful full captures installed in this reader.
+    // Diagnostic counter (no numerical/query timing implied).
+    size_t hare_source_capture_count() const;
     std::vector<SearchResult> search_with_deletion_feedback(
         const std::string& query,const BertIndex::DeletionFeedback& feedback,
         size_t max_retries,size_t k=0);
