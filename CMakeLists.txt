@@ -574,4 +574,15 @@ if(SCHMATE_ENABLE_HARE_READER)
                    src/StandaloneSentenceStore.cpp)
     target_link_libraries(hare_manager_test PRIVATE sbert_core Threads::Threads)
     add_test(NAME hare_manager COMMAND hare_manager_test)
+
+    # Real managed-reader benchmark. The tiny smoke run validates the
+    # fixture and equality of all paths, not a latency threshold.
+    add_executable(hare_managed_bench tools/hare_managed_bench.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(hare_managed_bench PRIVATE sbert_core Threads::Threads)
+    target_compile_options(hare_managed_bench PRIVATE
+                           -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+    set_target_properties(hare_managed_bench PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+    add_test(NAME hare_managed_bench_smoke COMMAND hare_managed_bench --smoke)
+    set_tests_properties(hare_managed_bench_smoke PROPERTIES TIMEOUT 60)
 endif()
