@@ -57,6 +57,7 @@ friend class ShardedIndex;
     std::shared_ptr<hnswlib::hare::DurableAppend> hare_queue_;
     bool hare_batch_finished_=false;
     bool hare_managed_writer_=false;
+    bool hare_append_only_=false;
     void ensure_hare_batch(size_t rows);
     bool hare_batch_poisoned_=false;
     std::unordered_set<size_t> hare_pending_labels_;

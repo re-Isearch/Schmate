@@ -2,6 +2,7 @@
 #include "ShardedIndex.hpp"
 #if defined(SCHMATE_ENABLE_HARE_READER)
 #include "hnswlib/hare/hare_source_view.h"
+#include "hnswlib/hare/hare_queue_contract.h"
 #include <cerrno>
 #include <cstdlib>
 #include <fstream>
@@ -157,6 +158,8 @@ void create_hare_namespace(const std::string& name,const HnswConfig& cfg,
     ::close(fd);
     if (synced!=0) throw std::system_error(error,std::generic_category(),"HARE creation config sync");
     hare::ManifestStore(stage).initialize({dim,bits,cfg.hare.seed});
+    if (limits.append_only)
+        hare::detail::SourceStateLock::initialize_append_only(stage);
     // Cooperating creators publish complete nonempty directories; an
     // existing namespace wins. Never replace or clean it on failure.
     if (conflicting_hare_files(name,true) || path_present(root))
@@ -192,6 +195,9 @@ ShardedIndex::ShardedIndex(SBertGGML& emb,HnswConfig& c,const string& name,
         if (!std::filesystem::is_directory(std::filesystem::symlink_status(root)) ||
             conflicting_hare_files(name,false))
             throw std::invalid_argument("Invalid or mixed HARE/HIX namespace: "+name);
+        hare_append_only_=hare::detail::SourceStateLock::is_append_only(root);
+        if (!searchOnly && write_limits.append_only && !hare_append_only_)
+            throw std::invalid_argument("Append-only HARE requires a new or already append-only namespace");
         if (searchOnly) {
             hare_reader_=true;
             refresh_hare_reader_locked();
@@ -253,6 +259,12 @@ void ShardedIndex::refresh_hare_reader_locked(bool force) {
                 store.refresh(*next,limits.max_payload_bytes,limits.max_metadata_bytes)));
         }
     }
+    // The append-only policy protects committed source associations even
+    // while a writer holds source EX. A manifest read is the capture
+    // point; a subsequent publication cannot invalidate the old pin.
+    // Keep explicit refresh and cache-disabled mode as full OBN audits.
+    const bool immutable_view=hare_append_only_ && limits.cache_source_visibility && !force;
+    if (immutable_view && next==hare_pin_) return;
     // Determine the admitted label high-water mark outside source SH.
     // Normally retained OBN slots are dense and high <= physical rows.
     // An explicitly constructed sparse label namespace may not satisfy
@@ -263,10 +275,13 @@ void ShardedIndex::refresh_hare_reader_locked(bool force) {
         // Compute immutable incarnation selection before taking source
         // SH, even when the namespace needs the sparse-slot fallback.
         (void)next->latest_label_masks();
+        size_t expected_label=0;
         for (const auto* segment : next->segments()) {
             for (size_t label : segment->labels()) {
                 if (label==std::numeric_limits<size_t>::max())
                     throw std::length_error("HARE label exceeds label_count range");
+                if (hare_append_only_ && label!=expected_label++)
+                    throw std::invalid_argument("HARE append-only committed labels must be dense and ordered");
                 high=std::max(high,label+1);
             }
         }
@@ -283,10 +298,21 @@ void ShardedIndex::refresh_hare_reader_locked(bool force) {
     const auto old_view=shards.empty()
         ?std::shared_ptr<const hare::SourceView>{}:shards.front()->hare_view_;
     auto revision=hare_source_revision_;
-    auto view=BertIndex::capture_hare_view_impl(base_name,next,
-        limits.max_pending_code_bytes,limits.max_pending_metadata_bytes,
-        [](size_t,const OffsetEntry&){return true;},
-        (!force && limits.cache_source_visibility)?old_view:nullptr,revision,copy_prefix);
+    std::shared_ptr<const hare::SourceView> view;
+    if (immutable_view) {
+        // Only committed bundles are visible. The immutable pin owns
+        // all source coordinates; no pending label can replace them.
+        view=std::make_shared<const hare::SourceView>(next,
+            [](size_t,const OffsetEntry&){return true;});
+        revision.reset();
+    } else {
+        view=BertIndex::capture_hare_view_impl(base_name,next,
+            limits.max_pending_code_bytes,limits.max_pending_metadata_bytes,
+            [](size_t,const OffsetEntry&){return true;},
+            (!force && limits.cache_source_visibility)?old_view:nullptr,revision,copy_prefix);
+    }
+    if (hare_append_only_ && view->size()!=physical_rows)
+        throw std::invalid_argument("HARE append-only source visibility mismatch");
     if (view==old_view) return; // identical pin and revision
     if (shards.empty()) {
         auto reader=std::make_unique<BertIndex>(

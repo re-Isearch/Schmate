@@ -520,6 +520,7 @@ BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
     // source capture. Owner acquisition is nonblocking, so a competing
     // writer cannot deadlock with an existing owner waiting for this lock.
     const hare::detail::SourceStateLock state(root,hare::detail::SourceStateLock::Mode::Exclusive);
+    hare_append_only_=hare::detail::SourceStateLock::is_append_only(root);
     // Acquire the durable batch owner BEFORE opening the mutable OBN.
     // Keep ownership even after successful queue publication.
     hare_queue_=std::make_shared<hare::DurableAppend>(
@@ -545,19 +546,29 @@ BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
         // Only metadata companions: do not open, lock or scan the vectors.
         // Later occurrences overwrite earlier matches for the same label.
         // Preserve the auto SID high water even when a slot was deleted.
+        size_t committed_rows=0;
         store.visit_metadata(manifest,[&](size_t slot,const OffsetEntry& e) {
             OffsetEntry current{};
             if (!probe.try_get(slot,current) || !e.is_valid())
                 throw std::invalid_argument("HARE committed row/OBN label mismatch");
             matches[slot]=current.is_valid() && same_hare_offset(e,current);
+            if (hare_append_only_ && (slot!=committed_rows || !matches[slot]))
+                throw std::invalid_argument("HARE append-only committed label/OBN mismatch");
+            if (hare_append_only_) ++committed_rows;
             auto_sentence_id=std::max(auto_sentence_id.load(),e.sid);
         });
+        if (hare_append_only_ && already_committed && hare_queue_->size()>committed_rows)
+            throw std::invalid_argument("HARE append-only recovery row count mismatch");
+        size_t pending_label=hare_append_only_ && already_committed
+            ?committed_rows-hare_queue_->size():committed_rows;
         hare_queue_->visit_pending([&](size_t slot,const OffsetEntry& e) {
             OffsetEntry current{};
             if (!e.is_valid() || !probe.try_get(slot,current) ||
                 !same_hare_offset(e,current) ||
                 !hare_pending_labels_.insert(slot).second)
                 throw std::invalid_argument("HARE pending row/OBN association mismatch");
+            if (hare_append_only_ && slot!=pending_label++)
+                throw std::invalid_argument("HARE append-only pending label mismatch");
             auto_sentence_id=std::max(auto_sentence_id.load(),e.sid);
         });
         size_t cursor=0;
@@ -571,6 +582,8 @@ BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
             auto_sentence_id=std::max(auto_sentence_id.load(),e.sid);
         });
         while (cursor<next_label) free_labels.push(cursor++);
+        if (hare_append_only_ && (!free_labels.empty() || pending_label!=next_label))
+            throw std::invalid_argument("HARE append-only source has holes or unbound labels");
     } else {
         // Even a completely deleted corpus retains its OBN header/slots.
         if (!manifest.entries.empty() || hare_queue_->size())
@@ -651,6 +664,8 @@ size_t BertIndex::append_hare_chunk(const Chunk& chunk,const std::vector<float>&
     const hare::detail::SourceStateLock state(name+".hare",
         hare::detail::SourceStateLock::Mode::Exclusive);
     const bool recycled=!free_labels.empty();
+    if (hare_append_only_ && recycled)
+        throw std::logic_error("HARE append-only source cannot recycle a label");
     if (!recycled && next_label==std::numeric_limits<size_t>::max())
         throw std::length_error("HARE label range exhausted");
     // Reserve the existing free-list front (or next slot) without
@@ -1742,6 +1757,8 @@ std::vector<size_t> BertIndex::find_labels_by_sid(int64_t sid) const
 void BertIndex::remove(size_t label) {
 #if defined(SCHMATE_ENABLE_HARE_READER)
     if (hare_queue_) {
+        if (hare_append_only_)
+            throw std::logic_error("Physical deletion is not permitted in a HARE append-only namespace");
         if (hare_managed_writer_) {
             if (hare_pending_labels_.count(label)) flush();
             ensure_hare_batch(0);

@@ -36,6 +36,9 @@ struct HareReadLimits {
 struct HareWriteLimits {
     size_t max_staged_bytes=64u*1024u*1024u;
     size_t max_metadata_bytes=8u*1024u*1024u;
+    // Opt in on creation, or require an existing append-only namespace.
+    // Default callers still honor a persisted append-only policy.
+    bool append_only=false;
 };
 
 class ShardedIndex {
@@ -55,6 +58,7 @@ class ShardedIndex {
     // One logical shard, with a stable BertIndex object across refresh.
     bool hare_reader_=false;
     bool hare_writer_=false;
+    bool hare_append_only_=false;
     HareReadLimits hare_limits_;
     std::shared_ptr<const hnswlib::hare::PinnedGeneration> hare_pin_;
     std::optional<uint64_t> hare_source_revision_;
@@ -72,13 +76,15 @@ public:
     bool is_hare_reader() const noexcept { return hare_reader_; }
     bool is_hare_writer() const noexcept { return hare_writer_; }
     bool is_hare() const noexcept { return hare_reader_ || hare_writer_; }
+    bool is_hare_append_only() const noexcept { return hare_append_only_; }
 
     // Search and kNN refresh automatically. Direct get_shard() use must
     // not race with refresh or search; wrapper calls serialize HARE.
     // Explicit refresh always performs a full source/queue capture.
     void refresh_hare_reader();
-    // Number of successful full captures installed in this reader.
-    // Diagnostic counter (no numerical/query timing implied).
+    // Number of successful views installed in this reader. For mutable
+    // slots these are full captures; append-only cached readers install
+    // committed-generation views. Explicit refresh still audits OBN.
     size_t hare_source_capture_count() const;
     std::vector<SearchResult> search_with_deletion_feedback(
         const std::string& query,const BertIndex::DeletionFeedback& feedback,

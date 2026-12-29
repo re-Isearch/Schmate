@@ -232,6 +232,106 @@ void audit_config_creation() {
     }
 }
 
+void audit_append_only() {
+    namespace fs=std::filesystem;
+    using Lock=hnswlib::hare::detail::SourceStateLock;
+    const TempDir tmp;
+    const auto name=(tmp.path/"append-only").string();
+    const auto root=fs::path(name+".hare");
+    MockEmbedder model;
+    HnswConfig cfg;
+    cfg.M=0;
+    cfg.set_metric(Metric::L2);
+    cfg.max_elements=0;
+    cfg.ef_construction=0;
+    cfg.ef_search=0;
+    cfg.hare.residual=HareResidual::R6;
+    cfg.hare.seed=42;
+    cfg.hare.candidates=8;
+    cfg.default_k=1;
+    cfg.max_tokens_per_chunk=4;
+    HareReadLimits limits;
+    limits.pageable=true;
+    {
+        BertIndexManager writer(model,cfg,1,false);
+        writer.set_hare_write_limits({3*width,3*bound_metadata_bytes,true});
+        writer.append(name,"right first",101);
+        writer.flush(name);
+        require(writer.getOrCreate(name).is_hare_append_only() &&
+                Lock::is_append_only(root),"append-only creation policy");
+        require(fs::file_size(root/hnswlib::hare::detail::source_lock_name)>16,
+                "append-only policy must reject revision-only writers");
+        BertIndexManager reader(model,cfg,1,true);
+        reader.set_hare_read_limits(limits);
+        auto* index=reader.get(name);
+        require(index && index->is_hare_append_only() &&
+                reader.knn(name,"right",1).front().sentence_id==101 &&
+                index->hare_source_capture_count()==1,"append-only initial view");
+        writer.append(name,"left second",102);
+        reject([&]{ writer.remove(name,0); });
+        require(writer.getOrCreate(name).get_shard(0).pending_vectors()==1,
+                "rejected remove changed pending batch");
+        {
+            // An exclusive source lock must not exclude an ordinary
+            // committed-generation reader, even on first admission.
+            const Lock held(root,Lock::Mode::Exclusive);
+            require(!held.revision(),"append-only source advanced mutable revision");
+            require(reader.knn(name,"right",1).front().sentence_id==101 &&
+                    index->hare_source_capture_count()==1 &&
+                    index->get_shard(0).size()==1,"append-only reader recaptured pending source");
+            BertIndexManager cold(model,cfg,1,true);
+            cold.set_hare_read_limits(limits);
+            require(cold.knn(name,"right",1).front().sentence_id==101,
+                    "append-only first admission took source lock");
+        }
+        writer.flush(name);
+        {
+            const Lock held(root,Lock::Mode::Exclusive);
+            require(reader.knn(name,"left",1).front().sentence_id==102 &&
+                    index->hare_source_capture_count()==2 &&
+                    index->get_shard(0).size()==2,"append-only publication refresh");
+        }
+        index->refresh_hare_reader(); // explicit full OBN audit remains
+        require(index->hare_source_capture_count()==3 &&
+                index->get_shard(0).size()==2,"append-only audit");
+    }
+    // A default writer must still obey the persisted policy on reopen.
+    {
+        BertIndexManager writer(model,cfg,1,false);
+        require(writer.getOrCreate(name).is_hare_append_only(),"lost append-only policy");
+        reject([&]{ writer.remove(name,0); });
+        writer.append(name,"right third",103);
+        writer.flush(name);
+        require(writer.getOrCreate(name).get_shard(0).label_count()==3,
+                "append-only allocation reused a label");
+    }
+    const auto mutable_name=(tmp.path/"mutable").string();
+    {
+        BertIndexManager writer(model,cfg,1,false);
+        writer.append(mutable_name,"left first",201);
+        writer.flush(mutable_name);
+    }
+    reject([&]{
+        ShardedIndex bad(model,cfg,mutable_name,false,nullptr,InsertionPolicy::Immediate,
+                         limits,{3*width,3*bound_metadata_bytes,true});
+    });
+    require(!Lock::is_append_only(mutable_name+".hare"),"adopted existing mutable namespace");
+
+    // Policy is immutable and malformed full-size records fail closed.
+    const auto broken=tmp.path/"broken";
+    fs::create_directory(broken);
+    Lock::initialize_append_only(broken);
+    reject([&]{ Lock::initialize_append_only(broken); });
+    {
+        std::fstream f(broken/hnswlib::hare::detail::source_lock_name,
+                       std::ios::binary|std::ios::in|std::ios::out);
+        f.put('X');
+        require(bool(f),"cannot corrupt policy fixture");
+    }
+    reject([&]{ (void)Lock::is_append_only(broken); });
+    reject([&]{ const Lock lock(broken,Lock::Mode::Exclusive); });
+}
+
 void audit_writer() {
     const TempDir tmp;
     const auto a=(tmp.path/"field-a").string();
@@ -613,6 +713,7 @@ int main() {
         audit();
         audit_writer();
         audit_config_creation();
+        audit_append_only();
         std::cout << "HARE manager: configured creation, model identity, revision-cached source views, deletion retries, LRU rotation and recycling passed\n";
         return 0;
     } catch (const std::exception& e) {

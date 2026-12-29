@@ -77,16 +77,18 @@ struct Options {
     bool pageable=false,samples=false,smoke=false;
     // A nonzero batch count selects the concurrent process workload.
     size_t batches=0,batch_rows=100,recycle_rows=50,pause_ms=25,deadline_seconds=300;
-    bool consolidate=false;
+    bool consolidate=false,append_only=false;
 };
 Options parse(int argc,char** argv) {
     Options o;
     if (argc==2 && (std::string(argv[1])=="--smoke" ||
-                   std::string(argv[1])=="--concurrent-smoke")) {
+                   std::string(argv[1])=="--concurrent-smoke" ||
+                   std::string(argv[1])=="--append-only-smoke")) {
         o.n=127; o.q=7; o.k=5; o.c=20; o.repeats=1; o.segment_rows=39;
         o.pageable=true; o.smoke=true;
-        if (std::string(argv[1])=="--concurrent-smoke") {
-            o.batches=3; o.batch_rows=8; o.recycle_rows=4;
+        if (std::string(argv[1])!="--smoke") {
+            o.append_only=std::string(argv[1])=="--append-only-smoke";
+            o.batches=3; o.batch_rows=8; o.recycle_rows=o.append_only?0:4;
             o.pause_ms=10; o.consolidate=true; o.deadline_seconds=30;
         }
         return o;
@@ -96,7 +98,7 @@ Options parse(int argc,char** argv) {
             "usage: hare_managed_bench N Q k C repeats base.fvecs query.fvecs "
             "[--segment-rows N] [--pageable] [--samples] "
             "[--concurrent-batches B --batch-rows R --recycle-rows R "
-            "--pause-ms P --consolidate --deadline-seconds S] | --smoke | --concurrent-smoke");
+            "--pause-ms P --consolidate --deadline-seconds S --append-only] | --smoke | --concurrent-smoke | --append-only-smoke");
     o.n=positive(argv[1]); o.q=positive(argv[2]); o.k=positive(argv[3]);
     o.c=positive(argv[4]); o.repeats=positive(argv[5]);
     o.base=argv[6]; o.queries=argv[7]; o.segment_rows=o.n;
@@ -112,6 +114,7 @@ Options parse(int argc,char** argv) {
         else if (flag=="--pause-ms" && i+1<argc) o.pause_ms=nonnegative(argv[++i]);
         else if (flag=="--deadline-seconds" && i+1<argc) o.deadline_seconds=positive(argv[++i]);
         else if (flag=="--consolidate") o.consolidate=true;
+        else if (flag=="--append-only") o.append_only=true;
         else throw std::invalid_argument("unknown or incomplete benchmark option: "+flag);
     }
     if (!(o.k<=o.c && o.c<=o.n))
@@ -122,6 +125,8 @@ Options parse(int argc,char** argv) {
         std::max(sizeof(OffsetEntry),text_bytes);
     if (o.n>limit)
         throw std::length_error("fixture exceeds existing source coordinate range");
+    if (o.append_only && (!o.batches || o.recycle_rows))
+        throw std::invalid_argument("--append-only requires concurrent batches and --recycle-rows 0");
     if (o.batches) {
         if (o.recycle_rows>std::min(o.n-o.k,o.batch_rows))
             throw std::invalid_argument("recycle rows exceed batch or leave fewer than k initial slots");
@@ -235,6 +240,8 @@ size_t build_fixture(const Options& o,const std::string& name,Fvecs& base,
     fs::create_directory(root);
     ManifestStore store(root);
     store.initialize(spec);
+    if (o.append_only)
+        hnswlib::hare::detail::SourceStateLock::initialize_append_only(root);
     require(cfg.save_to_file((root/"config.bin").string()),"cannot save fixture config");
     const hnswlib::hare::detail::SourceStateLock state(root,
         hnswlib::hare::detail::SourceStateLock::Mode::Exclusive);
@@ -699,6 +706,7 @@ void run_concurrent(const Options& o,const std::string& name,FvecEmbedder& model
     manager.set_hare_read_limits(limits);
     auto* reader=manager.get(name);
     require(reader && reader->is_hare_reader(),"concurrent reader did not select HARE");
+    require(reader->is_hare_append_only()==o.append_only,"wrong benchmark source policy");
     const auto one=[&](size_t q,bool allow_retry,const std::vector<size_t>* expected,
                        std::vector<size_t>* returned) {
         model.selected=queries.subspan(q*spec.dimension,spec.dimension);
@@ -733,6 +741,7 @@ void run_concurrent(const Options& o,const std::string& name,FvecEmbedder& model
     std::cout << "concurrent,batches=" << o.batches << " batch_rows=" << o.batch_rows
               << " recycled_per_batch=" << o.recycle_rows << " pause_ms=" << o.pause_ms
               << " consolidate=" << (o.consolidate?"yes":"no")
+              << " source_policy=" << (o.append_only?"append_only":"mutable_slots")
               << " retry_attempts=" << request_attempts << " retry_pause_ms=1"
               << " final_live_rows=" << plan.live_rows()
               << " final_physical_rows=" << plan.physical_rows() << '\n';
@@ -819,6 +828,12 @@ void run_concurrent(const Options& o,const std::string& name,FvecEmbedder& model
     require(reader->get_shard(0).size()==latest.size() &&
             reader->get_shard(0).label_count()==latest.size(),
             "final managed population mismatch");
+    if (o.append_only) {
+        require(!active.busy && !active.pending && !active.manifest && !failed_requests,
+                "append-only reader encountered source capture retry");
+        require(reader->hare_source_capture_count()<=1+o.batches+size_t(o.consolidate),
+                "append-only reader rebuilt an unchanged committed view");
+    }
 
     std::cout << "concurrent_summary,period,attempts,successes,busy,manifest,pending_cleanup,"
                  "full_captures,mean_ms,p50_ms,p95_ms,p99_ms,max_ms\n";
