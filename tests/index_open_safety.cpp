@@ -1,5 +1,6 @@
 #include "BertIndexManager.hpp"
 #include "SentenceStore.hpp"
+#include "VectorDiscovery.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -64,6 +65,40 @@ int main() {
     }
     require(fs::exists("original.hix") && fs::exists("original.obn"),
             "populated index did not persist graph and offsets");
+
+    // Persisted metadata overrides a conflicting creation template before
+    // constructing a model-backed manager.
+    {
+        auto defaults=config;
+        defaults.M=0;
+        defaults.set_metric(Metric::L2);
+        defaults.model_name="another-model";
+        const auto fresh=schmate::discover_vector_index("virgin",defaults);
+        require(fresh.backend==schmate::VectorBackend::None && fresh.config.M==0,
+                "virgin creation defaults lost");
+        auto saved=schmate::discover_vector_index("original",defaults);
+        require(saved.backend==schmate::VectorBackend::HNSW &&
+                saved.config.M==4 && saved.config.metric()==config.metric() &&
+                saved.config.model_name==embedder.model_name() &&
+                saved.dimension==2,"HIX discovery did not override defaults");
+        {
+            BertIndexManager reader(embedder,saved.config,1,true);
+            require(reader.get("original") && !reader.get("original")->is_hare(),
+                    "discovered HIX did not reopen");
+        }
+        fs::create_directory("original.hare");
+        bool rejected=false;
+        try { (void)schmate::discover_vector_index("original",defaults); }
+        catch (const std::exception&) { rejected=true; }
+        require(rejected,"mixed namespace admitted");
+        fs::remove("original.hare");
+        fs::copy_file("original.hix","orphan_s2.hix");
+        fs::copy_file("original.obn","orphan_s2.obn");
+        rejected=false;
+        try { (void)schmate::discover_vector_index("orphan",defaults); }
+        catch (const std::exception&) { rejected=true; }
+        require(rejected,"gapped HIX discovered as virgin");
+    }
 
     // Make a disposable copy with a populated HIX/OBN but no source storage.
     fs::copy_file("original.hix", "broken.hix");

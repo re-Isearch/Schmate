@@ -1,5 +1,7 @@
 
 #include "ShardedIndex.hpp"
+#include "VectorDiscovery.hpp"
+#include <set>
 #if defined(SCHMATE_ENABLE_HARE_READER)
 #include "hnswlib/hare/hare_source_view.h"
 #include "hnswlib/hare/hare_queue_contract.h"
@@ -699,6 +701,130 @@ static void remove_safe_indexes(const std::string &shard_prefix) {
   remove_safe(shard_prefix + IndexFileExtensions::sentences);
   remove_safe(shard_prefix + IndexFileExtensions::offsets);
   remove_safe(shard_prefix + IndexFileExtensions::hnsw);
+}
+
+// Read only the identity files. Directory enumeration also catches a
+// graph shard or deferred queue without a root HIX, rather than silently
+// creating another backend at the same physical stem.
+schmate::VectorDiscovery schmate::discover_vector_index(
+    const std::string& name,const HnswConfig& defaults) {
+    namespace fs=std::filesystem;
+    if (name.empty()) throw std::invalid_argument("Empty vector namespace");
+    const auto base=fs::absolute(name);
+    const auto stem=base.filename().string();
+    const auto dir=base.parent_path();
+    std::map<size_t,fs::path> graphs;
+    std::set<size_t> queues,offsets;
+    bool hare=false;
+    const auto invalid=[&](const char* reason) {
+        throw std::runtime_error(std::string(reason)+": "+name);
+    };
+    if (fs::exists(dir)) for (const auto& entry : fs::directory_iterator(dir)) {
+        const auto filename=entry.path().filename().string();
+        if (filename.compare(0,stem.size(),stem)!=0) continue;
+        auto suffix=filename.substr(stem.size());
+        size_t shard=0;
+        bool sharded=false;
+        if (suffix.rfind("_s",0)==0) {
+            const auto end=suffix.find_first_not_of("0123456789",2);
+            if (end==2 || end==std::string::npos) continue;
+            const auto number=suffix.substr(2,end-2);
+            suffix.erase(0,end);
+            if (suffix!=IndexFileExtensions::hnsw &&
+                suffix!=std::string(IndexFileExtensions::hnsw)+".deferred" &&
+                suffix!=IndexFileExtensions::offsets && suffix!=".hare") continue;
+            const auto n=std::stoull(number);
+            if (!n || n>std::numeric_limits<size_t>::max() ||
+                number!=std::to_string(n)) invalid("Invalid vector shard name");
+            shard=static_cast<size_t>(n);
+            sharded=true;
+        }
+        if (suffix==".hare") {
+            if (sharded) invalid("Unexpected sharded HARE namespace");
+            hare=true;
+        } else if (suffix==IndexFileExtensions::hnsw) {
+            graphs.emplace(shard,entry.path());
+        } else if (suffix==std::string(IndexFileExtensions::hnsw)+".deferred") {
+            queues.insert(shard);
+        } else if (suffix==IndexFileExtensions::offsets) {
+            offsets.insert(shard);
+        }
+    }
+    if (hare) {
+        if (!graphs.empty() || !queues.empty() ||
+            (!offsets.empty() && *offsets.rbegin()!=0))
+            invalid("Mixed HIX/HARE namespace");
+#if defined(SCHMATE_ENABLE_HARE_READER)
+        auto saved=read_hare_creation_config(name);
+        if (!saved || saved->model_name.empty())
+            invalid("Missing HARE model identity");
+        const auto manifest=hnswlib::hare::ManifestStore(name+".hare").read();
+        if (manifest.spec.residual_bits!=static_cast<unsigned>(saved->hare.residual) ||
+            manifest.spec.transform_seed!=saved->hare.seed)
+            invalid("HARE creation config/manifest codec mismatch");
+        if (!manifest.entries.empty() &&
+            !fs::is_regular_file(name+IndexFileExtensions::offsets))
+            invalid("Missing HARE offsets");
+        return {VectorBackend::HARE,*saved,manifest.spec.dimension};
+#else
+        invalid("HARE backend was not enabled at build time");
+#endif
+    }
+    for (const auto shard : queues)
+        if (!graphs.count(shard)) invalid("Deferred graph queue lacks HIX identity");
+    for (const auto shard : offsets) {
+        if (graphs.count(shard)) continue;
+        // A legacy unused base OBN is not a backend identity. Do not
+        // adopt a populated or orphaned shard as a new field.
+        if (shard || !graphs.empty()) invalid("Orphan vector offsets");
+        const auto path=name+IndexFileExtensions::offsets;
+        if (!fs::is_regular_file(path) || fs::file_size(path)<16)
+            invalid("Invalid unassociated vector offsets");
+        OffsetFile probe(path,1,true);
+        if (probe.has_entries()) invalid("Populated vector offsets lack backend identity");
+    }
+    if (graphs.empty()) return {VectorBackend::None,defaults,0};
+    std::optional<UnifiedIndexMeta> first;
+    size_t centroid_k=0,expected=0;
+    for (const auto& [shard,path] : graphs) {
+        if (shard!=expected++) invalid("Gapped HIX shard namespace");
+        auto offset_path=path;
+        offset_path.replace_extension(IndexFileExtensions::offsets);
+        if (!offsets.count(shard) || !fs::is_regular_file(path) ||
+            !fs::is_regular_file(offset_path))
+            invalid("Incomplete HIX shard");
+        std::ifstream in(path,std::ios::binary);
+        UnifiedIndexMeta meta;
+        if (!meta.load(in) || !meta.M_ || meta.identifier().empty())
+            invalid("Invalid HIX metadata or missing model identity");
+        if (meta.normalize_!=(meta.metric_==Metric::Cosine) ||
+            static_cast<unsigned>(meta.quantization_)>static_cast<unsigned>(QuantMode::BF16) ||
+            static_cast<unsigned>(meta.bin_mode_)>static_cast<unsigned>(OptBinMode::RABITQ_EXTENDED) ||
+            static_cast<unsigned>(meta.storage_type_)>static_cast<unsigned>(StorageType::FLOAT64))
+            invalid("Unsupported HIX metadata");
+        size_t k=0;
+        if (meta.bin_mode_==OptBinMode::RABITQ_CENTROID)
+            k=SpaceCentroidRaBitQ::read_centroid_count(in,meta.dim_);
+        if (!first) {
+            first=meta;
+            centroid_k=k;
+        } else if (meta.identifier()!=first->identifier() || meta.dim_!=first->dim_ ||
+                   meta.metric_!=first->metric_ || meta.normalize_!=first->normalize_ ||
+                   meta.quantization_!=first->quantization_ || meta.bin_mode_!=first->bin_mode_ ||
+                   meta.storage_type_!=first->storage_type_ ||
+                   meta.matryoshka_dim_!=first->matryoshka_dim_ ||
+                   meta.enable_rescoring_!=first->enable_rescoring_) {
+            invalid("Incompatible HIX shard identities");
+        }
+    }
+    auto config=config_for_index(defaults,first);
+    if (!config.ef_search) config.ef_search=first->ef_ ? first->ef_ : 64;
+    if (centroid_k) {
+        config.rabitq_centroid_k=centroid_k;
+        config.rabitq_training_sample=std::max(config.rabitq_training_sample,centroid_k);
+    }
+    if (!config.validate()) invalid("Invalid effective HIX configuration");
+    return {VectorBackend::HNSW,config,first->dim_};
 }
 
 bool ShardedIndex::Exists(const string &name)

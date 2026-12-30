@@ -92,6 +92,8 @@ public:
     hnswlib::HnswConfig load_with_project(const std::string& project_dir) const {
         hnswlib::HnswConfig cfg = load();  // Start with global+local
         
+        // No project means no project lookup (in particular, not /config.bin).
+        if (project_dir.empty()) return cfg;
         // Try to load project-specific config
         std::string project_config = project_dir + "/config.bin";
         hnswlib::HnswConfig project_cfg = cfg;

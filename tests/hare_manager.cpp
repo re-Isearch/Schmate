@@ -1,6 +1,7 @@
 // Managed HARE reader and writer: exercise existing manager/shard APIs
 // with actual encoded publication and source-store/OBN visibility.
 #include "BertIndexManager.hpp"
+#include "VectorDiscovery.hpp"
 #include "hnswlib/hare/hare_manifest.h"
 #include "hnswlib/hare/hare_queue_contract.h"
 #include <cerrno>
@@ -190,6 +191,23 @@ void audit_config_creation() {
         BertIndexManager reader(model,saved,1,true);
         reader.set_hare_read_limits(read_limits);
         require(reader.knn(name,"right",1).front().sentence_id==101,"configured reopen");
+    }
+    // Discovery also restores HARE when the creation defaults describe
+    // an entirely different model, metric, codec and backend.
+    {
+        HnswConfig defaults;
+        defaults.model_name="different-model";
+        auto identity=schmate::discover_vector_index(name,defaults);
+        require(identity.backend==schmate::VectorBackend::HARE &&
+                identity.dimension==32 && identity.config.M==0 &&
+                identity.config.metric()==Metric::L2 &&
+                identity.config.model_name==model.model_name() &&
+                identity.config.hare.residual==HareResidual::R6 &&
+                identity.config.hare.seed==42,"HARE discovery lost persisted identity");
+        BertIndexManager reader(model,identity.config,1,true);
+        reader.set_hare_read_limits(read_limits);
+        require(reader.knn(name,"right",1).front().sentence_id==101,
+                "metadata-driven HARE reopen");
     }
     // Same-dimensional different models must fail before source writes.
     MockEmbedder wrong; wrong.name="different-model";
