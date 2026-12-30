@@ -37,6 +37,7 @@ This is the bridge re-Isearch <--> Schmate. This is the basis for DeepQuarry.
 // Bridge
 #include "EmbeddingIndexer.hpp"
 #include "unified_hnsw.hpp"
+#include "VectorDiscovery.hpp"
 
 #include <algorithm>
 
@@ -128,181 +129,172 @@ inline void printResults(const ResultVec &results, bool debug = false) {
 // DBs: A and B. DbA for modelA and DbB for modelB.
 // A search of the ensembed A+B would search both each with their own model..
 
-EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, size_t Dimension) : Parent(Parent_), dim (Dimension)
-{
-  // Dimension must be at least 384
-  embedder = std::make_unique<SBertGGML>(Dimension < 384 ? 384 : Dimension);
-  Parent->RevalidateFileCache(); // Work around should the libs have messed with handles!
-#if USE_LRUCACHE
-  // manager uses references to embedder? our manager takes embedder ref in constructor earlier.
-   size_t cache_size = embedder ? determine_optimal_hnsw_cache_size(*cfg, embedder->n_embd) : 0;
-   if (cfg->debug) LOG_DEBUG_S() << "Optimal Index Cache Size: " << cache_size;
-#endif
-   if (embedder-> ctx) {
-#if USE_LRUCACHE
-     manager = std::make_unique<BertIndexManager>(*embedder, *cfg, cache_size, false, Parent);
-#else
-     manager = std::make_unique<BertIndexManager>(*embedder, *cfg, searchOnly, Parent);
-#endif
-   }
+// The existing LRU owns admitted fields. A field owns its effective config
+// and ShardedIndex; models are shared by resolved file path while needed.
+struct EmbeddingIndexer::State {
+    struct Field {
+        std::shared_ptr<SBertGGML> model;
+        hnswlib::HnswConfig config;
+        std::unique_ptr<ShardedIndex> index;
 
-}
+        Field(std::shared_ptr<SBertGGML> embedding,hnswlib::HnswConfig effective,
+              const std::string& name,bool search_only,IDBOBJ* parent)
+            : model(std::move(embedding)),config(std::move(effective)),
+              index(std::make_unique<ShardedIndex>(*model,config,name,
+                  search_only,parent,config.insertion_policy)) {}
+    };
 
-EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, const STRING& Datatype, bool searchOnly) : Parent(Parent_) {
+    IDBOBJ* parent;
+    hnswlib::HnswConfig defaults;
+    bool search_only;
+    std::unordered_map<std::string,std::weak_ptr<SBertGGML>> models;
+    LRUCache<std::string,Field> fields;
 
-  Logger::instance().setPrefix( _globalMessageLogger.get_prefix()); 
+    State(IDBOBJ* p,hnswlib::HnswConfig config,bool read_only)
+        : parent(p),defaults(std::move(config)),search_only(read_only),
+          fields(read_only && HNSWCacheConfig::get_available_ram_bytes() ? 1000 :
+                 defaults.cache_size ? defaults.cache_size :
+                 defaults.insertion_policy!=InsertionPolicy::Immediate ? 64 : 3,
+                 [](const std::string&,std::shared_ptr<Field> field) {
+                     if (field) field->index->flush();
+                 },read_only ? static_cast<size_t>(
+                     HNSWCacheConfig::get_available_ram_bytes() *
+                     HNSWCacheConfig::MAX_RAM_USAGE_RATIO) : 0,
+                 [](const std::shared_ptr<Field>& field) {
+                     return field->index->estimated_resident_bytes();
+                 }) {}
 
-  if (Parent) {
-    const STRING section = Datatype.IsEmpty() ? STRING("Embedding") : Datatype;;
-    STRING project_ = Parent->ProfileGetString(section, "project");
-
-    ConfigLoader loader;
-    cfg = std::make_unique<hnswlib::HnswConfig>( loader.load_with_project(project_.toStdString()));
-
-    std::string  model = cfg->model_name;
-    if (model.empty()) {
-        STRING model_   = Parent->ProfileGetString(section, "model");
-        if (model_.IsEmpty()) {
-           model = default_model; // Default Model
-	   message_log(LOG_INFO, "Using the default embedding model: \"%s\"", default_model);
-	}
-        else model = model_.toStdString();
-    }
-
-   // create embedder first
-#if ENABLE_PASSTHROUGH
-   auto q = get_model_quant(model);
-   hnswlib::StorageType storage = q.first;
-   if (storage != hnswlib::StorageType::FLOAT32) {
-     message_log (LOG_INFO, "MODEL is %s (%s)", q.second.c_str(), storage_type_to_string(storage).c_str() );
-     cfg->set_storage_type(storage);
-     cfg->set_quantization( hnswlib::QuantMode::NONE);
-   }
-#endif
-#ifdef USE_EMBEDDER_FACTORY
-   // Use the factory to handle both bert.cpp and llama.cpp
-   embedder = EmbedderFactory(model);
-#else
-   // Need to search since this logic is part of the factory above..
-   auto found = find_model(model, search_path);
-   if (found.second == GGML_TYPE::UNKNOWN) {
-     message_log (LOG_ERROR, "GGML model '%s' not resolved in %s", model.c_str(), search_path); 
-     return;
-   } 
+    std::shared_ptr<Field> get(const std::string& name,bool create) {
+        if (auto existing=fields.get(name)) return existing;
+        auto found=schmate::discover_vector_index(name,defaults);
+        const bool persisted=found.backend!=schmate::VectorBackend::None;
+        if (!persisted && (!create || search_only)) return {};
+        const auto id=found.config.model_name;
+        const auto hint=found.backend==schmate::VectorBackend::HNSW
+            ? std::optional{found.config.storage_type()} : std::nullopt;
+        auto located=schmate::locate_model(id,search_path,hint,defaults.model_name);
+        if (located.second==GGML_TYPE::UNKNOWN)
+            throw std::runtime_error("GGML model '"+id+"' not resolved in "+search_path);
 #if BERT_API_VERSION == 2
-   if (found.second == GGML_TYPE::GGML) {
-     message_log (LOG_ERROR, "Model '%s' uses obsolete format (GGML). Use GGUF.", model.c_str());
-   }
+        if (located.second==GGML_TYPE::GGML)
+            throw std::runtime_error("Obsolete GGML model: use GGUF");
 #endif
+        const auto path=std::filesystem::weakly_canonical(located.first).string();
+        auto model=models[path].lock();
+        if (!model) {
+            model=std::make_shared<SBertGGML>(path);
+            parent->RevalidateFileCache();
+        }
+        if (!model->ctx)
+            throw std::runtime_error("Embedding model did not initialize: "+path);
+        if (persisted && (model->model_name()!=id ||
+                          model->embedding_dim()!=found.dimension))
+            throw std::runtime_error("Embedding model differs from saved vector identity: "+name);
 
-   model = found.first;
-   embedder = std::make_unique<SBertGGML>(model);
+        // Weight pass-through is a creation preference, never an override
+        // of a persisted representation. HARE has its own numerical codec.
+        auto& effective=found.config;
+#if ENABLE_PASSTHROUGH
+        if (!persisted && !effective.selects_hare()) {
+            const auto q=get_model_quant(id);
+            if (q.first!=hnswlib::StorageType::FLOAT32) {
+                effective.set_storage_type(q.first);
+                effective.set_quantization(hnswlib::QuantMode::NONE);
+            }
+        }
 #endif
-   cfg->model_name = embedder->model_name();
+        effective.model_name=std::string(model->model_name());
+        if (!effective.validate())
+            throw std::runtime_error("Invalid vector configuration: "+name);
 
-   Parent->RevalidateFileCache(); // Work around should the libs have messed with handles!
+        if (!search_only && !defaults.cache_size && fields.size()==0 &&
+            defaults.insertion_policy==InsertionPolicy::Immediate &&
+            !effective.selects_hare())
+            fields.set_capacity(std::max<size_t>(1,
+                determine_optimal_hnsw_cache_size(effective,model->embedding_dim())));
+        auto field=std::make_shared<Field>(model,std::move(effective),name,
+                                           search_only,parent);
+        models[path]=model;
+        fields.put(name,field);
+        log_vector_free_memory("after embedding indexer initialization");
+        return field;
+    }
+};
 
-   // manager uses references to embedder? our manager takes embedder ref in constructor earlier.
-   size_t cache_size = embedder ? determine_optimal_hnsw_cache_size(*cfg, embedder->n_embd) : 0;
-   if (cfg->debug) LOG_DEBUG_S() << "Optimal Index Cache Size: " << cache_size;
-   if (embedder-> ctx) {
-
-#if USE_LRUCACHE
-     manager = std::make_unique<BertIndexManager>(*embedder, *cfg, cache_size, searchOnly, Parent);
-#else
-     manager = std::make_unique<BertIndexManager>(*embedder, *cfg, searchOnly, Parent);
-#endif
-  }
- }
-  dim = embedder ? embedder->embedding_dim() : 0;
-#if 1 /* MEMORY DEBUG */
-  log_vector_free_memory("after embedding indexer initialization");
-#endif
+EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, size_t Dimension)
+    : Parent(Parent_), dim(Dimension) {
+    // The raw-vector bridge is not yet implemented. Do not dereference
+    // a missing HnswConfig or masquerade as a ready bridge.
+    message_log(LOG_ERROR,"Raw vector indexing is not yet implemented");
 }
 
-bool EmbeddingIndexer::Ok() const
-{
-   volatile const void* self = this;
-   if (self == nullptr) {
-     message_log (LOG_ERROR,"EmbeddingIndexer:OK() called when self is null!");
-     return false;
-  }
-  // if Parent we should have an embedder.. if it was OK.. then manager
-  return  (Parent && embedder && manager);
+EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, const STRING& Datatype, bool searchOnly)
+    : Parent(Parent_) {
+    Logger::instance().setPrefix(_globalMessageLogger.get_prefix());
+    if (!Parent) return;
+    try {
+        const STRING section=Datatype.IsEmpty() ? STRING("Embedding") : Datatype;
+        const STRING project=Parent->ProfileGetString(section,"project");
+        ConfigLoader loader;
+        auto defaults=loader.load_with_project(project.toStdString());
+        if (defaults.model_name.empty()) {
+            const STRING model=Parent->ProfileGetString(section,"model");
+            defaults.model_name=model.IsEmpty() ? default_model : model.toStdString();
+        }
+        state=std::make_unique<State>(Parent,std::move(defaults),searchOnly);
+    } catch (const std::exception& e) {
+        message_log(LOG_ERROR,"Cannot initialize vector bridge: %s",e.what());
+        Parent->SetErrorCode(2);
+    }
 }
 
-
-
-
+bool EmbeddingIndexer::Ok() const {
+    return Parent && state;
+}
 
 // Make deleted in the Vector DB what is deleted in the re-Isearch index
-#ifdef MT_DELETE /* Do this parallel across the shards! */
-size_t EmbeddingIndexer::deleteDeleted(const STRING &filename)
-{
-    size_t deleted_count = 0;
-    if (manager) {
-        const std::string name        = filename.toStdString();
-
-        // Get the index once, single-threaded, before launching futures
-        auto              index       = manager->get(name);
-
-        if (!index) return 0;
-        // HARE uses authoritative MDT deletion checks on returned hits,
-        // not persistent graph tombstones or destructive OBN recycling.
-        if (index->is_hare()) return 0;
-        const size_t      shard_count = index->shard_count();
-
+size_t EmbeddingIndexer::deleteDeleted(const STRING& filename) {
+    if (!state) return 0;
+    try {
+        auto field=state->get(filename.toStdString(),false);
+        if (!field || field->index->is_hare()) return 0;
+        auto* index=field->index.get();
+        const size_t count=index->shard_count();
+        size_t deleted=0;
+#ifdef MT_DELETE
         std::vector<std::future<size_t>> futures;
-        futures.reserve(shard_count + 1);
-
-        for (size_t i = 0; i <= shard_count; i++) {
-            futures.push_back(std::async(std::launch::async,
-                [this, index, i]() {
-                    return index->removeDeletedElements(
-                        [this, index, i](size_t label) {
-                            const GPTYPE gp = index->get_sentence_id(label, i);
-                            return Parent->GetDocumentDeletedByGP(gp);
-                        }, i);
-                }));
+        futures.reserve(count);
+#endif
+        for (size_t i=0;i<count;++i) {
+            auto sweep=[this,index,i]() {
+                return index->removeDeletedElements([this,index,i](size_t label) {
+                    const GPTYPE gp=index->get_sentence_id(label,i);
+                    return Parent->GetDocumentDeletedByGP(gp);
+                },i);
+            };
+#ifdef MT_DELETE
+            futures.push_back(std::async(std::launch::async,sweep));
+#else
+            deleted+=sweep();
+#endif
         }
-
-        for (auto& f : futures) {
-            deleted_count += f.get();
-        }
+#ifdef MT_DELETE
+        for (auto& f : futures) deleted+=f.get();
+#endif
+        return deleted;
+    } catch (const std::exception& e) {
+        message_log(LOG_ERROR,"Vector deletion sweep failed: %s",e.what());
+        Parent->SetErrorCode(2);
+        return 0;
     }
-    return deleted_count;
 }
-
-#else // Serial 
-size_t  EmbeddingIndexer::deleteDeleted(const STRING &filename)
-{
-  size_t deleted_count = 0;
-  if (manager) {
-    const std::string  name = filename.toStdString();
-    auto               index       = manager->get(name);
-
-    if (!index) return 0;
-    if (index->is_hare()) return 0;
-    const size_t       shard_count = index->shard_count ();
-    // We need to handle all the shards!
-    for (size_t i = 0; i<= shard_count; i++) {
-     deleted_count += index->removeDeletedElements(
-      [this, index, i](size_t label) { 
-        const GPTYPE gp = index->get_sentence_id(label, i);
-	return Parent->GetDocumentDeletedByGP(gp); }, i);
-     }
-  }
-  return deleted_count;
-}
-#endif // MT
-
 
 // TODO: Implement the unified code (use TargetName) in the rest of
 // the library
 
 PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
 {
-    if (!manager) return nullptr;
+    if (!state) return nullptr;
 
     STRING fileStem;
     int field_id = Parent->GetMainDfdt()->GetFileNumber(fieldname);
@@ -319,19 +311,22 @@ PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
     // We now have both field_id and fileStem (which HNSW to search)
     const float       boost = 1.0f;
 
-    ShardedIndex* index=nullptr;
+    std::shared_ptr<State::Field> field;
     try {
-        index=manager->get(name);
+        field=state->get(name.name,false);
     } catch (const std::exception& e) {
         message_log(LOG_ERROR, "EmbeddingIndex::search: cannot open index: %s", e.what());
         Parent->SetErrorCode(2); // Temporary system error
         return nullptr;
     }
-    if (!index) {
+    if (!field) {
        message_log (LOG_ERROR, "EmbeddingIndex::search: index '%s' not found", fieldname.c_str()); 
        Parent->SetErrorCode(114); // "Unsupported Use attribute"
        return new IRSET (Parent); // No index -> Nothing to search -> Empty set
     }
+    auto* index=field->index.get();
+    const auto* cfg=&field->config;
+    dim=field->model->embedding_dim();
     IRESULT iresult;
 #if 1
     INDEX_ID  idx;
@@ -352,7 +347,14 @@ PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
     message_log(LOG_INFO, "[VectorSource] search field=%s backend=%s",
                 fieldname.c_str(), hare ? "HARE" : "HNSW");
 #endif
-    auto results = hare ? std::vector<SearchResult>{} : index->search(query.toStdString());
+    std::vector<SearchResult> results;
+    try {
+        if (!hare) results=index->search(query.toStdString());
+    } catch (const std::exception& e) {
+        message_log(LOG_ERROR,"Vector search failed: %s",e.what());
+        Parent->SetErrorCode(2);
+        return nullptr;
+    }
 
 #ifdef DEBUG
     std::cerr << "GOT " << results.size() << " hits" << std::endl;
@@ -492,29 +494,35 @@ PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
 
 // We generally call this with buffer, fieldname, GPStart and GPEnd
 bool EmbeddingIndexer::Append(const STRING& buffer, const STRING &fieldname, const FC& fc) {
-    if (manager) {
-      STRING fileStem;
-      int field_id = Parent->GetMainDfdt()->GetFileNumber(fieldname);
-      if (unified) {
-        fileStem = Parent->GetDbFileStem();
-      } else if (field_id > 0) {
-        fileStem = Parent->ComposeDbFn(field_id);
-      } else {
-        message_log (LOG_ERROR, "[EmbeddingIndex] Could not get a filename for '%s'. DFD Defect?", fieldname.c_str() );
-        Parent->SetErrorCode( 109 ); // "Database unavailable"
+    if (!state) return false;
+    STRING fileStem;
+    const int field_id=Parent->GetMainDfdt()->GetFileNumber(fieldname);
+    if (unified) {
+        fileStem=Parent->GetDbFileStem();
+    } else if (field_id>0) {
+        fileStem=Parent->ComposeDbFn(field_id);
+    } else {
+        message_log(LOG_ERROR,"[EmbeddingIndex] Could not get a filename for '%s'. DFD Defect?",
+                    fieldname.c_str());
+        Parent->SetErrorCode(109);
         return false;
-       }
-       const hnswlib::TargetName  name (fileStem.toStdString(), field_id);
-       // We now have both field_id and fileStem (which HNSW to search)
-       manager->append(name, buffer, fc.GetFieldStart(), (uint32_t)fc.Span());
     }
-    else return false;
-    return true;
+    const hnswlib::TargetName name(fileStem.toStdString(),field_id);
+    try {
+        auto field=state->get(name.name,true);
+        if (!field) return false;
+        dim=field->model->embedding_dim();
+        field->index->append(buffer,fc.GetFieldStart(),(uint32_t)fc.Span());
+        return true;
+    } catch (const std::exception& e) {
+        message_log(LOG_ERROR,"Vector append failed for '%s': %s",fieldname.c_str(),e.what());
+        Parent->SetErrorCode(109);
+        return false;
+    }
 }
 
-
 bool EmbeddingIndexer::Append(const STRING& buffer, uint64_t packed_metadata, const FC& fc) {
-    if (!manager) return false;
+    if (!state) return false;
 
     // 1. Extract the 16-bit field/path ID from the upper bits
     int field_id = static_cast<int>(packed_metadata >> 48);
@@ -547,13 +555,18 @@ bool EmbeddingIndexer::Append(const STRING& buffer, uint64_t packed_metadata, co
 
 
 
-bool EmbeddingIndexer::Clear(const STRING &Fieldname)
-{
-  if (manager) {
-      manager->clear(Fieldname.toStdString());
-      return true;
-  }
-  return false;
+bool EmbeddingIndexer::Clear(const STRING &Fieldname) {
+    if (!state) return false;
+    try {
+        auto field=state->get(Fieldname.toStdString(),false);
+        if (!field) return false;
+        field->index->clear();
+        return true;
+    } catch (const std::exception& e) {
+        message_log(LOG_ERROR,"Vector clear failed: %s",e.what());
+        Parent->SetErrorCode(2);
+        return false;
+    }
 }
 
 bool RemoveEmbeddingIndexFile(const STRING& path)
@@ -569,22 +582,18 @@ std::vector<SearchResult> EmbeddingIndexer::search(const std::string &filename, 
 */
 
 
-EmbeddingIndexer::~EmbeddingIndexer()
-{
-#if 1 /* MEMORY DEBUG */
-    log_vector_free_memory("before deferred graph replay / manager release");
-#endif
-    // Manager owns indexes and flushes queued vectors; it references the embedder.
-    manager.reset();
-#if 1 /* MEMORY DEBUG */
-    log_vector_free_memory("after manager release");
-#endif
-    embedder.reset();
-#if 1 /* MEMORY DEBUG */
-    log_vector_free_memory("after embedding model release");
-#endif
+EmbeddingIndexer::~EmbeddingIndexer() {
+    log_vector_free_memory("before deferred replay / field release");
+    if (state) {
+        try { state->fields.clear(); }
+        catch (const std::exception& e) {
+            message_log(LOG_ERROR,"Vector close/flush failed: %s",e.what());
+        }
+        // Each field destroys its index before its config/model.
+        state.reset();
+    }
+    log_vector_free_memory("after numerical fields / model release");
 }
-
 
 const char * EmbeddingIndexer::Description()
 {

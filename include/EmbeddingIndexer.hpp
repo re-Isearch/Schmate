@@ -44,6 +44,7 @@ public:
   bool Append(const STRING& buffer, uint64_t packed_metadata, const FC& fc);
 
 
+  // Bridge readiness only; no model, index or payload admission.
   bool Ok() const;
 
   bool Clear(const STRING &Fieldname);
@@ -61,20 +62,15 @@ public:
 
   PIRSET  search(const STRING &fieldname, const STRING &query);
 
+  // Last admitted model's dimension (zero before first text-field use).
   size_t embedding_dim() const { return dim;}
 
 private:
   IDBOBJ*  Parent;
   bool     unified = false;
   size_t   dim{0};
-  std::unique_ptr<hnswlib::HnswConfig> cfg;
-  std::unique_ptr<BertIndexManager> manager;
-#ifdef USE_EMBEDDER_FACTORY
-  std::unique_ptr<BaseEmbedder> embedder; 
-#else
-  std::unique_ptr<SBertGGML> embedder;
-#endif
-//  std::vector<SearchResult> search(const std::string &filename, const std::string &query);
+  struct State;
+  std::unique_ptr<State> state;
 } ;
 
 
