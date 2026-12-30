@@ -12,7 +12,7 @@ of other applications.
 
 <PRE>
 Standalone Schmate
-    owns text / offsets / vectors / HNSW lifecycle
+    owns text / offsets / vectors / numerical index lifecycle
     useful as an independent vector database
 
 Schmate + IB
@@ -21,14 +21,14 @@ Schmate + IB
     CoreQuarry supplies richer lexical/structural semantics
 </PRE>
 
-Its function in a single sentence: **SOTA Semantic search with SBERT/LLAMA.CPP + GGML Tensor Library + HNSWlib on steroids.**
+Its function in a single sentence: **Local semantic search with SBERT/llama.cpp and the GGML tensor library, using either enhanced HNSW or HARE, our graph-free numerical retrieval backend.**
 
 This system provides a sentence-embedding search engine built on:
 - SBERT (Sentence-BERT) model running via the ggml tensor library (no Python dependency)
-- HNSWlib for fast approximate nearest neighbor (ANN) retrieval
+- Two numerical access methods: enhanced HNSWlib for graph-based ANN retrieval and HARE for graph-free, packed-vector retrieval.
 - Memory-mapped offset files for persistent, efficient text–embedding linkage
 - A large range of state of the art quantization algorithms as well as optimized support for pre-quantised GGUF models.
-- Automatic sharding, flushing, and adaptive thresholding
+- Automatic HNSW sharding, flushing and adaptive search; HARE's immutable segments and deferred encoded appends
 - A power set of tools and a CLI: See tests/run_test.sh for usage.
 
 Not only does it include probably the most performat vector text engine currently available for use on local hardware  but also most likely the fullest featured. Its also 100% open source (Apache 2.0) "*no strings attached*".
@@ -42,50 +42,37 @@ For vectorization Our test M1-Pro chews through roughly 45 passages per second p
 As mentioned we support also Vukan and CUDA.  As a reference machine for CUDA we’ve chosen the  NVIDIA Jetson AGX Orin. It is an edge AI module delivering up to 275 TOPS of performance. It features configurable power consumption ranging from 15W to 75W depending on the model, and comes in 32GB and 64GBSystem-on-Module (SOM) configurations.
 On that platform we've clocked as much as 2x the performance of the M1Pro.
 
-## Functional Organization<PRE>
-                    ┌─────────────────┐
-                    │ EmbedderFactory │
-                    └────────┬────────┘
-                             │ creates
-                             ▼
-                    ┌─────────────────┐
-                    │  BaseEmbedder   │
-                    └───────┬─────────┘
-                            │
-              ┌─────────────┴─────────────┐
-              ▼                           ▼
-       ┌─────────────┐            ┌─────────────┐
-       │ SBertGGML   │            │LlamaEmbedder│
-       │ (bert.cpp)  │            │ (llama.cpp) │
-       └──────┬──────┘            └──────┬──────┘
-              └────────────┬─────────────┘
-                           │ embeddings
-                           ▼
-                 ┌──────────────────┐
-                 │ BertIndexManager │
-                 └────────┬─────────┘
-                          │
-                          ▼
-                  ┌───────────────┐
-                  │ ShardedIndex  │
-                  └───────┬───────┘
-                          │ manages
-                          ▼
-                   ┌────────────┐
-                   │ BertIndex  │
-                   └─────┬──────┘
-                         │ uses
-                         ▼
-                  ┌──────────────┐
-                  │ UnifiedIndex │
-                  └──────┬───────┘
-                         │
-                         ▼
-                  ┌──────────────┐
-                  │   HNSWLib    │
-                  └──────────────┘
+## Functional Organization
 
+<PRE>
+                EmbedderFactory
+                       |
+                  BaseEmbedder
+                   /        \
+             SBertGGML    LlamaEmbedder
+              (bert.cpp)   (llama.cpp)
+                   \        /
+                    embeddings
+                         |
+     Standalone manager / IB EmbeddingIndexer
+                         |
+                    ShardedIndex
+                         |
+                      BertIndex
+                    /          \
+             UnifiedIndex      HARE
+             (HNSWlib)       (graph-free)
+                    \          /
+             label / OffsetEntry / SentenceStore
+                         |
+          standalone text or IB source coordinates
 </PRE>
+
+The numerical backend is selected per persistent namespace. In IB, the
+model and numerical structures are opened lazily, only when a vector
+field is used. Both backends refer to the same original source
+coordinates; neither determines the granularity of the text ultimately
+retrieved.
 
 ## HNSW 
 
@@ -94,7 +81,57 @@ high-dimensional datasets. Originally published in 2016 [Efficient and robust ap
 
 Starting with Malkov's HNSWlib as a basis we significantly enhanced (adding among other features quantized spaces) and turbo-charged (including support for x86 and ARM SIMD) it while also adding efficient mmap-backed re-scoring and offset storage for text retrieval. Our system supports sharded HNSW indices, multiple search modes (kNN, radius, relative, adaptive, epsilon), deletion/undelete, merges, and incremental on-disk flushing. It also includes training for hyperparameter optimization.
 
-All code is implemented in modern C++17, optimized for macOS and Linux.
+The implementation uses modern C++ (C++20 for the integrated Schmate build), optimized for macOS and Linux.
+
+## HARE — graph-free numerical retrieval
+
+HARE is an alternative to HNSW, not an additional graph layered on top of it.
+It uses a SIMD-friendly scan of packed coarse signs and factors followed
+by residual refinement of a global candidate shortlist. The current
+backend uses squared L2 distance and a seeded Hadamard transform, with
+2–6 residual bits per dimension. Exhaustive refinement is also available.
+No HNSW graph, graph traversal, or original FP32 corpus is required.
+
+The persistent namespace is a `.hare` directory with a small
+`active.hman` manifest, the creation `config.bin`, and immutable
+segments containing packed numerical rows and their original label/offset
+associations. Encoded appends can be staged without loading the committed
+numerical corpus. Readers pin a generation and reuse unchanged segments.
+Append-only source namespaces are supported as an explicit policy;
+mutable namespaces support source-slot recycling under the existing
+coherence contract. Neither requires that IB divide information into
+fixed retrieval-sized documents or chunks.
+
+For a 1,024-dimensional embedding with six residual bits:
+
+| Representation | Bytes per numerical row |
+|---|---:|
+| Original FP32 embedding | 4,096 |
+| HARE packed numerical payload | 912 |
+| Bound label/offset metadata | 44 |
+| Combined HARE segment payload | 956 |
+
+These figures exclude headers, the OBN sidecar, pending queues, source
+text, model weights and runtime memory. GGUF weight quantization is
+independent of HARE's numerical encoding. The coarse scan and candidate
+refinement are CPU operations, leaving accelerators available for model
+inference.
+
+**Status (December 2026):** experimental, opt-in read/write support in
+the standalone and IB-integrated paths. Native indexing, search,
+coordinate-only results, explicit source retrieval and metadata
+inspection have been exercised on an Apple M1 Pro. HARE currently
+supports L2 kNN on power-of-two embedding dimensions (8–32768);
+graph-specific search modes, extra index-side normalization, Matryoshka
+truncation and original-vector rescoring are not supported. The
+managed IB path retains authoritative source deletion handling; a
+numerical row count is not a count of live IB records.
+
+See the [HARE research note](docs/HARE-research-note.md),
+[reader lifecycle](docs/HARE-bert-reader.md),
+[writer lifecycle](docs/HARE-bert-writer.md), and
+[persistent manifest format](docs/HARE-manifest-v1.md) for design,
+benchmarks, format details and current limitations.
 
 ## SBERT: bert.cpp, llama.cpp and the ggml tensor library
 <PRE>
@@ -247,7 +284,29 @@ Our architecture maps internal GGUF metadata string lookups (general.name and ge
 
 Build is via the CMAKE build system. Pre-requisite (min) is the bert.cpp code in the 3rdParty folder (from the base directory of CoreQuarry).  Since we support other bert.cpp and llama.cpp as well as their different ggml tensor libraries the default is to link from the build directory. This libschmate.dylib (MacOS) or libschmate.so (Linux) should then be copied into a suitable directory for linking. 
 
-When building IB (re-Isearch) make sure that the VECTOR_INDEX is defined..
+When building IB (re-Isearch), enable vector support with
+`-DBUILD_VECTOR_INDEX=ON` (sets `VECTOR_INDEX`; normally selected by
+the integrated CoreQuarry build).
+
+To enable experimental HARE in an integrated checkout with compatible
+IB and Schmate revisions:
+
+```sh
+# From the CoreQuarry root
+cmake -S . -B build \
+  -DBUILD_VECTOR_INDEX=ON \
+  -DSCHMATE_BUILD_ENERGY_TESTS=ON \
+  -DSCHMATE_ENABLE_HARE_READER=ON \
+  -DIB_BUILD_SCORING_TESTS=ON
+cmake --build build -j 4
+ctest --test-dir build/Schmate --output-on-failure
+ctest --test-dir build/ib --output-on-failure
+```
+
+The existing HARE build option enables both reader and writer despite
+its historical name. The HNSW-only build remains the default. HARE is
+currently built on supported POSIX GNU/Clang configurations; its
+libraries are supplied by the energy-test configuration.
 
 ## Quantization Algorithms supported (Added to HNSWlib)
 
@@ -361,10 +420,13 @@ It provides the following 3 main methods to re-Isearch:
 2) <pre>PIRSET  search(const STRING &fieldname, const STRING &query)</pre>
 3) <pre>size_t deleteDeleted(const STRING &fieldname)</pre>
 
-If during a HNSW search a deleted record is encountered it get automatically deleted from the HNSW index.  
-Should the number of deleted vectors surpass a cutoff, the search is re-run (now with the just encountered deleted elements also marked in the HNSW index as deleted).
-
-Since the HNSW index can return many deleted elements from the perspective of the re-Isearch index, we need to sometimes make sure that the HNSW index also marks the deleted as deleted. That's the function of the 3rd method: literally to delete in the HNSW index the deleted from the re-Isaerch index.
+IB remains the authority for source coordinates and logical record
+deletion. Its normal numerical searches return coordinates without
+reconstructing source text; explicit presentation retrieves the selected
+source through the existing peer-content bridge. The HNSW route retains
+its graph deletion/maintenance hooks. HARE does not mutate a graph or
+persist an IB deletion mask; it filters source visibility and uses
+query-local deletion feedback. The HARE bulk deletion sweep is a no-op.
 
 ### Startup.
 
@@ -384,9 +446,32 @@ It then loads the HNSW Configuration in the order:
 3) Project config - myproject/config.bin (project-specific, if specified)
 
 The old hnsw_config.bin filenames remain fallbacks at the corresponding level.
-For virgin namespaces M=0 selects HARE (when enabled), M>0 selects HNSW.
-Existing fields use their persisted metadata, even if defaults select another backend.
-Model and numerical structures are admitted only when that field is used.
+For a new namespace, set `M=0` in the existing config editor to select
+HARE (when enabled), or `M>0` for HNSW. For HARE use L2 kNN, matching
+power-of-two dimensions, and a candidate budget at least as large as k
+in two-stage mode. Graph ef and capacity settings do not govern HARE.
+
+Existing fields use persisted metadata before current creation defaults:
+a `.hix` namespace selects HNSW and a `.hare` namespace selects HARE.
+Their stored model identity and codec must match the opened model and
+index. Both backends under the same physical field stem are an error,
+not a migration. Use different field names to create both over the same
+source span. Models and numerical structures are admitted only when the
+corresponding field is used.
+
+Canonical IB field datatypes are `vector`, `vector_2`, `vector_3`
+(and `vector_raw` for the raw-vector datatype); the historical HNSW
+names remain aliases, not backend selectors. Raw-vector support is not
+a claim that every HARE operation accepts pre-computed vectors.
+
+The IB tools `Ihix` / `quarry hix` and `Ihare` / `quarry hare`
+inspect the respective persistent namespaces without loading a model or
+numerical corpus. Ihare reports manifest generation, segment sizes,
+codec, source policy and saved model identity. Its optional
+`--audit-metadata` reads only the bound offset companions; it does not
+verify the numerical files. Both tools can explicitly reconstruct an
+IB source by label or GP/span using the shared source bridge. Stop
+writers before inspecting mutable OBN slots.
 
 This design allows us to build searchable indexes using different embedding models by exploiting virtual targets: recall a single searchable virtual index can contain up to 255 physical indexes.
 
