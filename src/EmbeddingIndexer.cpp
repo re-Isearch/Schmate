@@ -593,7 +593,15 @@ bool EmbeddingIndexer::Clear(const STRING &Fieldname) {
 
 bool RemoveEmbeddingIndexFile(const STRING& path)
 {
-  return ShardedIndex::unlink(path.toStdString()) ;
+    // Called by IB's destructive offline database rebuild, not search
+    // or logical record deletion. Do not let an exception escape KillAll.
+    try {
+        if (ShardedIndex::retire(path.toStdString())) return true;
+        message_log(LOG_ERROR,"Could not remove vector index '%s'",path.c_str());
+    } catch (const std::exception& e) {
+        message_log(LOG_ERROR,"Could not retire vector index '%s': %s",path.c_str(),e.what());
+    }
+    return false;
 }
 
 /*

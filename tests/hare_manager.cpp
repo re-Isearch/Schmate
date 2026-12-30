@@ -260,6 +260,76 @@ void audit_config_creation() {
     }
 }
 
+void audit_retirement() {
+    namespace fs=std::filesystem;
+    const TempDir tmp;
+    const auto name=(tmp.path/"field").string();
+    const auto root=fs::path(name+".hare");
+    const auto neighbor=(tmp.path/"field-other.hare");
+    fs::create_directory(neighbor);
+    { std::ofstream out(neighbor/"keep"); out<<"unrelated"; }
+    require(ShardedIndex::retire(name),"missing retirement not idempotent");
+    MockEmbedder model;
+    HnswConfig cfg;
+    cfg.M=0;
+    cfg.set_metric(Metric::L2);
+    cfg.hare.residual=HareResidual::R6;
+    cfg.hare.seed=42;
+    cfg.hare.candidates=8;
+    cfg.default_k=1;
+    cfg.max_tokens_per_chunk=4;
+    {
+        BertIndexManager writer(model,cfg,1,false);
+        writer.append(name,"right first",101);
+        writer.flush(name);
+        const auto manifest=ManifestStore(root).read();
+        bool refused=false;
+        try { (void)ShardedIndex::retire(name); }
+        catch (const std::exception&) { refused=true; }
+        require(refused && fs::exists(name+".obn") &&
+                ManifestStore(root).read().generation==manifest.generation,
+                "busy retirement modified namespace");
+    }
+    bool refused=false;
+    try { (void)ShardedIndex::unlink(name); }
+    catch (const std::logic_error&) { refused=true; }
+    require(refused && fs::exists(root),"ordinary graph unlink retired HARE");
+    const auto before=model.calls+model.batch_calls;
+    require(ShardedIndex::retire(name) && ShardedIndex::retire(name) &&
+            !fs::exists(root) && !fs::exists(name+".obn") &&
+            !fs::exists(name+".txt") && fs::exists(neighbor/"keep") &&
+            model.calls+model.batch_calls==before,"offline retirement failed");
+    {
+        BertIndexManager writer(model,cfg,1,false);
+        writer.append(name,"left new",202);
+        writer.flush(name);
+    }
+    const auto rebuilt=ManifestStore(root).read();
+    require(rebuilt.entries.size()==1 && rebuilt.entries[0].rows==1,
+            "rebuild reused old rows");
+    {
+        BertIndexManager reader(model,cfg,1,true);
+        HareReadLimits limits; limits.pageable=true;
+        reader.set_hare_read_limits(limits);
+        require(reader.knn(name,"left",1).front().sentence_id==202,
+                "retired source returned after rebuild");
+    }
+    const auto bad=(tmp.path/"bad").string();
+    fs::create_directory_symlink(neighbor,bad+".hare");
+    refused=false;
+    try { (void)ShardedIndex::retire(bad); }
+    catch (const std::exception&) { refused=true; }
+    require(refused && fs::exists(neighbor/"keep"),"retirement followed symlink");
+    fs::remove(bad+".hare");
+    fs::create_directory(bad+".hare");
+    { std::ofstream out(bad+".obn"); out<<"keep"; }
+    refused=false;
+    try { (void)ShardedIndex::retire(bad); }
+    catch (const std::exception&) { refused=true; }
+    require(refused && fs::exists(bad+".hare") && fs::exists(bad+".obn"),
+            "invalid manifest retirement removed data");
+}
+
 void audit_append_only() {
     namespace fs=std::filesystem;
     using Lock=hnswlib::hare::detail::SourceStateLock;
@@ -765,6 +835,7 @@ int main() {
         audit();
         audit_writer();
         audit_config_creation();
+        audit_retirement();
         audit_append_only();
         std::cout << "HARE manager: configured creation, model identity, revision-cached source views, deletion retries, LRU rotation and recycling passed\n";
         return 0;
