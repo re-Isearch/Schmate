@@ -1,5 +1,6 @@
 // Standalone session policy: HIX representation wins, but no implicit rebuild.
 #include "StandaloneIndexSessions.hpp"
+#include "ConfigBuilder.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -107,6 +108,27 @@ int main() {
     require(::mkdtemp(temp.data()) != nullptr, "cannot make temp directory");
     fs::current_path(temp);
     test_compiled_model_map(fs::current_path());
+
+    // Exercise canonical user config precedence without touching a real home.
+    {
+        const char* previous=std::getenv("HOME");
+        const std::optional<std::string> old_home=previous
+            ? std::optional<std::string>(previous) : std::nullopt;
+        require(::setenv("HOME",temp.c_str(),1)==0,"test HOME");
+        fs::create_directory(".ib");
+        HnswConfig legacy;
+        legacy.M=4;
+        require(legacy.save_to_file(".ib/hnsw_config.bin"),"legacy default save");
+        ConfigLoader loader("absent-global.bin");
+        require(loader.load_with_project("").M==4,"legacy default fallback");
+        HnswConfig canonical;
+        canonical.M=0;
+        canonical.set_metric(Metric::L2);
+        require(loader.save_local(canonical),"canonical default save");
+        require(loader.load().M==0,"canonical default did not override legacy");
+        if (old_home) ::setenv("HOME",old_home->c_str(),1);
+        else ::unsetenv("HOME");
+    }
 
     HnswConfig defaults;
     defaults.model_name = "default-model";

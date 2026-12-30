@@ -233,12 +233,34 @@ EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, const STRING& Datatype, bool
     Logger::instance().setPrefix(_globalMessageLogger.get_prefix());
     if (!Parent) return;
     try {
-        const STRING section=Datatype.IsEmpty() ? STRING("Embedding") : Datatype;
-        const STRING project=Parent->ProfileGetString(section,"project");
+        // The datatype is a model slot, not a backend selector. Preserve
+        // both old and new IB spellings during the coordinated rename.
+        auto option=[&](const char* key) -> STRING {
+            auto first=[&](std::initializer_list<const char*> sections) -> STRING {
+                for (const auto* section : sections) {
+                    const STRING value=Parent->ProfileGetString(section,key);
+                    if (!value.IsEmpty()) return value;
+                }
+                return STRING();
+            };
+            switch (INT(FIELDTYPE(Datatype))) {
+                case FIELDTYPE::db_hnsw:
+                    return first({"VECTOR","HNSW"});
+                case FIELDTYPE::db_hnsw2:
+                    return first({"VECTOR_2","VECTOR2","HNSW2","HNSW_2"});
+                case FIELDTYPE::db_hnsw3:
+                    return first({"VECTOR_3","VECTOR3","HNSW3","HNSW_3"});
+                case FIELDTYPE::db_hnsw_raw:
+                    return first({"VECTOR_RAW","HNSW_RAW"});
+                default:
+                    return Parent->ProfileGetString(
+                        Datatype.IsEmpty() ? STRING("Embedding") : Datatype,key);
+            }
+        };
         ConfigLoader loader;
-        auto defaults=loader.load_with_project(project.toStdString());
+        auto defaults=loader.load_with_project(option("project").toStdString());
         if (defaults.model_name.empty()) {
-            const STRING model=Parent->ProfileGetString(section,"model");
+            const STRING model=option("model");
             defaults.model_name=model.IsEmpty() ? default_model : model.toStdString();
         }
         state=std::make_unique<State>(Parent,std::move(defaults),searchOnly);
@@ -598,8 +620,10 @@ EmbeddingIndexer::~EmbeddingIndexer() {
 const char * EmbeddingIndexer::Description()
 {
   return "Embedding .ini Options:\n"
-" [HNSW | HNSW_2 | HNSW_3 | HNSW_RAW]\n"
-" project=<Schmate configuration>\n";
+" [VECTOR | VECTOR_2 | VECTOR_3 | VECTOR_RAW]\n"
+" project=<directory containing config.bin>\n"
+" model=<GGUF model (if not supplied by config)>\n"
+" Legacy HNSW section names are accepted. Backend is selected by persisted metadata or M on creation.\n";
 }
 
 

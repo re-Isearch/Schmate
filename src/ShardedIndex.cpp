@@ -818,6 +818,8 @@ schmate::VectorDiscovery schmate::discover_vector_index(
         }
     }
     auto config=config_for_index(defaults,first);
+    // A HARE creation template's research settings are irrelevant to HIX.
+    if (defaults.selects_hare()) config.hare=HareConfig{};
     if (!config.ef_search) config.ef_search=first->ef_ ? first->ef_ : 64;
     if (centroid_k) {
         config.rabitq_centroid_k=centroid_k;

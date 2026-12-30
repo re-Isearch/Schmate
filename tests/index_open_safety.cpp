@@ -86,6 +86,18 @@ int main() {
             require(reader.get("original") && !reader.get("original")->is_hare(),
                     "discovered HIX did not reopen");
         }
+        {
+            BertIndexManager writer(embedder,saved.config,1,false);
+            writer.append("original","Append after changing creation defaults",102);
+            writer.flush("original");
+        }
+        require(fs::exists("original.hix") && !fs::exists("original.hare"),
+                "HIX append changed backend");
+        {
+            BertIndexManager reader(embedder,saved.config,1,true);
+            require(reader.knn("original","sentence",2).size()==2,
+                    "HIX append after discovery lost a row");
+        }
         fs::create_directory("original.hare");
         bool rejected=false;
         try { (void)schmate::discover_vector_index("original",defaults); }

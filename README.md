@@ -368,19 +368,25 @@ Since the HNSW index can return many deleted elements from the perspective of th
 
 ### Startup.
 
-It reads the Section "Embedding" in the database configuration (db.ini)
-for the project directory ("project").
+It reads the vector datatype section in the database configuration (db.ini):
+[VECTOR], [VECTOR_2], [VECTOR_3], or the corresponding legacy HNSW section.
+For a project-specific configuration, specify the directory containing config.bin:
 
- [Embedding]
+ [VECTOR]
 
  project=&lt;directory where the project files are located&gt;
 
 Example: project = myproject
 
 It then loads the HNSW Configuration in the order:
-1) Global config - /etc/schmate/config.bin (system defaults)
-2) Local config - ~/.schmate/config.bin (user preferences)
-3) Project config - myproject/config.bin (project-specific)
+1) Global config - /etc/ib/vector_config.bin (system defaults)
+2) Local config - ~/.ib/vector_config.bin (user preferences)
+3) Project config - myproject/config.bin (project-specific, if specified)
+
+The old hnsw_config.bin filenames remain fallbacks at the corresponding level.
+For virgin namespaces M=0 selects HARE (when enabled), M>0 selects HNSW.
+Existing fields use their persisted metadata, even if defaults select another backend.
+Model and numerical structures are admitted only when that field is used.
 
 This design allows us to build searchable indexes using different embedding models by exploiting virtual targets: recall a single searchable virtual index can contain up to 255 physical indexes.
 

@@ -209,6 +209,16 @@ void audit_config_creation() {
         require(reader.knn(name,"right",1).front().sentence_id==101,
                 "metadata-driven HARE reopen");
     }
+    {
+        HnswConfig defaults;
+        auto identity=schmate::discover_vector_index(name,defaults);
+        BertIndexManager writer(model,identity.config,1,false);
+        writer.append(name,"right third",103);
+        writer.flush(name);
+    }
+    require(!fs::exists(name+".hix") &&
+            ManifestStore(name+".hare").read().entries.size()==2,
+            "HARE append after discovery changed backend or lost batch");
     // Same-dimensional different models must fail before source writes.
     MockEmbedder wrong; wrong.name="different-model";
     reject([&]{ ShardedIndex bad(wrong,saved,name,true,nullptr,
