@@ -80,11 +80,13 @@ ShardedIndex & BertIndexManager::getOrCreate(const std::string &name, size_t ide
 //std::cerr << "CFG Storage XXXX = " << storage_type_to_string(cfg.storage_type()) << std::endl;
         InsertionPolicy policy = insertion_policy;
         // Pass the policy before construction so existing .hix graphs stay unloaded.
-        auto new_index = std::make_shared<ShardedIndex>(embedder, cfg, name, searchOnly, opaque_ptr, policy);
+        auto new_index = std::make_shared<ShardedIndex>(embedder, cfg, name, searchOnly, opaque_ptr, policy, hare_read_limits_, hare_write_limits_);
         index_cache.put(name, new_index);
 	new_index->set_base_dir(base_dir);
         return *new_index;
     }
+    if (cfg.selects_hare() && !idx->is_hare())
+        throw std::invalid_argument("M=0 cannot reinterpret a cached HNSW namespace");
     return *idx;
 }
 
@@ -97,9 +99,13 @@ BertIndexManager::BertIndexManager(SBertGGML & e, hnswlib::HnswConfig &c, bool s
 
 ShardedIndex& BertIndexManager::getOrCreate(const std::string & name, size_t identity) {
     auto it = indexes.find(name);
-    if (it != indexes.end()) return *it->second;
+    if (it != indexes.end()) {
+        if (cfg.selects_hare() && !it->second->is_hare())
+            throw std::invalid_argument("M=0 cannot reinterpret a cached HNSW namespace");
+        return *it->second;
+    }
     // create new
-    indexes[name] = std::make_unique<ShardedIndex>(embedder, cfg, name, searchOnly, opaque_ptr, insertion_policy);
+    indexes[name] = std::make_unique<ShardedIndex>(embedder, cfg, name, searchOnly, opaque_ptr, insertion_policy, hare_read_limits_, hare_write_limits_);
     indexes[name]->set_base_dir(base_dir);
 
     return *indexes[name];

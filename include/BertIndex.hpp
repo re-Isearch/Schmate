@@ -11,28 +11,21 @@
 #include "AdaptiveSearchController.hpp"
 #include "FileStreamCache.hpp"
 #include "SentenceStore.hpp"
+#include "SearchResult.hpp"
 
 #include <unordered_map>
+#include <unordered_set>
+#include <functional>
 #include <string>
 #include <fstream>
 #include <iostream>
 #include <atomic>
 #include <cstdint>
 #include <vector>
+#include <optional>
 #include <fstream>
 
-struct SearchResult {
-    float score;
-    int64_t file_start;
-    int64_t file_end;
-    size_t label;
-    int token_start;
-    int token_end;
-    int64_t sentence_id;
-    int32_t span;
-    uint32_t shard;
-    std::string text; // optional
-};
+namespace hnswlib::hare { class SourceView; class DurableAppend; class PinnedGeneration; }
 
 struct Chunk {
     std::string text;
@@ -58,6 +51,34 @@ friend class ShardedIndex;
     hnswlib::Metric metric = hnswlib::Metric::L2;
 
     std::unique_ptr<hnswlib::UnifiedIndex> index;
+    // Identical class layout with or without the optional reader library.
+    std::shared_ptr<const hnswlib::hare::SourceView> hare_view_;
+    // Queue ownership outlives the source/offset handles declared below.
+    std::shared_ptr<hnswlib::hare::DurableAppend> hare_queue_;
+    bool hare_batch_finished_=false;
+    bool hare_managed_writer_=false;
+    bool hare_append_only_=false;
+    void ensure_hare_batch(size_t rows);
+    bool hare_batch_poisoned_=false;
+    std::unordered_set<size_t> hare_pending_labels_;
+    void require_graph_operation() const;
+    size_t allocate_label_internal();
+    void validate_hare_pending();
+    // Cache reuse is private to the managed reader's fixed all-true
+    // source predicate and unchanged admission limits. Public captures
+    // always evaluate their supplied predicate afresh under the source
+    // lock. A managed dense-label capture may copy a bounded OBN prefix
+    // and finish mask construction after releasing that lock.
+    static std::shared_ptr<const hnswlib::hare::SourceView> capture_hare_view_impl(
+        const std::string& name,
+        std::shared_ptr<const hnswlib::hare::PinnedGeneration> pin,
+        size_t max_staged_bytes,size_t max_metadata_bytes,
+        const std::function<bool(size_t,const OffsetEntry&)>& visible,
+        const std::shared_ptr<const hnswlib::hare::SourceView>& previous,
+        std::optional<uint64_t>& revision,
+        std::optional<size_t> copy_prefix);
+    size_t append_hare_chunk(const Chunk& chunk,const std::vector<float>& embedding,
+                            int64_t sid,uint32_t span);
 
     std::string path_dir; // Directory
     std::string name;
@@ -105,6 +126,57 @@ public:
     BertIndex(SBertGGML & emb, hnswlib::HnswConfig & c, const std::string & n,
 	bool searchOnly = false, void *ptr = nullptr,
         InsertionPolicy policy = InsertionPolicy::Immediate);
+
+    // Explicit read-only route. Caller supplies a consistent source view
+    // and establishes model, preprocessing and source provenance.
+    struct HareReadOnly {
+        std::shared_ptr<const hnswlib::hare::SourceView> view;
+    };
+    BertIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& n,
+              HareReadOnly reader,void* ptr=nullptr);
+    bool is_hare_reader() const noexcept { return bool(hare_view_); }
+    // Explicit deferred batch in a dedicated name+".hare" root already
+    // initialized by ManifestStore. nullopt resumes a pending batch.
+    // One owner until destruction; flush finishes the batch.
+    // Published slots may be cleared/recycled; pending slots are protected.
+    // No implicit destructor flush, undelete or writer search.
+    struct HareWriteBatch {
+        size_t max_staged_bytes;
+        size_t max_metadata_bytes;
+        std::optional<std::string> new_name;
+        // Managed mode atomically resumes or creates under the owner
+        // lock. Flush can be followed by another append; rotate only at
+        // whole-source boundaries. Explicit batch behavior is unchanged.
+        bool managed=false;
+    };
+    BertIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& n,
+              HareWriteBatch batch,void* ptr=nullptr);
+    bool is_hare_writer() const noexcept { return bool(hare_queue_); }
+
+    // Capture a current numerical pin and OBN visibility at a safe point
+    // of this single-writer batch (no concurrent operations on it).
+    // Pending, not-yet-published labels are suppressed even when their
+    // replacement has identical source coordinates. The caller supplies
+    // source-level visibility and guarantees source lifetime as before.
+    std::shared_ptr<const hnswlib::hare::SourceView> capture_hare_view(
+        std::shared_ptr<const hnswlib::hare::PinnedGeneration> pin,
+        const std::function<bool(size_t,const OffsetEntry&)>& visible) const;
+
+    // Independent reader capture of a dedicated writable HARE namespace.
+    // Pin numerical bundles first, outside the source-state lock. This
+    // call attempts a shared lock, validates the current manifest and
+    // pending queue, and copies visibility from a fresh read-only OBN.
+    // Busy state or a changed manifest requires retry/refresh. No owner
+    // lock and no mutation of the queue, OBN or manifest. The permanent
+    // source lock inode may be created on its first use.
+    // Budgets apply to pending code/metadata, not the pinned corpus.
+    // Caller establishes external source consistency/lifetime; the
+    // predicate must not reenter writer operations while capture runs.
+    static std::shared_ptr<const hnswlib::hare::SourceView> capture_hare_view(
+        const std::string& name,
+        std::shared_ptr<const hnswlib::hare::PinnedGeneration> pin,
+        size_t max_staged_bytes,size_t max_metadata_bytes,
+        const std::function<bool(size_t,const OffsetEntry&)>& visible);
     ~BertIndex();
 
     const std::string      model_ident() const;
@@ -137,6 +209,7 @@ public:
 
     void set_opaque_ptr(void *ptr) {
       if (ptr == opaque_ptr) return;
+      require_graph_operation();
       close_sentences();
       opaque_ptr = ptr; // Select the new backend before recreating the store.
       if (!open_sentences())
@@ -177,6 +250,41 @@ public:
     std::vector<SearchResult> search(const std::string & query, size_t ef_override=0); // Use config
 
     std::vector<SearchResult> knn(const std::string & query, size_t k=0, size_t ef_override=0);
+
+    // Explicit HARE-only lazy source deletion feedback. Inspect each
+    // batch of public hits (e.g. group by IB MDT record) and return only
+    // labels discarded from that batch. The callback also sees an empty
+    // batch on exhaustion. No writes or persistent deletion state.
+    // Retry at the existing deletion_threshold_pc, fixed from the first
+    // batch; max_retries counts additional searches (zero = filter only).
+    // The query embedding and generation stay fixed for the whole call.
+    // Feedback is call-local; do not mutate cfg or reenter the reader
+    // from the callback. Ordinary HNSW retrieval does not use this API.
+    using DeletionFeedback=std::function<std::vector<size_t>(
+        const std::vector<SearchResult>&)>;
+    std::vector<SearchResult> knn_with_deletion_feedback(
+        const std::string& query,const DeletionFeedback& deleted_labels,
+        size_t max_retries,size_t k=0);
+
+    // Explicit HARE-only retained-shortlist experiment. Source eligibility
+    // is checked on pinned coordinates before text retrieval, in refined
+    // order, until k eligible hits or exhaustion of the configured C.
+    // One embedding and numerical scan; no persistent suppression. The
+    // callback must not reenter the reader or mutate its configuration.
+    using SourceFilter=std::function<bool(size_t,const OffsetEntry&)>;
+    std::vector<SearchResult> knn_with_source_filter(
+        const std::string& query,const SourceFilter& visible,size_t k=0);
+    // Source-aware coarse selection: one scan and one inference, with
+    // the same stable query-local callback contract as above. The callback
+    // sees competitive coarse rows in physical order, not ranked results.
+    std::vector<SearchResult> knn_with_competitive_filter(
+        const std::string& query,const SourceFilter& visible,size_t k=0);
+private:
+    std::vector<SearchResult> hare_knn_source_filter_impl(
+        const std::string& query,const SourceFilter& visible,size_t k,bool competitive);
+    std::vector<SearchResult> hare_knn_impl(const std::string& query,size_t k,
+        const DeletionFeedback* feedback,size_t max_retries);
+public:
     std::vector<SearchResult> radius(const std::string & query, float minScore=-1.0f, size_t ef_override=0);
     std::vector<SearchResult> relative(const std::string & query, float alpha=-1.0f, size_t maxK= 0, size_t ef_override=0);
     std::vector<SearchResult> adaptive(const std::string & query, float alpha=-1.0f,

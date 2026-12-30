@@ -43,6 +43,25 @@ public:
     // the complete field, whereas a file store returns just one chunk.
     virtual std::string get(const OffsetEntry& e) = 0;
 
+    // Retrieval output policy, independent of storage ownership. A
+    // coordinate-based host such as IB resolves and presents its own
+    // hits; it needs no passage bytes during numerical search. Other
+    // backends retain the existing text-bearing result contract.
+    virtual bool include_search_text() const noexcept { return true; }
+
+    // True means the result may be emitted. In coordinate-only mode
+    // deliberately empty text is valid, and get() is never called.
+    // Text-bearing mode retains the existing empty-read omission rule.
+    // Explicit get()/get_source() are unaffected by this policy.
+    bool populate_search_text(const OffsetEntry& e,std::string& text) {
+        if (!include_search_text()) {
+            text.clear();
+            return true;
+        }
+        text=get(e);
+        return !text.empty();
+    }
+
     // Retrieve the complete logical source ONCE, irrespective of how many
     // vector labels were created from it. The caller collects entries for the
     // same logical source (and, for IB, the same field coordinates).
@@ -222,7 +241,8 @@ public:
 
     void flush() override {
         std::lock_guard<std::mutex> lock(io_mutex);
-        if (fd && !read_only) std::fflush(fd);
+        if (fd && !read_only && std::fflush(fd) != 0)
+            throw std::runtime_error("Cannot flush sentence store");
     }
 };
 

@@ -124,6 +124,7 @@ void UnifiedIndex::create_quantized_space() {
 }
 
 void UnifiedIndex::create_index() {
+    if (!M_) throw std::invalid_argument("M=0 selects HARE, not an HNSW graph");
     if (!space_) create_space();
     index_ = std::make_unique<HierarchicalNSW<float>>( space_.get(), max_elements_, M_, ef_construction_);
 }
@@ -136,6 +137,7 @@ void UnifiedIndex::create_index() {
 
 #if DELAY_ALLOC == 1
 UnifiedIndex::UnifiedIndex(const UnifiedIndexMeta& meta) : meta_(meta) {
+  if (!M_) throw std::invalid_argument("M=0 selects HARE, not an HNSW graph");
   normalize_ =  (metric_ == Metric::Cosine);
   vector_storage_.set_dim(dim_);
   vector_storage_.set_storage_mode(storage_mode_);
@@ -161,6 +163,7 @@ UnifiedIndex::UnifiedIndex(size_t dim, size_t max_elements,
     bin_mode_ = spec.mode_;
     enable_rescoring_ = enable_rescoring && (storage_mode_ != VectorStorageMode::DISABLED);
 
+    if (!M) throw std::invalid_argument("M=0 selects HARE, not an HNSW graph");
     M_ = M;
     ef_construction_ = ef_construction;
     ef_ = 10;
@@ -186,6 +189,7 @@ UnifiedIndex::UnifiedIndex(size_t dim, size_t max_elements, Metric metric,
     bin_mode_ = bin_mode;
     enable_rescoring_ = enable_rescoring && (storage_mode_ != VectorStorageMode::DISABLED);
 
+    if (!M) throw std::invalid_argument("M=0 selects HARE, not an HNSW graph");
     M_ = M;
     ef_construction_ = ef_construction;
     ef_ = 10;
@@ -752,8 +756,8 @@ void UnifiedIndex::require_compatible_metadata(const UnifiedIndexMeta& saved,
         throw std::runtime_error("Incompatible HIX '" + path + "': " + reason);
     };
 
-    if (saved.dim_ == 0 || saved.max_elements_ == 0)
-        reject("invalid saved dimension or capacity");
+    if (saved.dim_ == 0 || saved.max_elements_ == 0 || saved.M_ == 0)
+        reject("invalid saved dimension, capacity or M");
     if (saved.matryoshka_dim_ > saved.dim_)
         reject("saved Matryoshka dimension exceeds the embedding dimension");
     switch (saved.metric_) {

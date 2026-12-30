@@ -5,6 +5,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <limits>
+#include <optional>
+#include <cstdint>
 
 // Both strategies write a NEW index namespace; neither rewrites source
 // shards or silently publishes a replacement of live .hix/.obn/.txt files.
@@ -12,6 +15,30 @@ enum class ShardMergePath {
     FastReuseFp32 = 0,  // Same embedding model; no inference, new HNSW/codebook
     RebuildWithModel = 1, // Reconstruct source text and run target embedder anew
     FastReusePacked = 2   // Compatible PASS packed bytes; no requantization or inference
+};
+
+// Runtime admission limits for existing HARE namespaces. No HNSW
+// max_elements reservation or serialized config fields. Defaults add no
+// cap beyond format/address-space checks. Coarse locking is the default.
+struct HareReadLimits {
+    size_t max_payload_bytes=std::numeric_limits<size_t>::max();
+    size_t max_metadata_bytes=std::numeric_limits<size_t>::max();
+    size_t max_pending_code_bytes=std::numeric_limits<size_t>::max();
+    size_t max_pending_metadata_bytes=std::numeric_limits<size_t>::max();
+    bool pageable=false;
+    // Reuse a source capture only with unchanged manifest and revision.
+    // Disable for diagnostic scans or if an older writer can still open
+    // this namespace (all normal cooperating writers are revision-aware).
+    bool cache_source_visibility=true;
+};
+
+// Runtime budgets for one encoded batch, never for the entire corpus.
+struct HareWriteLimits {
+    size_t max_staged_bytes=64u*1024u*1024u;
+    size_t max_metadata_bytes=8u*1024u*1024u;
+    // Opt in on creation, or require an existing append-only namespace.
+    // Default callers still honor a persisted append-only policy.
+    bool append_only=false;
 };
 
 class ShardedIndex {
@@ -28,11 +55,46 @@ class ShardedIndex {
     bool adaptive_defer = false;
 
     mutable std::mutex mtx;
+    // One logical shard, with a stable BertIndex object across refresh.
+    bool hare_reader_=false;
+    bool hare_writer_=false;
+    bool hare_append_only_=false;
+    HareReadLimits hare_limits_;
+    std::shared_ptr<const hnswlib::hare::PinnedGeneration> hare_pin_;
+    std::optional<uint64_t> hare_source_revision_;
+    size_t hare_source_captures_=0;
+    void refresh_hare_reader_locked(bool force=false);
+    void require_graph_shards() const;
 
 public:
     ShardedIndex(SBertGGML & emb, hnswlib::HnswConfig & c, const std::string & name,
 	bool searchOnly = false, void *ptr = nullptr,
         InsertionPolicy policy = InsertionPolicy::Immediate);
+    ShardedIndex(SBertGGML& emb,hnswlib::HnswConfig& c,const std::string& name,
+        bool searchOnly,void* ptr,InsertionPolicy policy,HareReadLimits limits,
+        HareWriteLimits write_limits={});
+    bool is_hare_reader() const noexcept { return hare_reader_; }
+    bool is_hare_writer() const noexcept { return hare_writer_; }
+    bool is_hare() const noexcept { return hare_reader_ || hare_writer_; }
+    bool is_hare_append_only() const noexcept { return hare_append_only_; }
+
+    // Search and kNN refresh automatically. Direct get_shard() use must
+    // not race with refresh or search; wrapper calls serialize HARE.
+    // Explicit refresh always performs a full source/queue capture.
+    void refresh_hare_reader();
+    // Number of successful views installed in this reader. For mutable
+    // slots these are full captures; append-only cached readers install
+    // committed-generation views. Explicit refresh still audits OBN.
+    size_t hare_source_capture_count() const;
+    std::vector<SearchResult> search_with_deletion_feedback(
+        const std::string& query,const BertIndex::DeletionFeedback& feedback,
+        size_t max_retries,size_t k=0);
+    // Opt-in retained-shortlist filtering; ordinary search/feedback unchanged.
+    std::vector<SearchResult> search_with_source_filter(
+        const std::string& query,const BertIndex::SourceFilter& visible,size_t k=0);
+    // Opt-in source-aware coarse heap with the same managed pin/lock rules.
+    std::vector<SearchResult> search_with_competitive_filter(
+        const std::string& query,const BertIndex::SourceFilter& visible,size_t k=0);
 
     BertIndex & current_shard();
     BertIndex & get_shard(size_t i) const;
@@ -52,6 +114,9 @@ public:
     // Pass the pointer to our shards...
     void set_opaque_ptr(void *ptr) {
 std::cerr << "Setting OPAQUE POINTER to " << (long long) ptr << std::endl;
+      if (is_hare() && ptr!=opaque_ptr)
+          throw std::logic_error("Cannot switch a managed HARE source context");
+      if (is_hare()) return;
       opaque_ptr = ptr;
       for (auto &shard : shards)
         shard->set_opaque_ptr(ptr);

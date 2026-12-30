@@ -7,6 +7,8 @@
 #include <functional>
 #include <fstream>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 
 
 #define LRU_CACHE 1
@@ -30,8 +32,8 @@ public:
         if (it == cache.end()) return nullptr;
 
         // Move accessed key to front (most recently used)
-        usage.splice(usage.begin(), usage, it->second.second);
-        return it->second.first;
+        usage.splice(usage.begin(), usage, it->second.position);
+        return it->second.value;
     }
 
     void put(const Key &key, value_ptr val) {
@@ -39,18 +41,15 @@ public:
         auto it = cache.find(key);
         if (it != cache.end()) {
             // Update value and move to front
-            used_bytes -= cost(it->second.first);
-            it->second.first = val;
-            used_bytes += cost(val);
-            usage.splice(usage.begin(), usage, it->second.second);
+            it->second.value = val;
+            usage.splice(usage.begin(), usage, it->second.position);
             trim();
             return;
         }
 
         // New insertion
         usage.push_front(key);
-        cache[key] = { val, usage.begin() };
-        used_bytes += cost(val);
+        cache[key] = { val, usage.begin(), 0 };
         trim();
     }
 
@@ -63,7 +62,7 @@ public:
         std::lock_guard<std::mutex> lock(mu);
         if (on_evict) {
             for (auto &p : cache)
-                on_evict(p.first, p.second.first);
+                on_evict(p.first, p.second.value);
         }
         cache.clear();
         usage.clear();
@@ -84,7 +83,7 @@ public:
     template <typename Func>
     void for_each(Func fn) {
         for (auto &pair : cache) {
-            fn(pair.first, pair.second.first);
+            fn(pair.first, pair.second.value);
         }
     }
 
@@ -94,6 +93,17 @@ private:
         return byte_budget && weight && val ? weight(val) : 0;
     }
     void trim() {
+        // Mapped HARE readers (and other mutable cached values) may have
+        // grown since admission. Re-measure only at existing trim points,
+        // not every cache hit, then subtract the recorded charge on eviction.
+        used_bytes=0;
+        for (auto& pair : cache) {
+            auto& item=pair.second;
+            item.charged=cost(item.value);
+            if (item.charged>std::numeric_limits<size_t>::max()-used_bytes)
+                throw std::length_error("LRU cache weight overflow");
+            used_bytes+=item.charged;
+        }
         // Retain the single active index even if larger than the budget.
         while (cache.size() > capacity ||
                (byte_budget && used_bytes > byte_budget && cache.size() > 1))
@@ -104,8 +114,8 @@ private:
         auto last = usage.back();
         auto it = cache.find(last);
         if (it != cache.end()) {
-            used_bytes -= cost(it->second.first);
-            if (on_evict) on_evict(it->first, it->second.first);
+            used_bytes -= it->second.charged;
+            if (on_evict) on_evict(it->first, it->second.value);
             cache.erase(it);
         }
         usage.pop_back();
@@ -117,7 +127,12 @@ private:
     weight_t weight;
     mutable std::mutex mu;
     std::list<Key> usage;
-    std::unordered_map<Key, std::pair<value_ptr, typename std::list<Key>::iterator>> cache;
+    struct Cached {
+        value_ptr value;
+        typename std::list<Key>::iterator position;
+        size_t charged;
+    };
+    std::unordered_map<Key,Cached> cache;
     deleter_t on_evict;
 };
 
@@ -344,6 +359,9 @@ inline size_t est_bytes_per_vector(const hnswlib::HnswConfig &cfg, size_t dim)
 
 inline size_t determine_optimal_hnsw_cache_size(const hnswlib::HnswConfig &cfg, size_t dim = 384)
 {
+  // HARE has no reserved graph capacity. Use the existing deferred
+  // field-cache default instead of estimating max_elements * row bytes.
+  if (cfg.selects_hare()) return cfg.cache_size ? cfg.cache_size : 64;
   const size_t size = est_bytes_per_vector(cfg, dim);
   const size_t size_for_index = size*cfg.max_elements;
 

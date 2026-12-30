@@ -8,6 +8,11 @@
 #include "Logger.hpp"
 #include "StringUtils.hpp"
 #include "StringEmbedding.hpp"
+#if defined(SCHMATE_ENABLE_HARE_READER)
+#include "hnswlib/hare/hare_source_view.h"
+#include "hnswlib/hare/hare_durable_append.h"
+#include "hnswlib/hare/hare_queue_contract.h"
+#endif
 
 #include <sstream>
 #include <chrono>
@@ -67,7 +72,7 @@ const std::string   BertIndex::model_ident() const {
    val += "-";
    val += embedder.model_name();
    val += ":";
-   val += index->storage_name();
+   val += (is_hare_reader() || is_hare_writer()) ? std::string("HARE") : index->storage_name();
    return val;
 }
 
@@ -258,6 +263,12 @@ float BertIndex::score_from_dist(float dist) const {
 BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, void *ptr, InsertionPolicy policy) :
 	embedder(emb), cfg(c), name(n), insertion_policy(policy), searchOnly(s), opaque_ptr(ptr)
 {
+    if (cfg.selects_hare())
+        throw std::invalid_argument("M=0 requires managed HARE creation or an explicit HARE constructor");
+    // Do not open a dedicated HARE namespace as a virgin HIX.
+    const auto hare_root=std::filesystem::path(n+".hare");
+    if (std::filesystem::exists(hare_root) || std::filesystem::is_symlink(hare_root))
+        throw std::invalid_argument("Explicit HARE open required for "+n);
     size_t max_elements = cfg.max_elements;
 
     initialize_model_profile();
@@ -375,6 +386,478 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
 #endif
 }
 
+void BertIndex::require_graph_operation() const {
+    if (is_hare_reader() || is_hare_writer())
+        throw std::logic_error("Operation is not supported by this explicit HARE route");
+}
+
+#if defined(SCHMATE_ENABLE_HARE_READER)
+namespace {
+// The current numerical backend is fixed QU8/T16 and precise scoring.
+// Research layout/kernel/table-precision settings are not runtime selectors.
+void check_hare_codec_config(const HnswConfig& cfg,size_t dimension,hare::IndexSpec spec) {
+    if (cfg.metric()!=Metric::L2 || cfg.enable_rescoring() ||
+        cfg.normalize_embeddings || cfg.matryoshka_dim)
+        throw std::invalid_argument("HARE reader requires L2 without extra normalization, truncation or original-vector rescoring");
+    if (spec.dimension!=dimension ||
+        spec.residual_bits!=static_cast<unsigned>(cfg.hare.residual) ||
+        spec.transform_seed!=cfg.hare.seed)
+        throw std::invalid_argument("HARE reader configuration/manifest codec mismatch");
+    if ((cfg.hare.search!=HareSearch::TwoStage && cfg.hare.search!=HareSearch::Exhaustive) ||
+        (cfg.hare.search==HareSearch::TwoStage && !cfg.hare.candidates))
+        throw std::invalid_argument("invalid HARE reader candidate policy");
+}
+// Configuration-created namespaces retain the actual model name in
+// the existing binary config format. Legacy explicit roots have no such
+// sidecar; their source/model provenance remains caller-established.
+void check_hare_model_identity(const std::filesystem::path& root,
+    const HnswConfig& cfg,const SBertGGML& model,hare::IndexSpec spec) {
+    const auto path=root/"config.bin";
+    const auto status=std::filesystem::symlink_status(path);
+    if (status.type()==std::filesystem::file_type::not_found) {
+        if (cfg.selects_hare())
+            throw std::invalid_argument("Configured HARE namespace lacks its creation config; explicit legacy open required");
+        return;
+    }
+    if (!std::filesystem::is_regular_file(status))
+        throw std::invalid_argument("Invalid HARE creation config file");
+    std::ifstream input(path,std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot read HARE creation config");
+    HnswConfig saved;
+    saved.load(input);
+    if (input.peek()!=std::char_traits<char>::eof() || input.bad() ||
+        !saved.selects_hare() || saved.model_name!=model.model_name() ||
+        saved.hare.residual!=cfg.hare.residual ||
+        static_cast<unsigned>(saved.hare.residual)!=spec.residual_bits ||
+        saved.hare.seed!=spec.transform_seed)
+        throw std::invalid_argument("HARE creation config/model identity mismatch");
+}
+void check_hare_reader_config(const HnswConfig& cfg,size_t dimension,
+                              const hare::SourceView& view) {
+    check_hare_codec_config(cfg,dimension,view.pin().manifest().spec);
+}
+bool same_hare_offset(const OffsetEntry& a,const OffsetEntry& b) {
+    return a.sid==b.sid && a.file_start==b.file_start && a.file_end==b.file_end &&
+           a.start_tok==b.start_tok && a.end_tok==b.end_tok && a.span==b.span;
+}
+bool same_hare_manifest(const hare::SegmentManifest& a,const hare::SegmentManifest& b) {
+    return a.generation==b.generation && a.entries==b.entries &&
+           a.spec.dimension==b.spec.dimension &&
+           a.spec.residual_bits==b.spec.residual_bits &&
+           a.spec.transform_seed==b.spec.transform_seed;
+}
+void require_hare_capture_pin(const std::filesystem::path& root,
+    const hare::PinnedGeneration& pin,const hare::SegmentManifest& active) {
+    if (pin.root()!=std::filesystem::absolute(root))
+        throw std::invalid_argument("HARE capture pin belongs to another root");
+    if (!same_hare_manifest(pin.manifest(),active))
+        throw std::invalid_argument("HARE capture requires the current manifest pin");
+}
+hare::SearchOptions hare_search_options(const HnswConfig& cfg,size_t k,size_t eligible) {
+    if (!k) throw std::invalid_argument("HARE reader requires positive k");
+    if (cfg.hare.search==HareSearch::Exhaustive)
+        return {k,std::max(k,eligible),hare::ScorePolicy::Precise};
+    if (cfg.hare.candidates<k)
+        throw std::invalid_argument("HARE candidate budget is smaller than k");
+    return {k,cfg.hare.candidates,hare::ScorePolicy::Precise};
+}
+}
+#endif
+
+BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
+                     HareReadOnly reader,void* ptr)
+    : embedder(emb),cfg(c),hare_view_(std::move(reader.view)),name(n),
+      opaque_ptr(ptr),searchOnly(true) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!hare_view_)
+        throw std::invalid_argument("HARE reader requires a pinned source view");
+    check_hare_reader_config(cfg,embedder.embedding_dim(),*hare_view_);
+    check_hare_model_identity(hare_view_->pin().root(),cfg,embedder,
+        hare_view_->pin().manifest().spec);
+    if (cfg.default_search_mode!=SearchModes::Knn)
+        throw std::invalid_argument("HARE reader currently supports kNN only");
+    initialize_model_profile();
+    metric=Metric::L2;
+    sentences_path=full_storage_path(name+IndexFileExtensions::sentences);
+    offsets_path=full_storage_path(name+IndexFileExtensions::offsets);
+    index_path=full_storage_path(name+IndexFileExtensions::hnsw);
+    // Do not reopen mutable OBN or load/create an HNSW graph.
+    persisted_count=hare_view_->size();
+    for (const auto* segment : hare_view_->pin().segments()) {
+        for (size_t label : segment->labels()) {
+            if (label==std::numeric_limits<size_t>::max())
+                throw std::length_error("HARE label exceeds label_count range");
+            next_label=std::max(next_label,label+1);
+        }
+    }
+    if (!open_sentences())
+        throw std::runtime_error("Cannot open HARE read-only sentence store");
+#else
+    throw std::logic_error("HARE BertIndex reader was not enabled at build time");
+#endif
+}
+
+BertIndex::BertIndex(SBertGGML& emb,HnswConfig& c,const string& n,
+                     HareWriteBatch batch,void* ptr)
+    : embedder(emb),cfg(c),hare_managed_writer_(batch.managed),name(n),
+      insertion_policy(InsertionPolicy::Deferred),opaque_ptr(ptr),searchOnly(false) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    initialize_model_profile();
+    metric=Metric::L2;
+    sentences_path=full_storage_path(name+IndexFileExtensions::sentences);
+    offsets_path=full_storage_path(name+IndexFileExtensions::offsets);
+    index_path=full_storage_path(name+IndexFileExtensions::hnsw);
+    if (std::filesystem::exists(index_path) || std::filesystem::is_symlink(index_path) ||
+        std::filesystem::exists(index_path+".deferred") ||
+        std::filesystem::is_symlink(index_path+".deferred"))
+        throw std::invalid_argument("HARE writer cannot share an existing HIX namespace");
+    const auto root=std::filesystem::path(name+".hare");
+    hare::ManifestStore store(root);
+    const auto spec=store.read().spec;
+    check_hare_codec_config(cfg,emb.embedding_dim(),spec);
+    check_hare_model_identity(root,cfg,emb,spec);
+    // Serialize queue creation and initial OBN admission with independent
+    // source capture. Owner acquisition is nonblocking, so a competing
+    // writer cannot deadlock with an existing owner waiting for this lock.
+    const hare::detail::SourceStateLock state(root,hare::detail::SourceStateLock::Mode::Exclusive);
+    hare_append_only_=hare::detail::SourceStateLock::is_append_only(root);
+    // Acquire the durable batch owner BEFORE opening the mutable OBN.
+    // Keep ownership even after successful queue publication.
+    hare_queue_=std::make_shared<hare::DurableAppend>(
+        root,batch.max_staged_bytes,batch.max_metadata_bytes,std::move(batch.new_name),true,
+        batch.managed?hare::DurableAppend::OpenMode::ResumeOrCreate
+                     :hare::DurableAppend::OpenMode::Explicit);
+    check_hare_codec_config(cfg,emb.embedding_dim(),hare_queue_->spec());
+    const auto manifest=store.read();
+    bool already_committed=false;
+    for (const auto& entry : manifest.entries) {
+        if (entry.name!=hare_queue_->name()) continue;
+        if (entry.rows!=hare_queue_->size() || &entry!=&manifest.entries.back())
+            throw std::invalid_argument("HARE recovery batch mismatch");
+        already_committed=true;
+    }
+    const auto bytes=file_size(offsets_path);
+    // Retained OBN length is the slot high-water mark, including cleared
+    // slots. A manifest can have more physical rows than there are labels.
+    if (bytes>=0) {
+        OffsetFile probe(offsets_path,0,true);
+        next_label=OffsetFile::current_capacity(static_cast<size_t>(bytes));
+        std::vector<bool> matches(next_label,false);
+        // Only metadata companions: do not open, lock or scan the vectors.
+        // Later occurrences overwrite earlier matches for the same label.
+        // Preserve the auto SID high water even when a slot was deleted.
+        size_t committed_rows=0;
+        store.visit_metadata(manifest,[&](size_t slot,const OffsetEntry& e) {
+            OffsetEntry current{};
+            if (!probe.try_get(slot,current) || !e.is_valid())
+                throw std::invalid_argument("HARE committed row/OBN label mismatch");
+            matches[slot]=current.is_valid() && same_hare_offset(e,current);
+            if (hare_append_only_ && (slot!=committed_rows || !matches[slot]))
+                throw std::invalid_argument("HARE append-only committed label/OBN mismatch");
+            if (hare_append_only_) ++committed_rows;
+            auto_sentence_id=std::max(auto_sentence_id.load(),e.sid);
+        });
+        if (hare_append_only_ && already_committed && hare_queue_->size()>committed_rows)
+            throw std::invalid_argument("HARE append-only recovery row count mismatch");
+        size_t pending_label=hare_append_only_ && already_committed
+            ?committed_rows-hare_queue_->size():committed_rows;
+        hare_queue_->visit_pending([&](size_t slot,const OffsetEntry& e) {
+            OffsetEntry current{};
+            if (!e.is_valid() || !probe.try_get(slot,current) ||
+                !same_hare_offset(e,current) ||
+                !hare_pending_labels_.insert(slot).second)
+                throw std::invalid_argument("HARE pending row/OBN association mismatch");
+            if (hare_append_only_ && slot!=pending_label++)
+                throw std::invalid_argument("HARE append-only pending label mismatch");
+            auto_sentence_id=std::max(auto_sentence_id.load(),e.sid);
+        });
+        size_t cursor=0;
+        probe.for_each([&](size_t slot,const OffsetEntry& e) {
+            while (cursor<slot) free_labels.push(cursor++);
+            cursor=slot+1;
+            const bool pending=hare_pending_labels_.count(slot)!=0;
+            if ((!pending || already_committed) && !matches[slot])
+                throw std::invalid_argument("HARE occupied OBN slot has no matching current row");
+            if (!pending || already_committed) ++persisted_count;
+            auto_sentence_id=std::max(auto_sentence_id.load(),e.sid);
+        });
+        while (cursor<next_label) free_labels.push(cursor++);
+        if (hare_append_only_ && (!free_labels.empty() || pending_label!=next_label))
+            throw std::invalid_argument("HARE append-only source has holes or unbound labels");
+    } else {
+        // Even a completely deleted corpus retains its OBN header/slots.
+        if (!manifest.entries.empty() || hare_queue_->size())
+            throw std::invalid_argument("HARE writer missing retained OBN");
+    }
+    deferred_count=hare_queue_->size();
+    if (!open_sentences())
+        throw std::runtime_error("Cannot open HARE writable sentence store");
+    offsets=std::make_unique<OffsetFile>(offsets_path,next_label,false,true);
+    validate_hare_pending();
+#else
+    (void)batch;
+    throw std::logic_error("HARE BertIndex writer was not enabled at build time");
+#endif
+}
+
+void BertIndex::ensure_hare_batch(size_t rows) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!hare_managed_writer_ || !hare_queue_ || hare_batch_poisoned_)
+        throw std::logic_error("Managed HARE batch unavailable or requires recovery");
+    if (rows>hare_queue_->batch_capacity())
+        throw std::length_error("Source exceeds entire HARE batch budget");
+    if (!hare_batch_finished_ &&
+        (!hare_queue_->can_append() || rows>hare_queue_->remaining_rows()))
+        flush(); // bounded, no old numerical corpus admission
+    if (hare_batch_finished_) {
+        const hare::detail::SourceStateLock state(name+".hare",
+            hare::detail::SourceStateLock::Mode::Exclusive);
+        hare_queue_->begin_next();
+        hare_batch_finished_=false;
+    }
+#else
+    (void)rows;
+    throw std::logic_error("HARE writer disabled");
+#endif
+}
+
+void BertIndex::validate_hare_pending() {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!hare_queue_ || hare_batch_finished_ || hare_batch_poisoned_)
+        throw std::logic_error("HARE batch closed or requires recovery");
+    check_hare_codec_config(cfg,embedder.embedding_dim(),hare_queue_->spec());
+    if (hare_pending_labels_.size()!=hare_queue_->size())
+        throw std::logic_error("HARE pending label count mismatch");
+    const bool local=sentences->backend_id()=="file";
+    const auto source_bytes=local?sentences->size():0;
+    std::unordered_set<size_t> seen;
+    hare_queue_->visit_pending([&](size_t slot,const OffsetEntry& e) {
+        OffsetEntry current{};
+        if (slot>=next_label || !hare_pending_labels_.count(slot) ||
+            !seen.insert(slot).second || !e.is_valid() ||
+            !offsets->try_get(slot,current) || !same_hare_offset(e,current))
+            throw std::invalid_argument("HARE pending row/OBN association mismatch");
+        if (local && (e.file_start<0 || e.file_end<=e.file_start ||
+                      static_cast<uint64_t>(e.file_end)>source_bytes))
+            throw std::invalid_argument("HARE pending source bytes unavailable");
+    });
+#else
+    throw std::logic_error("HARE writer disabled");
+#endif
+}
+
+size_t BertIndex::append_hare_chunk(const Chunk& chunk,const std::vector<float>& emb,
+                                    int64_t sid,uint32_t span) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!hare_queue_->can_append() || hare_batch_finished_ || hare_batch_poisoned_)
+        throw std::logic_error("HARE batch full, closed or sealed");
+    if (emb.size()!=embedder.embedding_dim() ||
+        chunk.text.empty() || chunk.start_token>UINT32_MAX || chunk.end_token>UINT32_MAX ||
+        std::any_of(emb.begin(),emb.end(),[](float v){return !std::isfinite(v);}) ||
+        std::all_of(emb.begin(),emb.end(),[](float v){return v==0.0f;}))
+        throw std::invalid_argument("Invalid HARE append input");
+    // The retained queue owner and serialized shard wrapper exclude
+    // other writer operations. Encoding touches only private scratch;
+    // a reader can capture while it runs, and failed preparation has
+    // not acquired source EX or advanced its revision.
+    const auto prepared=hare_queue_->prepare_row(emb);
+    const hare::detail::SourceStateLock state(name+".hare",
+        hare::detail::SourceStateLock::Mode::Exclusive);
+    const bool recycled=!free_labels.empty();
+    if (hare_append_only_ && recycled)
+        throw std::logic_error("HARE append-only source cannot recycle a label");
+    if (!recycled && next_label==std::numeric_limits<size_t>::max())
+        throw std::length_error("HARE label range exhausted");
+    // Reserve the existing free-list front (or next slot) without
+    // consuming it until the queue and offset write have both succeeded.
+    const size_t label=recycled?free_labels.front():next_label;
+    if (!hare_pending_labels_.insert(label).second)
+        throw std::logic_error("HARE allocator selected a pending label");
+    bool queued=false;
+    try {
+        OffsetEntry current{};
+        if (offsets->try_get(label,current) && current.is_valid())
+            throw std::logic_error("HARE allocator selected an occupied label");
+        const int64_t start=sentences->append(chunk.text);
+        if (start<0 || chunk.text.size()>static_cast<size_t>(std::numeric_limits<int64_t>::max()-start))
+            throw std::runtime_error("Cannot append HARE source chunk");
+        const OffsetEntry e{sid,start,start+static_cast<int64_t>(chunk.text.size()),
+            static_cast<uint32_t>(chunk.start_token),static_cast<uint32_t>(chunk.end_token),span};
+        // Leave the OBN slot cleared until the replacement is encoded
+        // in the queue. Otherwise death before queue append could expose
+        // an old vector whose source coordinates happen to be identical.
+        hare_queue_->append_prepared(prepared,label,e);
+        queued=true;
+        deferred_count=hare_queue_->size();
+        offsets->set(label,e);
+    } catch (...) {
+        // If a checked queue record was written but its slot write failed,
+        // keep the evidence and refuse further operations until recovery.
+        // Failed encoding/source writes leave the free slot unconsumed.
+        if (queued) hare_batch_poisoned_=true;
+        else hare_pending_labels_.erase(label);
+        throw;
+    }
+    (void)allocate_label_internal();
+    ++dirty_count;
+    if (cfg.flush_offsets_each) offsets->flush(label);
+    return label;
+#else
+    (void)chunk; (void)emb; (void)sid; (void)span;
+    throw std::logic_error("HARE writer disabled");
+#endif
+}
+
+std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view(
+    std::shared_ptr<const hare::PinnedGeneration> pin,
+    const std::function<bool(size_t,const OffsetEntry&)>& visible) const {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!hare_queue_ || hare_batch_poisoned_ || !pin || !visible)
+        throw std::invalid_argument("HARE capture requires an intact writer, pin and visibility predicate");
+    const auto root=std::filesystem::absolute(name+".hare");
+    hare::ManifestStore store(root);
+    const hare::detail::SourceStateLock state(root,hare::detail::SourceStateLock::Mode::SharedTry);
+    const auto active=store.read();
+    require_hare_capture_pin(root,*pin,active);
+    const bool committed=std::any_of(active.entries.begin(),active.entries.end(),
+        [&](const auto& entry){ return entry.name==hare_queue_->name(); });
+    auto result=std::make_shared<const hare::SourceView>(std::move(pin),
+        [&](size_t label,const OffsetEntry& e) {
+            // Merely comparing OBN coordinates is insufficient when
+            // an unpublished replacement has identical metadata.
+            if (!committed && hare_pending_labels_.count(label)) return false;
+            OffsetEntry current{};
+            return offsets->try_get(label,current) && current.is_valid() &&
+                   same_hare_offset(current,e) && visible(label,e);
+        });
+    if (!same_hare_manifest(active,store.read()))
+        throw std::runtime_error("HARE manifest changed during source capture; refresh and retry");
+    return result;
+#else
+    (void)pin; (void)visible;
+    throw std::logic_error("HARE writer disabled");
+#endif
+}
+
+std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view(
+    const std::string& name,std::shared_ptr<const hare::PinnedGeneration> pin,
+    size_t max_staged_bytes,size_t max_metadata_bytes,
+    const std::function<bool(size_t,const OffsetEntry&)>& visible) {
+    std::optional<uint64_t> revision;
+    return capture_hare_view_impl(name,std::move(pin),max_staged_bytes,
+                                  max_metadata_bytes,visible,{},revision,std::nullopt);
+}
+
+std::shared_ptr<const hare::SourceView> BertIndex::capture_hare_view_impl(
+    const std::string& name,std::shared_ptr<const hare::PinnedGeneration> pin,
+    size_t max_staged_bytes,size_t max_metadata_bytes,
+    const std::function<bool(size_t,const OffsetEntry&)>& visible,
+    const std::shared_ptr<const hare::SourceView>& previous,
+    std::optional<uint64_t>& revision,std::optional<size_t> copy_prefix) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!pin || !visible)
+        throw std::invalid_argument("HARE capture requires a pin and visibility predicate");
+    const auto root=std::filesystem::absolute(name+".hare");
+    hare::ManifestStore store(root);
+    std::optional<hare::detail::SourceStateLock> state(std::in_place,root,
+        hare::detail::SourceStateLock::Mode::SharedTry);
+    const auto active=store.read();
+    require_hare_capture_pin(root,*pin,active);
+    const auto current_revision=state->revision();
+    if (previous && &previous->pin()==pin.get() &&
+        current_revision && current_revision==revision) {
+        // Source state is stable under the shared lock. The current
+        // manifest read and revision establish the capture point.
+        // Publication after that read cannot invalidate this old pin.
+        return previous;
+    }
+    const auto pending=hare::DurableAppend::pin_pending_prefix(root,active.spec,
+        max_staged_bytes,max_metadata_bytes);
+    std::unordered_set<size_t> pending_labels;
+    const auto collect_pending=[&] {
+        if (!pending) return;
+        pending->visit([&](size_t label,const OffsetEntry& e) {
+            if (!e.is_valid() || !pending_labels.insert(label).second)
+                throw std::invalid_argument("Invalid or repeated pending HARE label");
+        });
+        // A committed but not yet removed pending file is not a visibility
+        // barrier. The manifest binds the immutable committed bundle.
+        for (const auto& entry : active.entries) {
+            if (entry.name!=pending->name()) continue;
+            if (entry.rows!=pending_labels.size() || &entry!=&active.entries.back())
+                throw std::invalid_argument("HARE committed pending descriptor mismatch");
+            // Refuse an inconsistent committed pending label set.
+            for (size_t label : pin->segments().back()->labels())
+                if (pending_labels.erase(label)!=1)
+                    throw std::invalid_argument("HARE committed pending label mismatch");
+            if (!pending_labels.empty())
+                throw std::invalid_argument("HARE committed pending label mismatch");
+            break;
+        }
+    };
+    // Preserve the public arbitrary-predicate and sparse capture path:
+    // all queue validation and source traversal still occur under SH.
+    if (!copy_prefix) collect_pending();
+    const auto path=name+IndexFileExtensions::offsets;
+    std::unique_ptr<OffsetFile> snapshot;
+    if (std::filesystem::exists(path) || std::filesystem::is_symlink(path))
+        snapshot=std::make_unique<OffsetFile>(path,0,true);
+    else if (!active.entries.empty())
+        throw std::invalid_argument("HARE source capture missing retained OBN");
+    const auto verify_manifest=[&] {
+        // Publication/cleanup of an immutable pending queue does not
+        // require the source lock. Validate the capture's generation
+        // before allowing it to escape.
+        if (!same_hare_manifest(active,store.read()))
+            throw std::runtime_error("HARE manifest changed during source capture; refresh and retry");
+    };
+    std::vector<OffsetEntry> copied;
+    if (copy_prefix) {
+        // Managed dense-label reader: the caller proved this prefix
+        // covers every label of the pin and is bounded by physical rows.
+        // Pin the complete pending prefix and copy the OBN under SH,
+        // then release SH before scanning records and building masks.
+        if (snapshot) copied=snapshot->snapshot_prefix(*copy_prefix);
+        snapshot.reset();
+        verify_manifest();
+        state.reset();
+        // Subsequent source mutation cannot alter copied offsets, the
+        // captured complete record prefix, or this immutable pin. The
+        // saved token identifies the capture point, not the end of mask
+        // construction. The descriptor remains readable after unlink.
+        collect_pending();
+    }
+    if (copy_prefix) {
+        // Fold pending suppression into the private dense snapshot
+        // once, rather than doing a hash lookup for every latest row.
+        // Committed pending labels have already been removed above.
+        for (size_t label : pending_labels)
+            if (label<copied.size()) copied[label]=OffsetEntry{};
+    }
+    auto result=std::make_shared<const hare::SourceView>(std::move(pin),
+        [&](size_t label,const OffsetEntry& e) {
+            if (copy_prefix) {
+                if (label>=copied.size()) return false;
+                const auto& current=copied[label];
+                return current.is_valid() && same_hare_offset(current,e) && visible(label,e);
+            }
+            if (pending_labels.count(label)) return false;
+            OffsetEntry current{};
+            return snapshot && snapshot->try_get(label,current) &&
+                   current.is_valid() && same_hare_offset(current,e) && visible(label,e);
+        });
+    // Public arbitrary predicates and sparse-label fallback retain the
+    // original protected traversal and end-of-capture validation.
+    if (state) verify_manifest();
+    revision=current_revision;
+    return result;
+#else
+    (void)name; (void)pin; (void)max_staged_bytes; (void)max_metadata_bytes; (void)visible;
+    (void)previous; (void)revision; (void)copy_prefix;
+    throw std::logic_error("HARE reader disabled");
+#endif
+}
+
 // TODO: add a reset_search_ctrl()
 //
 // This would reset the epsilon and ef to the values in the main
@@ -382,6 +865,7 @@ BertIndex::BertIndex(SBertGGML & emb, HnswConfig & c, const string & n, bool s, 
 //
 
 void BertIndex::clear() {
+    require_graph_operation();
     if (searchOnly) {
        LOG_INFO_S() << "[clear] Can't clear  " << name << " as its set searchOnly";
        return;
@@ -452,7 +936,15 @@ void BertIndex::clear() {
 
 
 BertIndex::~BertIndex() {
-    if (!searchOnly) {
+    if (hare_managed_writer_) {
+        // Preserve the manager's existing best-effort close semantics.
+        // A failed publish keeps its pending recovery evidence.
+        try { flush(); }
+        catch (const std::exception& e) {
+            LOG_ERROR_S() << "HARE managed close could not publish " << name << ": " << e.what();
+        } catch (...) {}
+    }
+    if (!searchOnly && !is_hare_writer()) {
         try {
             search_ctrl.save(name);
             flush(); // Replay queued points and persist before closing.
@@ -643,7 +1135,7 @@ std::vector<Chunk> BertIndex::chunk_tokens(std::string_view sentence) {
     }
     // --- Chunking ---
     size_t n_tokens = tokens.size();
-    size_t max_tokens = cfg.max_tokens_per_chunk;
+    size_t max_tokens = is_hare_writer()?model_profile.max_tokens:cfg.max_tokens_per_chunk;
     size_t min_overlap = 0;
 
     size_t overlap   = model_profile.overlap_tokens;
@@ -725,12 +1217,18 @@ std::vector<Chunk> BertIndex::chunk_tokens(const std::string &sentence) {
 // Append (auto generate sentence_id) -> returns label
 
 size_t BertIndex::append(const string_view sentence) {
+    if (!is_hare_writer()) require_graph_operation();
+    if (is_hare_writer() && (hare_batch_poisoned_ ||
+                            (hare_batch_finished_ && !hare_managed_writer_)))
+        throw std::logic_error("HARE batch closed or requires recovery");
    if (auto_sentence_id == 0) {
      // compute max SID
      offsets->for_each([&](size_t, const OffsetEntry &e) {
         if (e.sid > auto_sentence_id) auto_sentence_id = e.sid; });
     }
 
+    if (is_hare_writer() && auto_sentence_id==std::numeric_limits<int64_t>::max())
+        throw std::length_error("HARE automatic SID exhausted");
     int64_t sid = ++auto_sentence_id;
     if (cfg.debug)
        LOG_DEBUG_S() << "Append @" << sid << ": " << sentence;
@@ -897,10 +1395,22 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
 {
     if (searchOnly)
         throw std::logic_error("Cannot append to a read-only index: " + name);
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_queue_) {
+        if (hare_batch_poisoned_ || (!hare_managed_writer_ &&
+                (hare_batch_finished_ || !hare_queue_->can_append())))
+            throw std::logic_error("HARE batch closed, sealed or full");
+        check_hare_codec_config(cfg,embedder.embedding_dim(),hare_queue_->spec());
+        if (!span && sentence.size()>UINT32_MAX)
+            throw std::length_error("HARE source span exceeds existing OffsetEntry range");
+        if (!model_profile.max_tokens || model_profile.overlap_tokens>=model_profile.max_tokens)
+            throw std::invalid_argument("Invalid HARE chunk window");
+    }
+#endif
 
     // std::cerr << "Append \"" << sentence << "\" span=" << span << std::endl;
 
-    if (cfg.lock_on_append && wait_lock()) {
+    if (!is_hare_writer() && cfg.lock_on_append && wait_lock()) {
         LOG_FATAL_S() << "Can't append, other process competing (race).";
         return 0;
     }
@@ -929,6 +1439,14 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
         chunks = chunk_tokens(sentence);
     }
 
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_managed_writer_) {
+        if (chunks.empty()) return 0;
+        // Reject an oversized logical source before inference or any
+        // source writes. Rotate without recomputing its embeddings.
+        ensure_hare_batch(chunks.size());
+    }
+#endif
     // Make sure sentence_id is monotonic
     if (sentence_id > auto_sentence_id) auto_sentence_id = sentence_id;
 
@@ -944,6 +1462,36 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
     }
 
     size_t last_label = 0;
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_queue_) {
+        // Capacity belongs to this batch, not the HNSW configuration.
+        // Preflight all chunks before writing source bytes or offsets.
+        const size_t new_slots=chunks.size()>free_labels.size()
+            ? chunks.size()-free_labels.size():0;
+        if (chunks.size()>hare_queue_->remaining_rows() ||
+            new_slots>std::numeric_limits<size_t>::max()-next_label)
+            throw std::length_error("HARE batch capacity exhausted");
+        if (insert_raw) {
+            std::vector<float> emb;
+            switch (encoding) {
+                case _float32: emb=schmate_util::hexToFloat32(chunks[0].text); break;
+                case _base64: emb=schmate_util::base64ToFloat32(chunks[0].text); break;
+                case _arrays: emb=schmate_util::floatArrayToFloat32(chunks[0].text); break;
+                default: break;
+            }
+            embeddings.push_back(std::move(emb));
+        }
+        if (embeddings.size()!=chunks.size())
+            throw std::invalid_argument("HARE embedding batch count mismatch");
+        for (const auto& emb : embeddings)
+            if (emb.size()!=embedder.embedding_dim() || is_zero_vector(emb) ||
+                std::any_of(emb.begin(),emb.end(),[](float v){return !std::isfinite(v);}))
+                throw std::invalid_argument("Invalid HARE embedding");
+        for (size_t i=0;i<chunks.size();++i)
+            last_label=append_hare_chunk(chunks[i],embeddings[i],sentence_id,span);
+        return last_label;
+    }
+#endif
 
     // --- Phase 2: Store chunks and insert into HNSW ---
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
@@ -1199,11 +1747,45 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
 
 std::vector<size_t> BertIndex::find_labels_by_sid(int64_t sid) const
 {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+  if (hare_view_) return hare_view_->find_labels_by_sid(sid);
+#endif
   return offsets->find_labels_by_sid(sid);
 }
 
 
 void BertIndex::remove(size_t label) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_queue_) {
+        if (hare_append_only_)
+            throw std::logic_error("Physical deletion is not permitted in a HARE append-only namespace");
+        if (hare_managed_writer_) {
+            if (hare_pending_labels_.count(label)) flush();
+            ensure_hare_batch(0);
+        }
+        if (hare_batch_finished_ || hare_batch_poisoned_)
+            throw std::logic_error("HARE batch closed or requires recovery");
+        const hare::detail::SourceStateLock state(name+".hare",
+            hare::detail::SourceStateLock::Mode::Exclusive);
+        if (hare_pending_labels_.count(label))
+            throw std::logic_error("Cannot recycle a pending HARE label; publish its batch first");
+        OffsetEntry current{};
+        if (label>=next_label || !offsets->try_get(label,current))
+            throw std::out_of_range("HARE remove label out of range");
+        if (!current.is_valid()) return; // already cleared, no duplicate free slot
+        if (!persisted_count) throw std::logic_error("HARE live row count underflow");
+        // A failed positional write can leave uncertain slot contents.
+        try {
+            offsets->set(label,{});
+            --persisted_count;
+            free_labels.push(label);
+        } catch (...) { hare_batch_poisoned_=true; throw; }
+        ++dirty_count;
+        if (cfg.flush_offsets_each) offsets->flush(label);
+        return;
+    }
+#endif
+    require_graph_operation();
     if (deferred_count) flush(); // A queued label must exist before it can be deleted.
     ensure_graph(true, std::max<size_t>(1, next_label));
     index->markDelete(label);
@@ -1220,6 +1802,7 @@ void BertIndex::remove(size_t label) {
 
 
 size_t BertIndex::removeDeletedElements(std::function<bool(size_t)>isDeleted) {
+    require_graph_operation();
   if (deferred_count) flush();
   ensure_graph(true, std::max<size_t>(1, next_label));
   const size_t deleted = index->updateDeletedElements(isDeleted);
@@ -1234,6 +1817,7 @@ size_t BertIndex::removeDeletedElements(std::function<bool(size_t)>isDeleted) {
 
 
 void BertIndex::undelete(size_t label, const OffsetEntry &entry) {
+    require_graph_operation();
     if (deferred_count) flush();
     ensure_graph(true, std::max<size_t>(1, next_label));
     // restore offset entry
@@ -1352,6 +1936,7 @@ void BertIndex::ensure_graph(bool for_insert, size_t capacity) {
 }
 
 void BertIndex::set_insertion_policy(InsertionPolicy policy) {
+    require_graph_operation();
     if (searchOnly && policy != InsertionPolicy::Immediate)
         throw std::logic_error("Cannot defer insertions in a search-only index");
     if (policy != insertion_policy && deferred_count)
@@ -1364,6 +1949,7 @@ void BertIndex::set_insertion_policy(InsertionPolicy policy) {
 }
 
 void BertIndex::set_adaptive_defer(bool defer) {
+    require_graph_operation();
     if (insertion_policy != InsertionPolicy::Adaptive)
         throw std::logic_error("Adaptive admission is not enabled");
     if (!defer && deferred_count)
@@ -1378,6 +1964,7 @@ void BertIndex::set_adaptive_defer(bool defer) {
 void BertIndex::append_preembedded(
     std::string_view chunk, const float* embedding,
     const OffsetEntry& source_entry) {
+    require_graph_operation();
     if (searchOnly || !sentences || !offsets)
         throw std::logic_error("Cannot merge preembedded vectors into read-only index");
     if (chunk.empty() || !embedding ||
@@ -1408,6 +1995,7 @@ void BertIndex::append_preembedded(
 void BertIndex::append_packed(
     std::string_view chunk, const hnswlib::UnifiedIndex& source,
     hnswlib::labeltype source_label, const OffsetEntry& source_entry) {
+    require_graph_operation();
     if (searchOnly || !sentences || !offsets || deferred_count ||
         insertion_policy != InsertionPolicy::Immediate)
         throw std::logic_error("Packed merge requires a writable immediate destination");
@@ -1542,6 +2130,34 @@ void BertIndex::drop_deferred() {
 void BertIndex::flush_deferred() { flush(); }
 
 void BertIndex::flush() {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_queue_) {
+        if (hare_batch_finished_) return;
+        if (hare_batch_poisoned_) throw std::logic_error("HARE batch requires recovery");
+        {
+            const hare::detail::SourceStateLock state(name+".hare",
+                hare::detail::SourceStateLock::Mode::Exclusive);
+            sentences->flush();
+            offsets->sync();
+            validate_hare_pending();
+        }
+        // No more source/queue writes by this serialized batch owner.
+        // Build and publish the immutable numerical bundle without the
+        // source lock. Capture checks the manifest again after reading
+        // pending records; publication/cleanup races cause retry.
+        (void)hare_queue_->flush();
+        // All occupied slots now have a committed row, including a
+        // recovered already-published pending batch. Physical row count
+        // can exceed this live count after slot recycling.
+        persisted_count=next_label-free_labels.size();
+        hare_pending_labels_.clear();
+        deferred_count=0;
+        dirty_count=0;
+        hare_batch_finished_=true;
+        return;
+    }
+#endif
+    require_graph_operation();
   if (dirty_count || deferred_count) {
     // Flush offsets ONLY if not already sync'd 
     if (!cfg.flush_offsets_each && offsets)
@@ -1557,6 +2173,8 @@ void BertIndex::flush() {
 }
 
 void BertIndex::save() {
+    if (is_hare_writer()) { flush(); return; }
+    require_graph_operation();
   if (deferred_count) replay_deferred();
   const bool deferred = insertion_policy == InsertionPolicy::Deferred ||
                         (insertion_policy == InsertionPolicy::Adaptive && adaptive_defer);
@@ -1606,6 +2224,7 @@ std::vector<SearchResult> BertIndex::filter_knn_results(const std::string &query
 
 std::vector<std::pair<float, hnswlib::labeltype>> BertIndex::search_candidates(
     const std::string& query, size_t max_k, size_t ef_override) {
+    require_graph_operation();
     if (size() == 0 || !is_valid_query(query))
         return {}; // Nothing to do
     ensure_graph(false); 
@@ -1656,11 +2275,13 @@ std::vector<SearchResult> BertIndex::format_knn_results(
         r.token_end  = e.end_tok;
         r.file_start = e.file_start;
         r.file_end   = e.file_end;
-        r.text       = get_text_by_label(label);
-        r.span       = e.span; 
+        r.span       = e.span;
         r.shard      = 0;
 
-        if (!r.text.empty()) results.push_back(std::move(r));
+        // Coordinate-only hosts do not require a successful text read.
+        // Text-bearing standalone results retain the empty-read rule.
+        if (sentences && sentences->populate_search_text(e,r.text))
+            results.push_back(std::move(r));
     }
 
 
@@ -1674,6 +2295,8 @@ std::vector<SearchResult> BertIndex::format_knn_results(
 
 
 std::vector<SearchResult> BertIndex::search(const std::string &query, size_t ef_override) {
+  if (is_hare_reader() && cfg.default_search_mode!=SearchModes::Knn)
+      throw std::logic_error("HARE reader currently supports kNN only");
   switch(cfg.default_search_mode) {
 	case SearchModes::Knn:      return knn(query, 0, ef_override);
         case SearchModes::Radius:   return radius(query, -1.0f, ef_override);
@@ -1688,7 +2311,116 @@ std::vector<SearchResult> BertIndex::search(const std::string &query, size_t ef_
 
 std::vector<SearchResult> BertIndex::knn(const std::string &query, size_t k, size_t ef_override) {
     if (k <= 0) k = cfg.default_k;
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_view_) {
+        if (ef_override) throw std::invalid_argument("HNSW ef override is not a HARE candidate budget");
+        return hare_knn_impl(query,k,nullptr,0);
+    }
+#endif
     return filter_knn_results(query, k, [](float) { return true; }, ef_override);
+}
+
+std::vector<SearchResult> BertIndex::knn_with_deletion_feedback(
+    const std::string& query,const DeletionFeedback& deleted_labels,
+    size_t max_retries,size_t k) {
+    if (!deleted_labels)
+        throw std::invalid_argument("HARE deletion feedback callback is required");
+    return hare_knn_impl(query,k?k:cfg.default_k,&deleted_labels,max_retries);
+}
+
+std::vector<SearchResult> BertIndex::knn_with_source_filter(
+    const std::string& query,const SourceFilter& visible,size_t k) {
+    return hare_knn_source_filter_impl(query,visible,k,false);
+}
+
+std::vector<SearchResult> BertIndex::knn_with_competitive_filter(
+    const std::string& query,const SourceFilter& visible,size_t k) {
+    return hare_knn_source_filter_impl(query,visible,k,true);
+}
+
+std::vector<SearchResult> BertIndex::hare_knn_source_filter_impl(
+    const std::string& query,const SourceFilter& visible,size_t k,bool competitive) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (!visible)
+        throw std::invalid_argument("HARE source filter callback is required");
+    auto current=hare_view_;
+    if (!current)
+        throw std::logic_error("Source filtering requires an explicit HARE reader");
+    check_hare_reader_config(cfg,embedder.embedding_dim(),*current);
+    const auto options=hare_search_options(cfg,k?k:cfg.default_k,current->size());
+    if (!current->size() || !is_valid_query(query)) return {};
+    const auto embedding=encode_text(query,/*search=*/true);
+    if (embedding.empty() || embedding.size()!=embedder.embedding_dim()) return {};
+    const auto score=[this](float dist){return score_from_dist(std::max(0.0f,dist));};
+    if (competitive)
+        return current->search_competitive_results(embedding,options,*sentences,score,visible);
+    return current->search_filtered_results(embedding,options,*sentences,score,visible);
+#else
+    (void)query; (void)visible; (void)k; (void)competitive;
+    throw std::logic_error("HARE reader disabled");
+#endif
+}
+
+std::vector<SearchResult> BertIndex::hare_knn_impl(const std::string& query,size_t k,
+    const DeletionFeedback* feedback,size_t max_retries) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    auto current=hare_view_;
+    if (!current)
+        throw std::logic_error("Deletion feedback requires an explicit HARE reader");
+    check_hare_reader_config(cfg,embedder.embedding_dim(),*current);
+    const auto options=hare_search_options(cfg,k,current->size());
+    const float ratio=cfg.deletion_threshold_pc;
+    if (feedback && (!std::isfinite(ratio) || ratio<0.0f || ratio>1.0f))
+        throw std::invalid_argument("HARE deletion_threshold_pc must be in [0,1]");
+
+    // Inference once; even a retry after all candidates are deleted uses
+    // the same numerical generation and never reopens source visibility.
+    std::vector<float> embedding;
+    if (current->size() && is_valid_query(query))
+        embedding=encode_text(query,/*search=*/true);
+    const bool usable=!embedding.empty() && embedding.size()==embedder.embedding_dim();
+    const auto score=[this](float dist) {
+        // Clamp estimator noise only at the public score boundary.
+        return score_from_dist(std::max(0.0f,dist));
+    };
+    size_t threshold=0;
+    for (;;) {
+        auto hits=usable && current->size()
+            ? current->search_results(embedding,options,*sentences,score)
+            : std::vector<SearchResult>{};
+        if (!feedback) return hits;
+        // Match the bridge's first-batch threshold, not a shrinking
+        // threshold that changes during successive retry attempts.
+        if (!threshold)
+            threshold=std::max(size_t(1),static_cast<size_t>(
+                static_cast<long double>(hits.size())*ratio));
+
+        const auto discovered=(*feedback)(hits);
+        if (discovered.empty()) return hits;
+        std::unordered_set<size_t> excluded(discovered.begin(),discovered.end());
+        // Accept only labels from this actual batch. Do not mask an
+        // arbitrary/recycled slot based on feedback from another search.
+        std::vector<size_t> labels;
+        labels.reserve(std::min(excluded.size(),hits.size()));
+        for (const auto& hit : hits)
+            if (excluded.erase(hit.label)) labels.push_back(hit.label);
+        if (!excluded.empty())
+            throw std::invalid_argument("HARE deletion feedback refers to a label outside this result batch");
+
+        const std::unordered_set<size_t> rejected(labels.begin(),labels.end());
+        hits.erase(std::remove_if(hits.begin(),hits.end(),[&](const SearchResult& hit) {
+            return rejected.count(hit.label)!=0;
+        }),hits.end());
+        if (labels.size()<threshold || !max_retries) return hits;
+        auto next=current->without_labels(labels);
+        if (next->size()>=current->size()) return hits; // no retry without progress
+        current=std::move(next);
+        --max_retries;
+    }
+#else
+    (void)query; (void)k; (void)feedback; (void)max_retries;
+    throw std::logic_error("HARE reader disabled");
+#endif
 }
 
 
@@ -1764,6 +2496,7 @@ In epsilon search we don't tune the ef_search!
 
 
 std::vector<SearchResult> BertIndex::epsilon_search(const std::string &query, float epsilon) {
+    require_graph_operation();
 
     BaseFilterFunctor* isIdAllowed = nullptr; // No filter at this time
 
@@ -1871,10 +2604,9 @@ TYPICAL USE CASES:
         r.file_end   = e.file_end;
         r.span       = e.span;
         r.shard      = 0; 
-        r.text       = get_text_by_label(label);
-        
-
-        if (!r.text.empty()) results.push_back(std::move(r));
+        // Match the ordinary kNN result policy, including IB coordinates.
+        if (sentences && sentences->populate_search_text(e,r.text))
+            results.push_back(std::move(r));
     }
     std::sort(results.begin(), results.end(),
               [](auto &a, auto &b) { return a.score > b.score; });
@@ -1887,6 +2619,9 @@ TYPICAL USE CASES:
 // assembles persisted chunks; the IB backend retrieves the original field.
 std::string BertIndex::reconstruct_sentence(int64_t sid) const {
     if (!sentences) return "";
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_view_) return hare_view_->reconstruct_source(sid,*sentences);
+#endif
     auto matches = offsets->find_by_sid(sid);
     if (matches.empty()) return "";
 
@@ -1898,16 +2633,12 @@ std::string BertIndex::reconstruct_sentence(int64_t sid) const {
 
 
 std::string BertIndex::get_text_by_label(size_t label) const {
-    if (sentences) {
-      // 1. Look up the metadata for this HNSW label
-      OffsetEntry *e = offsets->get_mut (label);
-      if (e) {
-        // 2. Delegate the fetch to the store.
-        // If sentences is a FileSentenceStore, it reads the local .sentences bytes.
-        // If sentences is a ReIsearchSentenceStore, it calls GetPeerContent(sid).
-        return sentences->get(*e);
-      }
-    }
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_view_) return hare_view_->get_text_by_label(label,*sentences);
+#endif
+    OffsetEntry entry{};
+    if (sentences && offsets && offsets->try_get(label, entry))
+        return sentences->get(entry);
     return "";
 }
 
@@ -1949,14 +2680,33 @@ std::string BertIndex::get_text_by_label(size_t label) const {
 
 
 int64_t BertIndex::get_sentence_id(size_t label) const {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_view_) {
+        const auto e=hare_view_->find_offset(label);
+        return e ? e->sid : -1;
+    }
+#endif
     // The active append path stores SIDs in the mmap-backed OffsetFile.
     // chunk_sentence_map belongs to the older, inactive append implementation.
-    const OffsetEntry* entry = offsets ? offsets->get_mut(label) : nullptr;
-    return entry && entry->is_valid() ? entry->sid : -1;
+    OffsetEntry entry{};
+    return offsets && offsets->try_get(label, entry) && entry.is_valid()
+        ? entry.sid : -1;
 }
 
 
 std::string BertIndex::get_text(const SearchResult &r, bool full_sentence) const {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_view_) {
+        const auto e=hare_view_->find_offset(r.label);
+        if (!e || e->sid!=r.sentence_id || e->file_start!=r.file_start ||
+            e->file_end!=r.file_end || r.span<0 || e->span!=uint32_t(r.span) ||
+            r.token_start<0 || r.token_end<0 ||
+            e->start_tok!=uint32_t(r.token_start) || e->end_tok!=uint32_t(r.token_end))
+            return ""; // not a result of this source view
+        return full_sentence ? hare_view_->reconstruct_source(e->sid,e->span,*sentences)
+                             : sentences->get(*e);
+    }
+#endif
     if (full_sentence && r.sentence_id >= 0) {
         return reconstruct_sentence(r.sentence_id);
     }
@@ -1972,13 +2722,22 @@ std::string BertIndex::get_text(const SearchResult &r, bool full_sentence) const
 }
 
 size_t BertIndex::allocate_label() {
+    require_graph_operation();
+    return allocate_label_internal();
+}
+
+size_t BertIndex::allocate_label_internal() {
     if (!free_labels.empty()) {
         size_t lbl = free_labels.front();
         free_labels.pop();
         return lbl;
     }
 
-    if (next_label >= cfg.max_elements) {
+    if (is_hare_writer()) {
+        // No graph reservation. Reuse the same free-label queue first.
+        if (next_label==std::numeric_limits<size_t>::max())
+            throw std::length_error("HARE label range exhausted");
+    } else if (next_label >= cfg.max_elements) {
         throw std::runtime_error("allocate_label: HNSW capacity exceeded");
     }
 
@@ -2005,6 +2764,7 @@ result.file_end    = e.file_end;
 
 
 bool BertIndex::set_storage_path_dir(const std::string new_path) {
+    require_graph_operation();
     namespace fs = std::filesystem;
 
     // --- Guard: reject relative "escape" paths ---
@@ -2075,6 +2835,10 @@ std::string BertIndex::full_storage_path(const std::string& filename) const {
 
 int BertIndex::unlink(const std::string &path)
 {
+    // Do not remove the shared source files of a dedicated HARE root
+    // via the old HIX removal API.
+    if (std::filesystem::exists(path+".hare") || std::filesystem::is_symlink(path+".hare"))
+        throw std::logic_error("Explicit HARE retirement required");
     int errors = 0;
     int saw    = 0;
 

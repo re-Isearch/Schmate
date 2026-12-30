@@ -14,6 +14,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(USE_THREADPOOL "Use cached thread pool for parallel_search" OFF)
 option(SCHMATE_BUILD_ENERGY_TESTS "Build focused vector and search regression tests" OFF)
 option(SCHMATE_HARE_OMP_SIMD "Enable isolated HARE OpenMP SIMD research experiment" OFF)
+option(SCHMATE_ENABLE_HARE_READER "Enable experimental HARE backend (read and write)" OFF)
 
 
 # ====================================================================
@@ -109,6 +110,9 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     add_executable(sentence_store_test tests/sentence_store.cpp)
     target_link_libraries(sentence_store_test PRIVATE sbert_core Threads::Threads)
     add_test(NAME sentence_store COMMAND sentence_store_test)
+    add_executable(offset_file_test tests/offset_file.cpp)
+    target_link_libraries(offset_file_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME offset_file COMMAND offset_file_test)
     add_executable(shard_merge_paths_test tests/shard_merge_paths.cpp
                    src/StandaloneSentenceStore.cpp)
     target_link_libraries(shard_merge_paths_test PRIVATE sbert_core Threads::Threads)
@@ -162,7 +166,8 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     # flags to the encoder, reference, validator, other tests or sbert_core.
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         foreach(profile precise fma relaxed fast)
-            add_library(hare_coarse_${profile} OBJECT tests/hare_coarse_lab.cpp)
+            add_library(hare_coarse_${profile} OBJECT src/hare_coarse_scan.cpp)
+            target_include_directories(hare_coarse_${profile} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
             target_compile_definitions(hare_coarse_${profile} PRIVATE
                                        HARE_LAB_SCAN=scan_${profile})
             target_compile_options(hare_coarse_${profile} PRIVATE
@@ -185,15 +190,23 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                     -fno-signed-zeros -fno-trapping-math -fassociative-math -ffp-contract=fast)
             endif()
         endforeach()
-        add_executable(hare_coarse_lab tests/hare_coarse_lab.cpp
+        add_library(hare_coarse_kernels STATIC
+            src/hare_scoring.cpp
             $<TARGET_OBJECTS:hare_coarse_precise>
             $<TARGET_OBJECTS:hare_coarse_fma>
             $<TARGET_OBJECTS:hare_coarse_relaxed>
             $<TARGET_OBJECTS:hare_coarse_fast>)
+        # Only the adapter source is compiled here; policy objects keep their own flags.
+        target_compile_options(hare_coarse_kernels PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        target_include_directories(hare_coarse_kernels PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        set_target_properties(hare_coarse_kernels PROPERTIES
+                              LINKER_LANGUAGE CXX INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_executable(hare_coarse_lab tests/hare_coarse_lab.cpp)
         target_compile_options(hare_coarse_lab PRIVATE
                                -O3 -fno-fast-math -ffp-contract=off -fno-lto)
         set_target_properties(hare_coarse_lab PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
-        target_link_libraries(hare_coarse_lab PRIVATE sbert_core Threads::Threads)
+        target_link_libraries(hare_coarse_lab PRIVATE hare_coarse_kernels sbert_core Threads::Threads)
         if(SCHMATE_HARE_OMP_SIMD)
             # SIMD-only: no OpenMP parallel regions or extra runtime dependency.
             # Test a real directive, including Apple Clang frontend fallback.
@@ -229,7 +242,8 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                 message(FATAL_ERROR "HARE SIMD experiment: compiler rejected OpenMP SIMD-only flags")
             endif()
             message(STATUS "HARE OpenMP SIMD flags: ${_hare_simd_flags}")
-            add_library(hare_coarse_omp OBJECT tests/hare_coarse_lab.cpp)
+            add_library(hare_coarse_omp OBJECT src/hare_coarse_scan.cpp)
+            target_include_directories(hare_coarse_omp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
             target_compile_definitions(hare_coarse_omp PRIVATE HARE_LAB_SCAN=scan_omp_simd HARE_LAB_OMP=1)
             target_compile_options(hare_coarse_omp PRIVATE
                 -O3 -fno-lto -fno-fast-math -fno-signed-zeros -fno-trapping-math
@@ -240,10 +254,109 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
                 target_compile_options(hare_coarse_omp PRIVATE
                     -Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize)
             endif()
-            target_sources(hare_coarse_lab PRIVATE $<TARGET_OBJECTS:hare_coarse_omp>)
+            target_sources(hare_coarse_kernels PRIVATE $<TARGET_OBJECTS:hare_coarse_omp>)
             target_compile_definitions(hare_coarse_lab PRIVATE HARE_LAB_HAVE_OMP=1)
         endif()
         add_test(NAME hare_coarse_lab_smoke COMMAND hare_coarse_lab --self-test)
+        # Test the library directly without linking the inference/index stack.
+        add_executable(hare_kernel_library_test tests/hare_kernel_library.cpp)
+        target_link_libraries(hare_kernel_library_test PRIVATE hare_coarse_kernels)
+        target_compile_options(hare_kernel_library_test PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_kernel_library_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_test(NAME hare_kernel_library COMMAND hare_kernel_library_test)
+        add_executable(hare_scoring_test tests/hare_scoring.cpp)
+        target_link_libraries(hare_scoring_test PRIVATE hare_coarse_kernels)
+        target_compile_options(hare_scoring_test PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_scoring_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_test(NAME hare_scoring COMMAND hare_scoring_test)
+
+        # Immutable graph-free reference consumer, separate from the kernels.
+        add_library(hare_memory_index STATIC src/hare_memory_index.cpp)
+        target_link_libraries(hare_memory_index PUBLIC hare_coarse_kernels)
+        target_compile_options(hare_memory_index PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_memory_index PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_executable(hare_memory_index_test tests/hare_memory_index.cpp)
+        target_link_libraries(hare_memory_index_test PRIVATE hare_memory_index Threads::Threads)
+        target_compile_options(hare_memory_index_test PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_memory_index_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_test(NAME hare_memory_index COMMAND hare_memory_index_test)
+        add_executable(hare_snapshot_test tests/hare_snapshot.cpp)
+        target_link_libraries(hare_snapshot_test PRIVATE hare_memory_index Threads::Threads)
+        target_compile_options(hare_snapshot_test PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_snapshot_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_test(NAME hare_snapshot COMMAND hare_snapshot_test)
+        # Reuse Schmate's OffsetEntry, with no model or IB linkage.
+        add_library(hare_bound_segment STATIC src/hare_bound_segment.cpp src/hare_bound_bundle.cpp)
+        target_link_libraries(hare_bound_segment PUBLIC hare_memory_index)
+        target_compile_options(hare_bound_segment PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_bound_segment PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_executable(hare_bound_segment_test tests/hare_bound_segment.cpp)
+        target_link_libraries(hare_bound_segment_test PRIVATE hare_bound_segment Threads::Threads)
+        target_compile_options(hare_bound_segment_test PRIVATE
+                               -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+        set_target_properties(hare_bound_segment_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        add_test(NAME hare_bound_segment COMMAND hare_bound_segment_test)
+        if(UNIX)
+            add_library(hare_manifest STATIC src/hare_manifest.cpp)
+            target_link_libraries(hare_manifest PUBLIC hare_bound_segment)
+            target_compile_options(hare_manifest PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_manifest PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_executable(hare_manifest_test tests/hare_manifest.cpp)
+            target_link_libraries(hare_manifest_test PRIVATE hare_manifest Threads::Threads)
+            target_compile_options(hare_manifest_test PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_manifest_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_test(NAME hare_manifest COMMAND hare_manifest_test)
+            set_tests_properties(hare_manifest PROPERTIES TIMEOUT 60)
+            add_library(hare_source_view STATIC src/hare_source_view.cpp)
+            target_link_libraries(hare_source_view PUBLIC hare_manifest)
+            target_compile_options(hare_source_view PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_source_view PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_executable(hare_source_view_test tests/hare_source_view.cpp)
+            # Exercise the real OffsetFile and FileSentenceStore, with no
+            # model weights, graph construction or IB bridge required.
+            target_link_libraries(hare_source_view_test PRIVATE hare_source_view sbert_core Threads::Threads)
+            target_compile_options(hare_source_view_test PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_source_view_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_test(NAME hare_source_view COMMAND hare_source_view_test)
+            add_library(hare_deferred_append STATIC src/hare_deferred_append.cpp)
+            target_link_libraries(hare_deferred_append PUBLIC hare_manifest)
+            target_compile_options(hare_deferred_append PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_deferred_append PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_executable(hare_deferred_append_test tests/hare_deferred_append.cpp)
+            target_link_libraries(hare_deferred_append_test PRIVATE hare_deferred_append Threads::Threads)
+            target_compile_options(hare_deferred_append_test PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_deferred_append_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_test(NAME hare_deferred_append COMMAND hare_deferred_append_test)
+            add_library(hare_durable_append STATIC src/hare_durable_append.cpp)
+            target_link_libraries(hare_durable_append PUBLIC hare_manifest)
+            target_compile_options(hare_durable_append PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_durable_append PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_executable(hare_durable_append_test tests/hare_durable_append.cpp)
+            target_link_libraries(hare_durable_append_test PRIVATE hare_durable_append Threads::Threads)
+            target_compile_options(hare_durable_append_test PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_durable_append_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+            add_test(NAME hare_durable_append COMMAND hare_durable_append_test)
+            set_tests_properties(hare_durable_append PROPERTIES TIMEOUT 60)
+            add_executable(hare_check tools/hare_check.cpp)
+            target_link_libraries(hare_check PRIVATE hare_memory_index)
+            target_compile_options(hare_check PRIVATE
+                                   -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+            set_target_properties(hare_check PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+        endif()
     endif()
 
     # Standalone measured configuration selector; no model/codec dependencies.
@@ -437,4 +550,47 @@ if(APPLE)
     # 4. Accelerate framework binding
     target_link_libraries(sbert_core PUBLIC "-framework Accelerate")
     target_link_libraries(sbert_shared PUBLIC "-framework Accelerate")
+endif()
+
+# Explicit experimental dispatch; default builds remain HNSW-only.
+# The HARE archive is currently built by the energy-test configuration.
+if(SCHMATE_ENABLE_HARE_READER)
+    if(NOT TARGET hare_source_view)
+        message(FATAL_ERROR "SCHMATE_ENABLE_HARE_READER requires SCHMATE_BUILD_ENERGY_TESTS=ON and supported UNIX GNU/Clang")
+    endif()
+    foreach(target sbert_core sbert_shared sbert_extended)
+        target_compile_definitions(${target} PRIVATE SCHMATE_ENABLE_HARE_READER=1)
+        target_link_libraries(${target} PUBLIC hare_source_view hare_durable_append)
+    endforeach()
+    add_executable(hare_bert_reader_test tests/hare_bert_reader.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(hare_bert_reader_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME hare_bert_reader COMMAND hare_bert_reader_test)
+    add_executable(hare_bert_writer_test tests/hare_bert_writer.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(hare_bert_writer_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME hare_bert_writer COMMAND hare_bert_writer_test)
+    add_executable(hare_manager_test tests/hare_manager.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(hare_manager_test PRIVATE sbert_core Threads::Threads)
+    add_test(NAME hare_manager COMMAND hare_manager_test)
+
+    # Real managed-reader benchmark. The tiny smoke run validates the
+    # fixture and equality of all paths, not a latency threshold.
+    add_executable(hare_managed_bench tools/hare_managed_bench.cpp
+                   src/StandaloneSentenceStore.cpp)
+    target_link_libraries(hare_managed_bench PRIVATE sbert_core Threads::Threads)
+    target_compile_options(hare_managed_bench PRIVATE
+                           -O3 -fno-fast-math -ffp-contract=off -fno-lto)
+    set_target_properties(hare_managed_bench PROPERTIES INTERPROCEDURAL_OPTIMIZATION FALSE)
+    add_test(NAME hare_managed_bench_smoke COMMAND hare_managed_bench --smoke)
+    set_tests_properties(hare_managed_bench_smoke PROPERTIES TIMEOUT 60)
+    add_test(NAME hare_managed_concurrent_smoke COMMAND hare_managed_bench --concurrent-smoke)
+    set_tests_properties(hare_managed_concurrent_smoke PROPERTIES TIMEOUT 60)
+    add_test(NAME hare_managed_append_only_smoke COMMAND hare_managed_bench --append-only-smoke)
+    set_tests_properties(hare_managed_append_only_smoke PROPERTIES TIMEOUT 60)
+    add_test(NAME hare_managed_tombstone_smoke COMMAND hare_managed_bench --tombstone-smoke)
+    set_tests_properties(hare_managed_tombstone_smoke PROPERTIES TIMEOUT 60)
+    add_test(NAME hare_managed_tombstone_clustered_smoke COMMAND hare_managed_bench --tombstone-clustered-smoke)
+    set_tests_properties(hare_managed_tombstone_clustered_smoke PROPERTIES TIMEOUT 60)
 endif()

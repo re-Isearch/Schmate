@@ -1,12 +1,13 @@
 #include "Logger.hpp"
 #include "HnswConfig.hpp"
+#include <filesystem>
 
 /*
 Priority order (highest to lowest):
 
 Project config - ./myproject/config.bin (project-specific)
-Local config - ~/.schmate/config.bin (user preferences)
-Global config - /etc/schmate/config.bin (system defaults)
+Local config - ~/.ib/vector_config.bin (user preferences)
+Global config - /etc/ib/vector_config.bin (system defaults)
 Hardcoded defaults - In struct definition
 
 Key features:
@@ -55,8 +56,8 @@ private:
     std::string local_config_path;
     
 public:
-    ConfigLoader(const std::string& global_path = "/etc/ib/hnsw_config.bin",
-                 const std::string& local_path = "~/.ib/hnsw_config.bin")
+    ConfigLoader(const std::string& global_path = "/etc/ib/vector_config.bin",
+                 const std::string& local_path = "~/.ib/vector_config.bin")
         : global_config_path(global_path)
         , local_config_path(expand_home(local_path))
     {}
@@ -67,9 +68,15 @@ public:
         if (enable_debug) cfg.debug = true;
         hnswlib::HnswConfig defaults = cfg;  // Save for comparison
         
+        // A canonical default wins over its legacy spelling at the same
+        // level. Explicit custom paths retain their original semantics.
+        const auto global=legacy_default(global_config_path,
+            "/etc/ib/vector_config.bin","/etc/ib/hnsw_config.bin");
+        const auto local=legacy_default(local_config_path,
+            expand_home("~/.ib/vector_config.bin"),expand_home("~/.ib/hnsw_config.bin"));
         // Load global config (if exists)
-        if (cfg.load_from_file(global_config_path)) {
-            if (cfg.debug) LOG_DEBUG_S() << "Loaded global config from " << global_config_path;
+        if (cfg.load_from_file(global)) {
+            if (cfg.debug) LOG_DEBUG_S() << "Loaded global config from " << global;
             defaults = cfg;  // Update defaults to global config
         } else {
             if (cfg.debug) LOG_DEBUG_S() << "No global config found, using pre-set defaults";
@@ -77,8 +84,8 @@ public:
         
         // Load local config and override (if exists)
         hnswlib::HnswConfig local_cfg = cfg;  // Start with current config
-        if (local_cfg.load_from_file(local_config_path)) {
-            if (local_cfg.debug) LOG_DEBUG_S() << "Loaded local config from " << local_config_path;
+        if (local_cfg.load_from_file(local)) {
+            if (local_cfg.debug) LOG_DEBUG_S() << "Loaded local config from " << local;
             cfg.merge_overrides(local_cfg, defaults);
             if (cfg.debug) LOG_DEBUG_S()  << "Applied local overrides";
         } else {
@@ -92,6 +99,8 @@ public:
     hnswlib::HnswConfig load_with_project(const std::string& project_dir) const {
         hnswlib::HnswConfig cfg = load();  // Start with global+local
         
+        // No project means no project lookup (in particular, not /config.bin).
+        if (project_dir.empty()) return cfg;
         // Try to load project-specific config
         std::string project_config = project_dir + "/config.bin";
         hnswlib::HnswConfig project_cfg = cfg;
@@ -116,6 +125,14 @@ public:
     }
     
 private:
+    static std::string legacy_default(const std::string& path,
+                                      const std::string& canonical,
+                                      const std::string& legacy) {
+        if (path==canonical &&
+            std::filesystem::symlink_status(path).type()==std::filesystem::file_type::not_found)
+            return legacy;
+        return path;
+    }
     static std::string expand_home(const std::string& path) {
         if (path.empty() || path[0] != '~') {
             return path;
@@ -132,8 +149,8 @@ private:
  * 
  * Priority order (highest to lowest):
  * 1. Project-specific config (./myproject/config.bin)
- * 2. Local user config (~/.hnsw/config.bin)
- * 3. Global system config (/etc/hnsw/config.bin)
+ * 2. Local user config (~/.ib/vector_config.bin)
+ * 3. Global system config (/etc/ib/vector_config.bin)
  * 4. Hardcoded defaults (in struct definition)
  * 
  * USAGE:
@@ -162,15 +179,15 @@ private:
  * 
  * EXAMPLE WORKFLOW:
  * 
- * 1. System admin creates /etc/hnsw/config.bin with organization defaults
- * 2. User creates ~/.hnsw/config.bin with personal preferences
+ * 1. System admin creates /etc/ib/vector_config.bin with organization defaults
+ * 2. User creates ~/.ib/vector_config.bin with personal preferences
  * 3. Project creates ./config.bin with project-specific settings
  * 4. Application loads: project > user > system > hardcoded
  * 
  * FILE LOCATIONS:
  * 
- * Global:  /etc/hnsw/config.bin (system-wide)
- * Local:   ~/.hnsw/config.bin (user-specific)
+ * Global:  /etc/ib/vector_config.bin (system-wide)
+ * Local:   ~/.ib/vector_config.bin (user-specific)
  * Project: ./config.bin or ./myproject/config.bin (project-specific)
  * 
  * FEATURES:

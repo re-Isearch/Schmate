@@ -52,7 +52,7 @@
 #include "hnswlib/space_rabitq_dense.h"
 #include "hnswlib/hare_config.h"
 #include "hnswlib/hare_storage.h"
-#include "hare_lut4_u8.h"
+#include "hare_lut4_u8_test.h"
 
 using Clock = std::chrono::steady_clock;
 using Space = hnswlib::SpaceInterface<float>;

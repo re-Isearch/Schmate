@@ -1,5 +1,17 @@
 
 #include "ShardedIndex.hpp"
+#include "VectorDiscovery.hpp"
+#include <set>
+#if defined(SCHMATE_ENABLE_HARE_READER)
+#include "hnswlib/hare/hare_source_view.h"
+#include "hnswlib/hare/hare_queue_contract.h"
+#include <cerrno>
+#include <cstdlib>
+#include <fstream>
+#include <system_error>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <thread>
 #include <future>
 #include <algorithm>
@@ -56,9 +68,156 @@ void ShardedIndex::add_shard(size_t id, bool searchOnly) {
     shard_tuners.emplace_back(std::make_unique<EfSearchTuner>(cfg.ef_search));
 }
 
+#if defined(SCHMATE_ENABLE_HARE_READER)
+namespace {
+bool path_present(const std::filesystem::path& path) {
+    return std::filesystem::symlink_status(path).type()!=std::filesystem::file_type::not_found;
+}
+
+// Do not adopt a partial or older graph namespace, even if a shard is
+// missing or its HIX header is unreadable. A new HARE root also requires
+// virgin source filenames. Existing HARE roots legitimately own the
+// base OBN and source file. Only exact base/shard names are considered.
+bool conflicting_hare_files(const std::string& name,bool creating) {
+    namespace fs=std::filesystem;
+    const auto base=fs::absolute(name);
+    const auto stem=base.filename().string();
+    for (const auto& entry : fs::directory_iterator(base.parent_path())) {
+        const auto filename=entry.path().filename().string();
+        if (filename.rfind(stem,0)!=0) continue;
+        auto suffix=filename.substr(stem.size());
+        bool shard=false;
+        if (suffix.rfind("_s",0)==0) {
+            const auto end=suffix.find_first_not_of("0123456789",2);
+            if (end==2 || end==std::string::npos) continue;
+            suffix.erase(0,end);
+            shard=true;
+        }
+        if (suffix==IndexFileExtensions::hnsw ||
+            suffix==std::string(IndexFileExtensions::hnsw)+".deferred") return true;
+        if ((creating || shard) &&
+            (suffix==IndexFileExtensions::offsets ||
+             suffix==IndexFileExtensions::sentences ||
+             suffix==IndexFileExtensions::lock ||
+             suffix==IndexFileExtensions::tuner ||
+             suffix==IndexFileExtensions::eps ||
+             suffix==IndexFileExtensions::hyparam ||
+             suffix==".hare")) return true;
+    }
+    return false;
+}
+
+void create_hare_namespace(const std::string& name,const HnswConfig& cfg,
+    const SBertGGML& model,const HareWriteLimits& limits) {
+    namespace fs=std::filesystem;
+    if (name.empty() || !cfg.selects_hare() || !cfg.validate())
+        throw std::invalid_argument("Invalid M=0 HARE creation configuration");
+    const auto dim=model.embedding_dim();
+    const auto bits=static_cast<unsigned>(cfg.hare.residual);
+    if (dim<8 || dim>32768 || (dim&(dim-1)) || bits<2 || bits>6)
+        throw std::invalid_argument("HARE requires power-of-two embedding dimension 8..32768 and residual depth 2..6");
+    const size_t code_width=dim/8+16+dim*bits/8+8;
+    if (limits.max_staged_bytes<code_width ||
+        limits.max_metadata_bytes<hare::bound_metadata_bytes)
+        throw std::length_error("HARE batch budgets cannot hold one row");
+    // Use the same identifier contract as HIX and the HF mapper.
+    if (model.model_name().size()>=HFModelMap::MAX_MODEL_ID_LENGTH ||
+        model.model_name().find('\0')!=std::string_view::npos)
+        throw std::invalid_argument("Invalid HARE model identifier");
+    const auto root=fs::absolute(name+".hare");
+    if (conflicting_hare_files(name,true) || path_present(root))
+        throw std::invalid_argument("HARE creation requires a virgin namespace: "+name);
+
+    // Stage both the creation config and the empty manifest as siblings
+    // of the final root. Do not publish a root with missing identity.
+    auto pattern=(root.parent_path()/".hare-create-XXXXXX").string();
+    if (!::mkdtemp(pattern.data()))
+        throw std::system_error(errno,std::generic_category(),"HARE creation staging directory");
+    const fs::path stage(pattern);
+    struct Cleanup {
+        const fs::path& path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path,ec); }
+    } cleanup{stage};
+    HnswConfig saved=cfg;
+    saved.model_name=std::string(model.model_name());
+    // The HIX storage specification is not HARE's codec. Persist the
+    // FP32 input/L2 contract and the actual HARE codec preferences.
+    saved.specification=SpecificationString{};
+    saved.set_metric(Metric::L2);
+    const auto config_path=stage/"config.bin";
+    {
+        std::ofstream out(config_path,std::ios::binary|std::ios::trunc);
+        if (!out) throw std::runtime_error("Cannot write HARE creation config");
+        saved.save(out);
+        out.close();
+        if (!out) throw std::runtime_error("Cannot finish HARE creation config");
+    }
+    const int fd=::open(config_path.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) throw std::system_error(errno,std::generic_category(),"HARE creation config open");
+    int synced;
+    do { synced=::fsync(fd); } while (synced!=0 && errno==EINTR);
+    const int error=errno;
+    ::close(fd);
+    if (synced!=0) throw std::system_error(error,std::generic_category(),"HARE creation config sync");
+    hare::ManifestStore(stage).initialize({dim,bits,cfg.hare.seed});
+    if (limits.append_only)
+        hare::detail::SourceStateLock::initialize_append_only(stage);
+    // Cooperating creators publish complete nonempty directories; an
+    // existing namespace wins. Never replace or clean it on failure.
+    if (conflicting_hare_files(name,true) || path_present(root))
+        throw std::invalid_argument("HARE namespace appeared during creation: "+name);
+    fs::rename(stage,root);
+}
+}
+#endif
+
 // Creator
 ShardedIndex::ShardedIndex(SBertGGML & emb, HnswConfig & c, const string & name,
-	bool searchOnly, void *ptr, InsertionPolicy policy) : embedder(emb), cfg(c), base_name(name), opaque_ptr(ptr), insertion_policy(policy) {
+    bool searchOnly, void *ptr, InsertionPolicy policy)
+    : ShardedIndex(emb,c,name,searchOnly,ptr,policy,HareReadLimits{}) {}
+
+ShardedIndex::ShardedIndex(SBertGGML& emb,HnswConfig& c,const string& name,
+    bool searchOnly,void* ptr,InsertionPolicy policy,HareReadLimits limits,
+    HareWriteLimits write_limits)
+    : embedder(emb),cfg(c),base_name(name),opaque_ptr(ptr),
+      insertion_policy(policy),hare_limits_(limits) {
+    const auto root=std::filesystem::path(name+".hare");
+    const bool existing_hare=std::filesystem::exists(root) || std::filesystem::is_symlink(root);
+    if (existing_hare || cfg.selects_hare()) {
+        // Persisted HARE identity, or explicit M=0 creation. Never
+        // interpret an existing graph as HARE or fall back to HNSW.
+#if defined(SCHMATE_ENABLE_HARE_READER)
+        if (!existing_hare) {
+            if (searchOnly)
+                throw std::invalid_argument("Search-only HARE open requires an existing namespace");
+            create_hare_namespace(name,cfg,embedder,write_limits);
+        } else if (cfg.selects_hare() && !cfg.validate()) {
+            throw std::invalid_argument("Invalid M=0 HARE configuration");
+        }
+        if (!std::filesystem::is_directory(std::filesystem::symlink_status(root)) ||
+            conflicting_hare_files(name,false))
+            throw std::invalid_argument("Invalid or mixed HARE/HIX namespace: "+name);
+        hare_append_only_=hare::detail::SourceStateLock::is_append_only(root);
+        if (!searchOnly && write_limits.append_only && !hare_append_only_)
+            throw std::invalid_argument("Append-only HARE requires a new or already append-only namespace");
+        if (searchOnly) {
+            hare_reader_=true;
+            refresh_hare_reader_locked();
+        } else {
+            // Resume or create under the existing owner lock. Do not
+            // admit any committed numerical mapping on writer open.
+            auto writer=std::make_unique<BertIndex>(embedder,cfg,base_name,
+                BertIndex::HareWriteBatch{write_limits.max_staged_bytes,
+                    write_limits.max_metadata_bytes,std::nullopt,true},opaque_ptr);
+            hare_writer_=true;
+            insertion_policy=InsertionPolicy::Deferred;
+            shards.emplace_back(std::move(writer));
+        }
+        return;
+#else
+        throw std::logic_error("HARE backend was not enabled at build time");
+#endif
+    }
     size_t found = discover_shards(base_name);
     if (found == 0) {
         if (searchOnly) {
@@ -77,7 +236,121 @@ ShardedIndex::ShardedIndex(SBertGGML & emb, HnswConfig & c, const string & name,
 }
 
 
+void ShardedIndex::require_graph_shards() const {
+    if (is_hare())
+        throw std::logic_error("Operation is not supported by this managed HARE route");
+}
+
+void ShardedIndex::refresh_hare_reader_locked(bool force) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    hare::ManifestStore store(base_name+".hare");
+    const auto& limits=hare_limits_;
+    auto next=hare_pin_;
+    const auto active=store.read();
+    if (!next) {
+        next=std::shared_ptr<const hare::PinnedGeneration>(new hare::PinnedGeneration(
+            store.pin(limits.max_payload_bytes,limits.max_metadata_bytes,
+                      limits.pageable?hare::ResidencyPolicy::Pageable:hare::ResidencyPolicy::LockCoarse)));
+    } else {
+        const auto& old=next->manifest();
+        if (active.generation!=old.generation || active.entries!=old.entries ||
+            active.spec.dimension!=old.spec.dimension ||
+            active.spec.residual_bits!=old.spec.residual_bits ||
+            active.spec.transform_seed!=old.spec.transform_seed) {
+            next=std::shared_ptr<const hare::PinnedGeneration>(new hare::PinnedGeneration(
+                store.refresh(*next,limits.max_payload_bytes,limits.max_metadata_bytes)));
+        }
+    }
+    // The append-only policy protects committed source associations even
+    // while a writer holds source EX. A manifest read is the capture
+    // point; a subsequent publication cannot invalidate the old pin.
+    // Keep explicit refresh and cache-disabled mode as full OBN audits.
+    const bool immutable_view=hare_append_only_ && limits.cache_source_visibility && !force;
+    if (immutable_view && next==hare_pin_) return;
+    // Determine the admitted label high-water mark outside source SH.
+    // Normally retained OBN slots are dense and high <= physical rows.
+    // An explicitly constructed sparse label namespace may not satisfy
+    // that bound; retain its per-slot checked capture instead of copying
+    // an arbitrarily large prefix of a sparse file.
+    size_t high=shards.empty()?0:shards.front()->next_label;
+    if (next!=hare_pin_) {
+        // Compute immutable incarnation selection before taking source
+        // SH, even when the namespace needs the sparse-slot fallback.
+        (void)next->latest_label_masks();
+        size_t expected_label=0;
+        for (const auto* segment : next->segments()) {
+            for (size_t label : segment->labels()) {
+                if (label==std::numeric_limits<size_t>::max())
+                    throw std::length_error("HARE label exceeds label_count range");
+                if (hare_append_only_ && label!=expected_label++)
+                    throw std::invalid_argument("HARE append-only committed labels must be dense and ordered");
+                high=std::max(high,label+1);
+            }
+        }
+    }
+    size_t physical_rows=0;
+    for (const auto& entry : next->manifest().entries) {
+        if (entry.rows>std::numeric_limits<size_t>::max()-physical_rows)
+            throw std::length_error("HARE physical row count overflow");
+        physical_rows+=entry.rows;
+    }
+    const auto copy_prefix=high<=physical_rows?std::optional<size_t>(high):std::nullopt;
+    // An unchanged manifest alone is not enough: deletions and pending
+    // recycled slots can change OBN visibility without a publication.
+    const auto old_view=shards.empty()
+        ?std::shared_ptr<const hare::SourceView>{}:shards.front()->hare_view_;
+    auto revision=hare_source_revision_;
+    std::shared_ptr<const hare::SourceView> view;
+    if (immutable_view) {
+        // Only committed bundles are visible. The immutable pin owns
+        // all source coordinates; no pending label can replace them.
+        view=std::make_shared<const hare::SourceView>(next,
+            [](size_t,const OffsetEntry&){return true;});
+        revision.reset();
+    } else {
+        view=BertIndex::capture_hare_view_impl(base_name,next,
+            limits.max_pending_code_bytes,limits.max_pending_metadata_bytes,
+            [](size_t,const OffsetEntry&){return true;},
+            (!force && limits.cache_source_visibility)?old_view:nullptr,revision,copy_prefix);
+    }
+    if (hare_append_only_ && view->size()!=physical_rows)
+        throw std::invalid_argument("HARE append-only source visibility mismatch");
+    if (view==old_view) return; // identical pin and revision
+    if (shards.empty()) {
+        auto reader=std::make_unique<BertIndex>(
+            embedder,cfg,base_name,BertIndex::HareReadOnly{view},opaque_ptr);
+        shards.emplace_back(std::move(reader));
+    } else {
+        auto& reader=*shards.front();
+        // All admission succeeded before updating the stable reader.
+        reader.next_label=high;
+        reader.persisted_count=view->size();
+        reader.hare_view_=std::move(view);
+    }
+    hare_pin_=std::move(next);
+    hare_source_revision_=revision;
+    if (hare_source_captures_!=std::numeric_limits<size_t>::max())
+        ++hare_source_captures_;
+#else
+    (void)force;
+    throw std::logic_error("HARE reader disabled");
+#endif
+}
+
+void ShardedIndex::refresh_hare_reader() {
+    if (!hare_reader_) throw std::logic_error("Not a HARE reader");
+    std::lock_guard<std::mutex> guard(mtx);
+    refresh_hare_reader_locked(true);
+}
+
+size_t ShardedIndex::hare_source_capture_count() const {
+    if (!hare_reader_) throw std::logic_error("Not a HARE reader");
+    std::lock_guard<std::mutex> guard(mtx);
+    return hare_source_captures_;
+}
+
 void ShardedIndex::clear() {
+    require_graph_shards();
     for (auto &shard : shards) {
         shard->clear();
     }
@@ -88,6 +361,8 @@ void ShardedIndex::clear() {
 
 BertIndex & ShardedIndex::current_shard() {
     lock_guard<mutex> lock(mtx);
+    if (hare_writer_) return *shards.front();
+    require_graph_shards();
     if (shards.empty()) throw runtime_error("No shards");
     auto &sh = shards.back();
     if (sh->label_count() >= cfg.max_elements) {
@@ -118,6 +393,40 @@ size_t ShardedIndex::shard_count() const {
 }
 
 size_t ShardedIndex::estimated_resident_bytes() const {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_reader_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        // Conservative mapped payload + copied metadata estimate, not RSS.
+        size_t total=0;
+        const auto add=[&](size_t value) {
+            total=value>std::numeric_limits<size_t>::max()-total
+                ? std::numeric_limits<size_t>::max():total+value;
+        };
+        if (hare_pin_) {
+            for (const auto* segment : hare_pin_->segments()) {
+                add(segment->index().payload_bytes());
+                const size_t row_bytes=sizeof(OffsetEntry)+sizeof(size_t);
+                add(segment->size()>std::numeric_limits<size_t>::max()/row_bytes
+                    ?std::numeric_limits<size_t>::max():segment->size()*row_bytes);
+                // One immutable latest-incarnation mask in the pin and
+                // one mutable-source selection snapshot in the view.
+                const size_t mask_bytes=(segment->size()/64+
+                    size_t(segment->size()%64!=0))*sizeof(uint64_t);
+                add(mask_bytes);
+                add(mask_bytes);
+            }
+        }
+        return total;
+    }
+#endif
+    if (hare_writer_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        // Conservative OBN + free-label bookkeeping estimate, not RSS.
+        const auto& writer=*shards.front();
+        const size_t per_slot=sizeof(OffsetEntry)+sizeof(size_t);
+        return writer.label_count()>std::numeric_limits<size_t>::max()/per_slot
+            ?std::numeric_limits<size_t>::max():writer.label_count()*per_slot;
+    }
     size_t total = 0;
     for (const auto& shard : shards) {
         // Search-only loads allocate for actual population, not cfg.max_elements.
@@ -128,11 +437,14 @@ size_t ShardedIndex::estimated_resident_bytes() const {
 }
 
 void ShardedIndex::set_insertion_policy(InsertionPolicy policy) {
+    if (hare_writer_ && policy==InsertionPolicy::Deferred) return;
+    require_graph_shards();
     for (auto& shard : shards) shard->set_insertion_policy(policy);
     insertion_policy = policy;
 }
 
 void ShardedIndex::set_adaptive_defer(bool defer) {
+    require_graph_shards();
     if (insertion_policy != InsertionPolicy::Adaptive)
         throw std::logic_error("Adaptive admission is not enabled");
     for (auto& shard : shards) shard->set_adaptive_defer(defer);
@@ -140,13 +452,29 @@ void ShardedIndex::set_adaptive_defer(bool defer) {
 }
 
 void ShardedIndex::append(const string_view sentence) {
+    if (hare_writer_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        shards.front()->append(sentence);
+        return;
+    }
     current_shard().append(sentence);
 }
 void ShardedIndex::append(const string_view sentence, int64_t sid, uint32_t span) {
+    if (hare_writer_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        shards.front()->append(sentence,sid,span);
+        return;
+    }
     current_shard().append(sentence, sid, span);
 }
 
 void ShardedIndex::remove(size_t label) {
+    if (hare_writer_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        shards.front()->remove(label);
+        return;
+    }
+    require_graph_shards();
    for (auto &sh : shards) {
      sh->remove(label);
    }
@@ -154,19 +482,32 @@ void ShardedIndex::remove(size_t label) {
 
 
 std::vector<size_t> ShardedIndex::find_labels_by_sid(int64_t sid, size_t shard) const {
+  if (is_hare()) {
+      std::lock_guard<std::mutex> guard(mtx);
+      if (shard!=0) throw std::out_of_range("Invalid HARE shard");
+      return shards.front()->find_labels_by_sid(sid);
+  }
   return get_shard(shard).find_labels_by_sid(sid);
 }
 
 
 void ShardedIndex::remove(size_t label, size_t shard) {
+    if (hare_writer_) {
+        if (shard!=0) throw std::out_of_range("Invalid HARE shard");
+        remove(label);
+        return;
+    }
+    require_graph_shards();
     get_shard(shard).remove(label);
 }
 void ShardedIndex::undelete(size_t label, const OffsetEntry &entry, size_t shard) {
+    require_graph_shards();
     get_shard(shard).undelete(label, entry);
 }
 
 size_t ShardedIndex::removeDeletedElements(std::function<bool(size_t)>isDeleted, size_t shard)
 {
+    require_graph_shards();
     return get_shard(shard).removeDeletedElements(isDeleted);
 }
 
@@ -243,29 +584,81 @@ std::vector<SearchResult> ShardedIndex::parallel_search(std::vector<std::unique_
 // search variants
 
 vector<SearchResult> ShardedIndex::search(const string & query) {
+    if (hare_writer_) throw std::logic_error("Search requires a search-only HARE manager");
+    if (hare_reader_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        refresh_hare_reader_locked();
+        return shards.front()->search(query,0);
+    }
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.search(query,ef);},
                            cfg.default_search_mode != SearchModes::Epsilon);
 }
 vector<SearchResult> ShardedIndex::knn(const string & query, size_t k) {
+    if (hare_writer_) throw std::logic_error("Search requires a search-only HARE manager");
+    if (hare_reader_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        refresh_hare_reader_locked();
+        return shards.front()->knn(query,k,0);
+    }
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.knn(query,k,ef);});
 }
+std::vector<SearchResult> ShardedIndex::search_with_deletion_feedback(
+    const std::string& query,const BertIndex::DeletionFeedback& feedback,
+    size_t max_retries,size_t k) {
+    if (!hare_reader_)
+        throw std::logic_error("Deletion feedback requires a managed HARE reader");
+    std::lock_guard<std::mutex> guard(mtx);
+    if (cfg.default_search_mode!=SearchModes::Knn)
+        throw std::invalid_argument("HARE reader currently supports kNN only");
+    refresh_hare_reader_locked();
+    return shards.front()->knn_with_deletion_feedback(query,feedback,max_retries,k);
+}
+
+std::vector<SearchResult> ShardedIndex::search_with_source_filter(
+    const std::string& query,const BertIndex::SourceFilter& visible,size_t k) {
+    if (!hare_reader_)
+        throw std::logic_error("Source filtering requires a managed HARE reader");
+    std::lock_guard<std::mutex> guard(mtx);
+    if (cfg.default_search_mode!=SearchModes::Knn)
+        throw std::invalid_argument("HARE reader currently supports kNN only");
+    refresh_hare_reader_locked();
+    return shards.front()->knn_with_source_filter(query,visible,k);
+}
+
+std::vector<SearchResult> ShardedIndex::search_with_competitive_filter(
+    const std::string& query,const BertIndex::SourceFilter& visible,size_t k) {
+    if (!hare_reader_)
+        throw std::logic_error("Source filtering requires a managed HARE reader");
+    std::lock_guard<std::mutex> guard(mtx);
+    if (cfg.default_search_mode!=SearchModes::Knn)
+        throw std::invalid_argument("HARE reader currently supports kNN only");
+    refresh_hare_reader_locked();
+    return shards.front()->knn_with_competitive_filter(query,visible,k);
+}
+
 vector<SearchResult> ShardedIndex::radius(const string & query, float minScore) {
+    require_graph_shards();
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.radius(query,minScore,ef);});
 }
 vector<SearchResult> ShardedIndex::relative(const string & query, float alpha) {
+    require_graph_shards();
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.relative(query,alpha,0,ef);});
 }
 vector<SearchResult> ShardedIndex::adaptive(const string & query,
                                             float alpha, size_t minN,
                                             size_t lookahead, float gapDelta) {
+    require_graph_shards();
     return parallel_search(shards, [&](BertIndex &sh, size_t ef){return sh.adaptive(query,alpha,minN,lookahead,gapDelta,ef);});
 }
 vector<SearchResult> ShardedIndex::epsilon_search(const string & query, float epsilon) {
+    require_graph_shards();
     return parallel_search(shards, [&](BertIndex &sh, size_t){return sh.epsilon_search(query, epsilon);}, false);
 } 
 
 
 string ShardedIndex::reconstruct_sid(int64_t sid) {
+    std::unique_lock<std::mutex> guard(mtx,std::defer_lock);
+    if (is_hare()) guard.lock();
     for (auto &sh : shards) {
         string s = sh->reconstruct_sentence(sid);
         if (!s.empty()) return s;
@@ -274,6 +667,8 @@ string ShardedIndex::reconstruct_sid(int64_t sid) {
 }
 
 string ShardedIndex::reconstruct_label(size_t label) {
+    std::unique_lock<std::mutex> guard(mtx,std::defer_lock);
+    if (is_hare()) guard.lock();
     for (auto &sh : shards) { 
         string s = sh->reconstruct_label(label);
         if (!s.empty()) return s;
@@ -308,9 +703,137 @@ static void remove_safe_indexes(const std::string &shard_prefix) {
   remove_safe(shard_prefix + IndexFileExtensions::hnsw);
 }
 
+// Read only the identity files. Directory enumeration also catches a
+// graph shard or deferred queue without a root HIX, rather than silently
+// creating another backend at the same physical stem.
+schmate::VectorDiscovery schmate::discover_vector_index(
+    const std::string& name,const HnswConfig& defaults) {
+    namespace fs=std::filesystem;
+    if (name.empty()) throw std::invalid_argument("Empty vector namespace");
+    const auto base=fs::absolute(name);
+    const auto stem=base.filename().string();
+    const auto dir=base.parent_path();
+    std::map<size_t,fs::path> graphs;
+    std::set<size_t> queues,offsets;
+    bool hare=false;
+    const auto invalid=[&](const char* reason) {
+        throw std::runtime_error(std::string(reason)+": "+name);
+    };
+    if (fs::exists(dir)) for (const auto& entry : fs::directory_iterator(dir)) {
+        const auto filename=entry.path().filename().string();
+        if (filename.compare(0,stem.size(),stem)!=0) continue;
+        auto suffix=filename.substr(stem.size());
+        size_t shard=0;
+        bool sharded=false;
+        if (suffix.rfind("_s",0)==0) {
+            const auto end=suffix.find_first_not_of("0123456789",2);
+            if (end==2 || end==std::string::npos) continue;
+            const auto number=suffix.substr(2,end-2);
+            suffix.erase(0,end);
+            if (suffix!=IndexFileExtensions::hnsw &&
+                suffix!=std::string(IndexFileExtensions::hnsw)+".deferred" &&
+                suffix!=IndexFileExtensions::offsets && suffix!=".hare") continue;
+            const auto n=std::stoull(number);
+            if (!n || n>std::numeric_limits<size_t>::max() ||
+                number!=std::to_string(n)) invalid("Invalid vector shard name");
+            shard=static_cast<size_t>(n);
+            sharded=true;
+        }
+        if (suffix==".hare") {
+            if (sharded) invalid("Unexpected sharded HARE namespace");
+            hare=true;
+        } else if (suffix==IndexFileExtensions::hnsw) {
+            graphs.emplace(shard,entry.path());
+        } else if (suffix==std::string(IndexFileExtensions::hnsw)+".deferred") {
+            queues.insert(shard);
+        } else if (suffix==IndexFileExtensions::offsets) {
+            offsets.insert(shard);
+        }
+    }
+    if (hare) {
+        if (!graphs.empty() || !queues.empty() ||
+            (!offsets.empty() && *offsets.rbegin()!=0))
+            invalid("Mixed HIX/HARE namespace");
+#if defined(SCHMATE_ENABLE_HARE_READER)
+        auto saved=read_hare_creation_config(name);
+        if (!saved || saved->model_name.empty())
+            invalid("Missing HARE model identity");
+        const auto manifest=hnswlib::hare::ManifestStore(name+".hare").read();
+        if (manifest.spec.residual_bits!=static_cast<unsigned>(saved->hare.residual) ||
+            manifest.spec.transform_seed!=saved->hare.seed)
+            invalid("HARE creation config/manifest codec mismatch");
+        if (!manifest.entries.empty() &&
+            !fs::is_regular_file(name+IndexFileExtensions::offsets))
+            invalid("Missing HARE offsets");
+        return {VectorBackend::HARE,*saved,manifest.spec.dimension};
+#else
+        invalid("HARE backend was not enabled at build time");
+#endif
+    }
+    for (const auto shard : queues)
+        if (!graphs.count(shard)) invalid("Deferred graph queue lacks HIX identity");
+    for (const auto shard : offsets) {
+        if (graphs.count(shard)) continue;
+        // A legacy unused base OBN is not a backend identity. Do not
+        // adopt a populated or orphaned shard as a new field.
+        if (shard || !graphs.empty()) invalid("Orphan vector offsets");
+        const auto path=name+IndexFileExtensions::offsets;
+        if (!fs::is_regular_file(path) || fs::file_size(path)<16)
+            invalid("Invalid unassociated vector offsets");
+        OffsetFile probe(path,1,true);
+        if (probe.has_entries()) invalid("Populated vector offsets lack backend identity");
+    }
+    if (graphs.empty()) return {VectorBackend::None,defaults,0};
+    std::optional<UnifiedIndexMeta> first;
+    size_t centroid_k=0,expected=0;
+    for (const auto& [shard,path] : graphs) {
+        if (shard!=expected++) invalid("Gapped HIX shard namespace");
+        auto offset_path=path;
+        offset_path.replace_extension(IndexFileExtensions::offsets);
+        if (!offsets.count(shard) || !fs::is_regular_file(path) ||
+            !fs::is_regular_file(offset_path))
+            invalid("Incomplete HIX shard");
+        std::ifstream in(path,std::ios::binary);
+        UnifiedIndexMeta meta;
+        if (!meta.load(in) || !meta.M_ || meta.identifier().empty())
+            invalid("Invalid HIX metadata or missing model identity");
+        if (meta.normalize_!=(meta.metric_==Metric::Cosine) ||
+            static_cast<unsigned>(meta.quantization_)>static_cast<unsigned>(QuantMode::BF16) ||
+            static_cast<unsigned>(meta.bin_mode_)>static_cast<unsigned>(OptBinMode::RABITQ_EXTENDED) ||
+            static_cast<unsigned>(meta.storage_type_)>static_cast<unsigned>(StorageType::FLOAT64))
+            invalid("Unsupported HIX metadata");
+        size_t k=0;
+        if (meta.bin_mode_==OptBinMode::RABITQ_CENTROID)
+            k=SpaceCentroidRaBitQ::read_centroid_count(in,meta.dim_);
+        if (!first) {
+            first=meta;
+            centroid_k=k;
+        } else if (meta.identifier()!=first->identifier() || meta.dim_!=first->dim_ ||
+                   meta.metric_!=first->metric_ || meta.normalize_!=first->normalize_ ||
+                   meta.quantization_!=first->quantization_ || meta.bin_mode_!=first->bin_mode_ ||
+                   meta.storage_type_!=first->storage_type_ ||
+                   meta.matryoshka_dim_!=first->matryoshka_dim_ ||
+                   meta.enable_rescoring_!=first->enable_rescoring_) {
+            invalid("Incompatible HIX shard identities");
+        }
+    }
+    auto config=config_for_index(defaults,first);
+    // A HARE creation template's research settings are irrelevant to HIX.
+    if (defaults.selects_hare()) config.hare=HareConfig{};
+    if (!config.ef_search) config.ef_search=first->ef_ ? first->ef_ : 64;
+    if (centroid_k) {
+        config.rabitq_centroid_k=centroid_k;
+        config.rabitq_training_sample=std::max(config.rabitq_training_sample,centroid_k);
+    }
+    if (!config.validate()) invalid("Invalid effective HIX configuration");
+    return {VectorBackend::HNSW,config,first->dim_};
+}
+
 bool ShardedIndex::Exists(const string &name)
 {
-  return file_exists (name + IndexFileExtensions::hnsw);
+  const auto root=std::filesystem::path(name+".hare");
+  return std::filesystem::exists(root) || std::filesystem::is_symlink(root) ||
+         file_exists(name+IndexFileExtensions::hnsw);
 }
 
 
@@ -490,6 +1013,7 @@ size_t ShardedIndex::rebuild_stored(
 size_t ShardedIndex::export_merged(
     const std::string& output_directory, ShardMergePath path,
     SBertGGML& target_embedder, HnswConfig target_config) {
+    require_graph_shards();
     namespace fs = std::filesystem;
     if (path != ShardMergePath::FastReuseFp32 &&
         path != ShardMergePath::FastReusePacked &&
@@ -685,6 +1209,7 @@ size_t ShardedIndex::export_merged(
 
 bool ShardedIndex::merge()
 {
+    require_graph_shards();
     // Do not report a successful merge or enter the old file-swapping path
     // before codebook-aware atomic rebuilding is implemented for CRP2.
     if (cfg.mode() == OptBinMode::RABITQ_CENTROID && shards.size() >= 2)
@@ -699,6 +1224,7 @@ bool ShardedIndex::merge()
 
 bool ShardedIndex::merge_last_two()
 {
+    require_graph_shards();
     const size_t n = shards.size();
     if (n < 2) {
         LOG_WARN_S() << "merge_last_two(): need at least 2 shards to merge.";
@@ -1018,6 +1544,8 @@ void ShardedIndex::merge_last_two() {
 #endif
 
 std::string ShardedIndex::get_text(const SearchResult &r, bool full_sentence) const {
+    std::unique_lock<std::mutex> guard(mtx,std::defer_lock);
+    if (is_hare()) guard.lock();
     // naive: just try each shard until we find a matching label/sentence
     for (auto &sh : shards) {
         std::string txt = sh->get_text(r, full_sentence);
@@ -1028,11 +1556,26 @@ std::string ShardedIndex::get_text(const SearchResult &r, bool full_sentence) co
 
 
 OffsetEntry ShardedIndex::get_offset_entry(size_t shard, size_t label) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+    if (hare_writer_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        if (shard!=0) throw std::out_of_range("Invalid HARE shard");
+        return shards.front()->offsets->get(label);
+    }
+    if (hare_reader_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        if (shard!=0) throw std::out_of_range("Invalid HARE shard");
+        const auto entry=shards.front()->hare_view_->find_offset(label);
+        if (!entry) throw std::out_of_range("HARE label is not visible");
+        return *entry;
+    }
+#endif
     return shards[shard]->offsets->get(label);
 }
 
 
 void ShardedIndex::delete_byAddress(int64_t address, size_t shard) {
+    require_graph_shards();
     if (shard >= shards.size()) {
         throw std::runtime_error("delete_byAddress: invalid shard index");
     }
@@ -1046,6 +1589,7 @@ void ShardedIndex::delete_byAddress(int64_t address, size_t shard) {
 }
 
 void ShardedIndex::undelete_byAddress(int64_t address, size_t shard) {
+    require_graph_shards();
     if (shard >= shards.size()) {
         throw std::runtime_error("undelete_byAddress: invalid shard index");
     }
@@ -1059,6 +1603,12 @@ void ShardedIndex::undelete_byAddress(int64_t address, size_t shard) {
 }
 
 void ShardedIndex::flush() {
+    if (hare_reader_) return; // clean read-only cache eviction
+    if (hare_writer_) {
+        std::lock_guard<std::mutex> guard(mtx);
+        shards.front()->flush();
+        return;
+    }
 //     std::lock_guard<std::mutex> lock(mu);
     for (auto &sh : shards) sh->flush();
     if (cfg.debug)
@@ -1067,6 +1617,8 @@ void ShardedIndex::flush() {
 
 
 int64_t ShardedIndex::get_sentence_id(size_t label, size_t shard) {
+    std::unique_lock<std::mutex> guard(mtx,std::defer_lock);
+    if (is_hare()) guard.lock();
    if (shard >= shards.size()) {
         throw std::runtime_error("get_sentence_id: invalid shard index");
     }
