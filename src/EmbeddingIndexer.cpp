@@ -258,11 +258,13 @@ EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, const STRING& Datatype, bool
             }
         };
         ConfigLoader loader;
-        auto defaults=loader.load_with_project(option("project").toStdString());
-        if (defaults.model_name.empty()) {
-            const STRING model=option("model");
-            defaults.model_name=model.IsEmpty() ? default_model : model.toStdString();
-        }
+        auto defaults=loader.load_for_index(Parent->GetDbFileStem().toStdString(),
+                                            option("project").toStdString());
+        // A model named in the database profile is an explicit creation choice.
+        // Persisted fields still resolve their own model in State::get().
+        const STRING model=option("model");
+        if (!model.IsEmpty()) defaults.model_name=model.toStdString();
+        else if (defaults.model_name.empty()) defaults.model_name=default_model;
         state=std::make_unique<State>(Parent,std::move(defaults),searchOnly);
     } catch (const std::exception& e) {
         message_log(LOG_ERROR,"Cannot initialize vector bridge: %s",e.what());

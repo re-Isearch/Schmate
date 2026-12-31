@@ -6,6 +6,7 @@
 Priority order (highest to lowest):
 
 Project config - ./myproject/config.bin (project-specific)
+Index config - <physical index directory>/config.bin
 Local config - ~/.ib/vector_config.bin (user preferences)
 Global config - /etc/ib/vector_config.bin (system defaults)
 Hardcoded defaults - In struct definition
@@ -15,6 +16,7 @@ Key features:
 merge_overrides() - Only copies fields that differ from defaults
 ConfigLoader - Handles the loading priority automatically
 load_with_project() - Adds project-specific overrides
+load_for_index() - Adds physical index-directory and project overrides
 
 */
 
@@ -95,25 +97,27 @@ public:
         return cfg;
     }
     
-    // Load from specific project directory
+    // Load from specific project directory (without an index context).
     hnswlib::HnswConfig load_with_project(const std::string& project_dir) const {
-        hnswlib::HnswConfig cfg = load();  // Start with global+local
-        
-        // No project means no project lookup (in particular, not /config.bin).
-        if (project_dir.empty()) return cfg;
-        // Try to load project-specific config
-        std::string project_config = project_dir + "/config.bin";
-        hnswlib::HnswConfig project_cfg = cfg;
-        if (project_cfg.load_from_file(project_config)) {
-            if (cfg.debug) LOG_DEBUG_S() << "Loaded project config from " << project_config;
-            hnswlib::HnswConfig base = cfg;
-            cfg.merge_overrides(project_cfg, base);
-            if (cfg.debug) LOG_DEBUG_S() << "Applied project overrides";
-        }
-        
+        auto cfg = load();
+        apply_directory_config(cfg, project_dir, "project");
         return cfg;
     }
-    
+
+    // Use the physical database stem, not a logical/virtual database name.
+    // All field sidecars for a physical database share this directory.
+    hnswlib::HnswConfig load_for_index(const std::string& index_stem,
+                                     const std::string& project_dir = {}) const {
+        auto cfg = load();
+        if (!index_stem.empty()) {
+            auto dir = std::filesystem::path(index_stem).parent_path();
+            if (dir.empty()) dir = ".";
+            apply_directory_config(cfg, dir.string(), "index");
+        }
+        apply_directory_config(cfg, project_dir, "project");
+        return cfg;
+    }
+
     // Save as global default
     bool save_global(const hnswlib::HnswConfig& cfg) const {
         return cfg.save_to_file(global_config_path);
@@ -125,6 +129,20 @@ public:
     }
     
 private:
+    static void apply_directory_config(hnswlib::HnswConfig& cfg,
+                                       const std::string& dir,
+                                       const char* level) {
+        // An unspecified directory must not accidentally read /config.bin.
+        if (dir.empty()) return;
+        const auto path = (std::filesystem::path(dir) / "config.bin").string();
+        auto candidate = cfg;
+        if (candidate.load_from_file(path)) {
+            const auto base = cfg;
+            cfg.merge_overrides(candidate, base);
+            if (cfg.debug) LOG_DEBUG_S() << "Applied " << level << " config from " << path;
+        }
+    }
+
     static std::string legacy_default(const std::string& path,
                                       const std::string& canonical,
                                       const std::string& legacy) {
@@ -149,9 +167,10 @@ private:
  * 
  * Priority order (highest to lowest):
  * 1. Project-specific config (./myproject/config.bin)
- * 2. Local user config (~/.ib/vector_config.bin)
- * 3. Global system config (/etc/ib/vector_config.bin)
- * 4. Hardcoded defaults (in struct definition)
+ * 2. Physical index-directory config (config.bin)
+ * 3. Local user config (~/.ib/vector_config.bin)
+ * 4. Global system config (/etc/ib/vector_config.bin)
+ * 5. Hardcoded defaults (in struct definition)
  * 
  * USAGE:
  * 
@@ -162,6 +181,9 @@ private:
  * // With project-specific overrides
  * HnswConfig cfg = loader.load_with_project("./myproject");
  * 
+ * // With a physical index stem and optional explicit project
+ * HnswConfig cfg = loader.load_for_index("/tmp/JUNK/JUNK", "./myproject");
+ *
  * // Save configurations
  * loader.save_global(cfg);   // Save as global defaults
  * loader.save_local(cfg);    // Save as local overrides
@@ -182,12 +204,13 @@ private:
  * 1. System admin creates /etc/ib/vector_config.bin with organization defaults
  * 2. User creates ~/.ib/vector_config.bin with personal preferences
  * 3. Project creates ./config.bin with project-specific settings
- * 4. Application loads: project > user > system > hardcoded
+ * 4. Application loads: project > index directory > user > system > hardcoded
  * 
  * FILE LOCATIONS:
  * 
  * Global:  /etc/ib/vector_config.bin (system-wide)
  * Local:   ~/.ib/vector_config.bin (user-specific)
+ * Index:   <physical index directory>/config.bin
  * Project: ./config.bin or ./myproject/config.bin (project-specific)
  * 
  * FEATURES:
@@ -213,9 +236,10 @@ private:
  *    - Parse from config files
  *    - Display in logs
  * 
- * 6. Three-level override system:
+ * 6. Four-level override system:
  *    - Global defaults
  *    - Local user overrides
+ *    - Physical index-directory overrides
  *    - Project-specific overrides
  */
 
