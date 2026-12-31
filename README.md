@@ -1,5 +1,11 @@
 # Project Schmate (שמאטע) for re-Isearch (CoreQuarry)
 
+## Releases
+
+**[Schmate — corequarry-v1.0.0-rc.1](https://github.com/re-Isearch/Schmate/releases/tag/corequarry-v1.0.0-rc.1)** is the integration-tested source pre-release of Schmate, with release notes, build instructions and regression results. HNSW remains the default numerical backend; HARE is experimental and opt-in.
+
+See the parent [CoreQuarry v1.0.0-rc.1 release](https://github.com/re-Isearch/CoreQuarry/releases/tag/v1.0.0-rc.1) for the exact component pins and reproducible integrated build. Use the tagged snapshot for that release; `main` is the ongoing development branch and may differ.
+
 ## Schmate Local Bare Metal/Edge Vector Database for Humans and Agents.
 
 While this project was originally concieved as a module to provide vector
