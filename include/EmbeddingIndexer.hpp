@@ -62,10 +62,11 @@ public:
 
   PIRSET  search(const STRING &fieldname, const STRING &query);
 
-  // Last admitted model's dimension (zero before first text-field use).
+  // Configured raw dimension or last admitted text model dimension.
   size_t embedding_dim() const { return dim;}
 
 private:
+  EmbeddingIndexer(IDBOBJ *Parent, const STRING& DataType, bool searchOnly, size_t explicit_dimension);
   IDBOBJ*  Parent;
   bool     unified = false;
   size_t   dim{0};

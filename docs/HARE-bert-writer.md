@@ -76,3 +76,19 @@ Maintainer native checkpoint at 5115400: 42/42 passed and both no-consolidation 
 ## Metadata-driven IB field admission
 
 IB resolves the physical field stem before selecting an embedding model. The shared discovery/model-resolution code is in `VectorDiscovery.hpp`, extracted from the standalone CLI. HIX and HARE are mutually exclusive. Missing or corrupt identity, gapped HIX shards, populated orphan offsets and deferred graph queues without HIX identity fail closed. Existing HIX metadata or HARE config/manifest establishes the backend/model/codec; M is a creation default. HIX does not record every upstream model/chunking preference. Legacy HARE roots without creation metadata still require the explicit legacy API. Exact GGUF weight fingerprints are not stored; unresolved/ambiguous variants fail instead of guessing. The bridge keeps its field cache bounded with the existing LRU and shares loaded models by resolved file path. `Ok()` is a side-effect-free bridge readiness check. Neither the graph nor HARE payloads are opened until a field is used. Raw-vector support is still unimplemented. Canonical INI names VECTOR, VECTOR_2 and VECTOR_3 have legacy HNSW fallbacks; default configuration filenames now use vector_config.bin with legacy hnsw_config.bin fallback. No persistent format changes. Native tests pending.
+
+## Explicit offline retirement for a database rebuild
+
+`ShardedIndex::retire(stem)` is the destructive counterpart of configured
+creation, used by IB's full rebuild (not append, search or logical deletion).
+Close **all** readers and writers and prevent new opens before calling it.
+The ordinary HIX unlink API still refuses HARE. Retirement validates a real
+HARE directory and its manifest, rejects a mixed namespace, and attempts
+nonblocking exclusive acquisition of the queue/source/manifest lock
+inodes before removing the exact field's OBN/source sidecars and HARE root
+(including old segments and pending batches). It does not open the model or
+numerical payload and does not remove original IB documents. Missing files
+are success; malformed roots or busy locks require explicit intervention.
+These checks cannot establish that no reader holds a pin: this is an offline
+operation, not an online GC protocol or a multi-file transaction. An I/O
+failure may leave a partially retired index and must abort the rebuild.

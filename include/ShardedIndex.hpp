@@ -110,6 +110,11 @@ public:
     // unlink files (naive, brute-force
     static bool unlink(const std::string &path);
 
+    // Explicit destructive OFFLINE rebuild: all readers/writers must
+    // have closed the namespace and no new opens may race retirement.
+    // Missing files are success; errors are reported or thrown. No model.
+    static bool retire(const std::string &path);
+
 
     // Pass the pointer to our shards...
     void set_opaque_ptr(void *ptr) {

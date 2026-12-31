@@ -10,6 +10,8 @@
 #include <fstream>
 #include <system_error>
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #include <thread>
@@ -1636,6 +1638,68 @@ bool ShardedIndex::unlink(const std::string &path) {
    }
   return result == 0;
 }
+
+// A pin can outlive flock: this is an OFFLINE rebuild, not online GC.
+// The caller must quiesce readers, writers and new opens.
+bool ShardedIndex::retire(const std::string& path) {
+    namespace fs=std::filesystem;
+    if (path.empty()) throw std::invalid_argument("Empty vector retirement stem");
+    const auto root=fs::path(path+".hare");
+    const auto status=fs::symlink_status(root);
+    if (status.type()!=fs::file_type::not_found) {
+#if defined(SCHMATE_ENABLE_HARE_READER)
+        if (!fs::is_directory(status) || conflicting_hare_files(path,false))
+            throw std::invalid_argument("Cannot retire invalid or mixed HARE namespace: "+path);
+        // Keep the permanent lock inodes until retirement. Fail promptly
+        // if a managed owner, source capture or manifest writer is busy.
+        const char* names[]={hare::detail::queue_lock_name,
+                             hare::detail::source_lock_name,
+                             ".hare-writer.lock"};
+        struct Locks {
+            int fd[3]={-1,-1,-1};
+            ~Locks() { for (int f : fd) if (f>=0) ::close(f); }
+        } locks;
+        (void)hare::ManifestStore(root).read();
+        for (size_t i=0;i<3;++i) {
+            const auto file=root/names[i];
+            auto& fd=locks.fd[i];
+            fd=::open(file.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
+            if (fd<0) throw std::system_error(errno,std::generic_category(),"HARE retirement lock open");
+            struct stat st{};
+            if (::fstat(fd,&st)!=0)
+                throw std::system_error(errno,std::generic_category(),"HARE retirement lock stat");
+            if (!S_ISREG(st.st_mode)) throw std::invalid_argument("Invalid HARE retirement lock");
+            int rc;
+            do { rc=::flock(fd,LOCK_EX|LOCK_NB); } while (rc!=0 && errno==EINTR);
+            if (rc!=0)
+                throw std::system_error(errno,std::generic_category(),"HARE retirement busy");
+        }
+        (void)hare::ManifestStore(root).read();
+        // These exact sidecars belong to this field, not the original
+        // documents. unlink never follows symlinks or removes directories.
+        for (const auto& ext : {IndexFileExtensions::offsets,IndexFileExtensions::sentences}) {
+            const auto file=path+ext;
+            if (::unlink(file.c_str())!=0 && errno!=ENOENT)
+                throw std::system_error(errno,std::generic_category(),"HARE retirement: "+file);
+        }
+        fs::remove_all(root); // includes obsolete segments and pending batches
+        return true;
+#else
+        throw std::logic_error("Cannot retire HARE: backend disabled");
+#endif
+    }
+
+    // Existing HIX removal behavior, but missing files are success
+    // during a rebuild and shard failures must not be hidden.
+    if (BertIndex::unlink(path)>0) return false;
+    for (size_t i=0;i<50;++i) {
+        const int result=BertIndex::unlink(path+SHARD(i));
+        if (result>0) return false;
+        if (result==-1 && i>3) break;
+    }
+    return true;
+}
+
 
 
 

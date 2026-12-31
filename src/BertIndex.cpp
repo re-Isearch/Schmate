@@ -1420,21 +1420,17 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
     bool insert_raw = false;
     std::vector<Chunk> chunks;
 
-    // Detect pre-encoded vector pass-through (hex float32, base64, float array)
-    enum { _none, _float32, _base64, _arrays, _hex_int8, _hex_int4, _hex_binary } encoding;
-
-    if (schmate_util::isEncodedFloat32Vector(sentence, embedder.n_embd))
-        encoding = _float32;
-    else if (schmate_util::isBase64Float32Vector(sentence, embedder.n_embd))
-        encoding = _base64;
-    else if (schmate_util::isFloatArrayVector(sentence, embedder.n_embd))
-        encoding = _arrays;
-    else
-        encoding = _none;
-
-    if (encoding != _none) {
-        chunks.emplace_back(std::string(sentence.data(), sentence.size()), 0, sentence.size());
-        insert_raw = true;
+    // Raw slots must never tokenize. Model-backed slots retain their
+    // existing pre-encoded pass-through for recognized FP32 inputs.
+    const auto dimension = embedder.embedding_dim();
+    insert_raw = embedder.is_raw() ||
+        schmate_util::isHexFloat32Vector(sentence, dimension) ||
+        schmate_util::isBase64Float32Vector(sentence, dimension) ||
+        schmate_util::isFloatArrayVector(sentence, dimension);
+    std::vector<float> raw_embedding;
+    if (insert_raw) {
+        raw_embedding = schmate_util::decodeFloat32Vector(sentence, dimension);
+        chunks.emplace_back(std::string(sentence), 0, sentence.size());
     } else {
         chunks = chunk_tokens(sentence);
     }
@@ -1471,16 +1467,7 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
         if (chunks.size()>hare_queue_->remaining_rows() ||
             new_slots>std::numeric_limits<size_t>::max()-next_label)
             throw std::length_error("HARE batch capacity exhausted");
-        if (insert_raw) {
-            std::vector<float> emb;
-            switch (encoding) {
-                case _float32: emb=schmate_util::hexToFloat32(chunks[0].text); break;
-                case _base64: emb=schmate_util::base64ToFloat32(chunks[0].text); break;
-                case _arrays: emb=schmate_util::floatArrayToFloat32(chunks[0].text); break;
-                default: break;
-            }
-            embeddings.push_back(std::move(emb));
-        }
+        if (insert_raw) embeddings.push_back(std::move(raw_embedding));
         if (embeddings.size()!=chunks.size())
             throw std::invalid_argument("HARE embedding batch count mismatch");
         for (const auto& emb : embeddings)
@@ -1511,14 +1498,7 @@ size_t BertIndex::append(const std::string_view sentence, int64_t sentence_id, u
 
         // --- Embed and insert into HNSW index ---
         if (insert_raw) {
-            std::vector<float> emb;
-            switch (encoding) {
-                case _float32: emb = schmate_util::hexToFloat32(chunk.text);        break;
-                case _base64:  emb = schmate_util::base64ToFloat32(chunk.text);     break;
-                case _arrays:  emb = schmate_util::floatArrayToFloat32(chunk.text); break;
-                default: break;
-            }
-            add_or_defer(emb.data(), (hnswlib::labeltype)(label));
+            add_or_defer(raw_embedding.data(), (hnswlib::labeltype)(label));
         } else {
             auto &emb = embeddings[ci];
 

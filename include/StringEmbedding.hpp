@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <cstring>
 #include <variant>
+#include <string_view>
+#include <cctype>
 
 
 /*
@@ -148,6 +150,7 @@ inline std::vector<float> hexToVectorFloat(const std::string& hexStr, size_t tar
 
 // Fast validation: check if string is hex-encoded float32 vector of given dimension
 inline bool isHexFloat32Vector(const std::string_view str, size_t targetDimension) {
+    if (!targetDimension || targetDimension > SIZE_MAX / 8) return false;
     // Fast length check first
     size_t expectedLength = targetDimension * 8; // 8 hex chars per float32
 
@@ -176,7 +179,7 @@ inline bool isHexFloat32Vector(const std::string_view str, size_t targetDimensio
     }
 
     // Exact match required and final position must be even
-    return hexCount == expectedLength && consecutiveHex & 1 /* consecutiveHex % 2 == 0 */;
+    return targetDimension != 0 && hexCount == expectedLength && !(consecutiveHex & 1);
 }
 
 // Fast validation: check if string is hex-encoded float32 vector of given dimension
@@ -277,47 +280,28 @@ std::vector<uint8_t> base64Decode(const std::string& b64Str);
 // So dim float32s = dim*4 bytes → ceil(dim*4/3)*4 chars (with = padding)
 inline bool isBase64Float32Vector(const std::string_view str, size_t targetDimension)
 {
-  size_t byteCount    = targetDimension * 4;          // bytes needed
-  size_t expectedLen  = ((byteCount + 2) / 3) * 4;   // base64 chars with padding
-
-  size_t b64Count   = 0;
-  size_t padCount   = 0;
-  bool   seenPad    = false;
-
-  for (char c : str)
-    {
-      if (seenPad)
-        {
-          // After first '=' only another '=' is legal (at most 2 padding chars)
-          if (c == '=') { padCount++; if (padCount > 2) return false; }
-          else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
-          else return false;
-        }
-
-      if ((c >= 'A' && c <= 'Z') ||
-          (c >= 'a' && c <= 'z') ||
-          (c >= '0' && c <= '9') ||
-          c == '+' || c == '/')
-        {
-          b64Count++;
-          if (b64Count > expectedLen) return false; // too long
-        }
-      else if (c == '=')
-        {
-          seenPad  = true;
-          padCount = 1;
-        }
-      else if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
-        {
-          // Whitespace only valid on 4-char boundaries
-          if (b64Count % 4 != 0) return false;
-        }
-      else
-        return false; // invalid character
+  if (!targetDimension || targetDimension > SIZE_MAX / 8) return false;
+  const size_t byteCount = targetDimension * 4;
+  const size_t expectedLen = ((byteCount + 2) / 3) * 4;
+  const size_t expectedPads = (3 - byteCount % 3) % 3;
+  size_t count = 0, pads = 0;
+  for (const unsigned char c : str) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      if ((count + pads) % 4 != 0) return false;
+      continue;
     }
-
-  return (b64Count + padCount) == expectedLen &&
-         (b64Count + padCount) % 4 == 0;
+    if (c == '=') {
+      if (++pads > expectedPads) return false;
+    } else {
+      if (pads || !((c >= 'A' && c <= 'Z') ||
+                    (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '+' || c == '/'))
+        return false;
+      ++count;
+    }
+    if (count + pads > expectedLen) return false;
+  }
+  return count + pads == expectedLen && pads == expectedPads;
 }
 
 
@@ -588,6 +572,9 @@ inline bool couldBeFloatArray(const std::string_view str)
   char c = str[pos];
   return c == '[' || c == '-' || c == '+' || isdigit((unsigned char)c);
 }
+
+// Decode a dimension-checked, finite, nonzero FP32 vector. Never embed text.
+std::vector<float> decodeFloat32Vector(std::string_view value, size_t dimension);
 
 // The dimension of a string
 size_t Float32VectorDimension(std::string_view value);
