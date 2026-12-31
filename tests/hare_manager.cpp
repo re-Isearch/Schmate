@@ -60,6 +60,76 @@ BertIndex::HareWriteBatch fresh(size_t n,const std::string& name) {
     return {n*width,n*bound_metadata_bytes,name};
 }
 
+// Real model-less embedder, both numerical stores, all three encodings.
+void audit_raw_vectors() {
+    namespace fs=std::filesystem;
+    TempDir tmp;
+    SBertGGML model(size_t(32));
+    require(!model.ctx && model.model_name()==SBertGGML::raw_model_id &&
+            model.embedding_dim()==32,"raw embedder identity");
+    std::vector<float> right(32,0.0f), left(32,0.0f), other(32,0.0f);
+    right[0]=1; left[0]=-1; other[1]=1;
+    const auto hex=schmate_util::float32ToHex(right);
+    const std::string b64="AACAvwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    std::string array="[0,1";
+    for (size_t i=2;i<32;++i) array+=",0";
+    array+="]";
+    require(model.encode_text(hex)==right &&
+            model.encode_text(b64)==left &&
+            model.encode_text(array)==other,"raw encoding dispatch");
+    require(model.encode_batch({hex,b64,array})==
+            std::vector<std::vector<float>>{right,left,other},"raw batch");
+    for (const auto& bad : {std::string("plain text"),std::string("deadbeef"),
+                           std::string("[1,2]"),std::string(256,'0'),
+                           std::string("7fc00000")+std::string(248,'0')})
+        reject([&]{ (void)model.encode_text(bad); });
+    for (bool hare : {false,true}) {
+        HnswConfig cfg;
+        cfg.model_name=SBertGGML::raw_model_id;
+        cfg.M=hare?0:4;
+        cfg.max_elements=64;
+        cfg.ef_construction=32;
+        cfg.set_metric(Metric::L2);
+        cfg.default_k=1;
+        if (hare) {
+            cfg.hare.search=HareSearch::Exhaustive;
+            cfg.hare.layout=HareLayout::Interleaved;
+            cfg.hare.kernel=HareKernel::Scalar;
+        }
+        const auto name=(tmp.path/(hare?"raw-hare":"raw-hnsw")).string();
+        {
+            ShardedIndex writer(model,cfg,name,false);
+            writer.append(hex,100,256);
+            reject([&]{ writer.append("bad vector",999,10); });
+            reject([&]{ writer.append("[1,2]",999,5); });
+            writer.append(b64,200,static_cast<uint32_t>(b64.size()));
+            writer.flush();
+        }
+        auto identity=schmate::discover_vector_index(name,HnswConfig{});
+        require(identity.backend==(hare?schmate::VectorBackend::HARE:
+                    schmate::VectorBackend::HNSW) &&
+                identity.dimension==32 && identity.config.model_name==SBertGGML::raw_model_id,
+                "raw dimension/backend identity did not persist");
+        {
+            ShardedIndex writer(model,identity.config,name,false);
+            writer.append(array,300,static_cast<uint32_t>(array.size()));
+            writer.flush();
+        }
+        identity=schmate::discover_vector_index(name,HnswConfig{});
+        HareReadLimits limits;
+        limits.pageable=true;
+        ShardedIndex reader(model,identity.config,name,true,nullptr,
+                            InsertionPolicy::Immediate,limits);
+        const auto hit=[&](const std::string& query,int64_t sid) {
+            const auto hits=reader.knn(query,1);
+            require(hits.size()==1 && hits.front().sentence_id==sid,"raw nearest neighbor");
+        };
+        hit(hex,100); hit(b64,200); hit(array,300);
+        reject([&]{ (void)reader.knn("plain text",1); });
+        require(fs::exists(name+".obn"),"raw source offsets missing");
+    }
+}
+
 void cache_growth() {
     // Mutable weights must be remeasured at existing trim points; never
     // subtract a new weight from a smaller historical total on eviction.
@@ -830,6 +900,7 @@ void audit() {
 }
 int main() {
     try {
+        audit_raw_vectors();
         audit_source_revision();
         audit_sparse_capture();
         audit();

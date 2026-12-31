@@ -1,3 +1,4 @@
+#include <limits>
 // SBertGGML.cpp 
 
 #include "SBertGGML.hpp"
@@ -247,11 +248,12 @@ extern "C" {
   Every inserted vector must match that dimension.
   Every search vector must match that dimension.
 */
-SBertGGML::SBertGGML(size_t dimension) : n_embd(dimension) {
-#if defined(BERT_API_VERSION) &&   (BERT_API_VERSION > 1)
-    name = "";
-#endif
-    arch = "_encoded";
+SBertGGML::SBertGGML(size_t dimension) : _threads(0) {
+    if (!dimension || dimension > static_cast<size_t>(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("Invalid raw vector dimension");
+    n_embd = static_cast<int>(dimension);
+    name = raw_model_id;
+    arch = raw_model_id;
     LOG_INFO_S() << "By-pass Models to handle encoded vectors dim=" << n_embd ;
 }
 #endif

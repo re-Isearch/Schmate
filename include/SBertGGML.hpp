@@ -6,6 +6,7 @@
 #include "Util.hpp"
 #include "Logger.hpp"
 #include "Embedder.hpp"
+#include "StringEmbedding.hpp"
 
 // Support now the new bert.cpp which in turn uses the latest ggml (0.12)
 
@@ -17,6 +18,8 @@
 #define NEW_BERT_API 1
 
 struct SBertGGML : public BaseEmbedder {
+    static constexpr const char* raw_model_id = "_encoded";
+    bool is_raw() const noexcept { return arch == raw_model_id; }
     bert_ctx * ctx = nullptr;
     int n_embd = 0;
     std::string name;
@@ -38,6 +41,7 @@ struct SBertGGML : public BaseEmbedder {
 
 #if NEW_BERT_API
   std::vector<float> encode_text(const std::string & text, bool debug=false) override {
+    if (is_raw()) return schmate_util::decodeFloat32Vector(text, embedding_dim());
     if (text.empty()) {
         LOG_WARN_S() << "SBertGGML: encode_text called with empty text";
 	return std::vector<float>(n_embd, 0.0f);
@@ -75,6 +79,8 @@ struct SBertGGML : public BaseEmbedder {
   std::vector<std::vector<float>> encode_batch(const std::vector<std::string> &texts,
              bool debug = false) override
   {
+    if (is_raw()) return BaseEmbedder::encode_batch(texts, debug);
+    if (!ctx) throw std::runtime_error("SBertGGML: no model loaded");
     std::vector<std::vector<float>> results(texts.size(),
                                             std::vector<float>(n_embd, 0.0f));
     if (texts.empty()) return results;
@@ -113,6 +119,7 @@ struct SBertGGML : public BaseEmbedder {
    void encode(const char * text, float * embedding);
 #else
    std::vector<float> encode_text(const std::string & text, bool debug=false) override {
+        if (is_raw()) return schmate_util::decodeFloat32Vector(text, embedding_dim());
         const int MAX_TOKENS = 512;
         std::vector<bert_vocab_id> tokens(MAX_TOKENS);
         int32_t n_tokens = 0; // was 512;

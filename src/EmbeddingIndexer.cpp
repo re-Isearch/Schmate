@@ -40,6 +40,9 @@ This is the bridge re-Isearch <--> Schmate. This is the basis for DeepQuarry.
 #include "VectorDiscovery.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <limits>
+#include "StringEmbedding.hpp"
 
 #ifdef MT_DELETE
 #include <future>
@@ -147,11 +150,13 @@ struct EmbeddingIndexer::State {
     IDBOBJ* parent;
     hnswlib::HnswConfig defaults;
     bool search_only;
+    const size_t raw_dimension;
     std::unordered_map<std::string,std::weak_ptr<SBertGGML>> models;
     LRUCache<std::string,Field> fields;
 
-    State(IDBOBJ* p,hnswlib::HnswConfig config,bool read_only)
+    State(IDBOBJ* p,hnswlib::HnswConfig config,bool read_only,size_t dimension=0)
         : parent(p),defaults(std::move(config)),search_only(read_only),
+          raw_dimension(dimension),
           fields(read_only && HNSWCacheConfig::get_available_ram_bytes() ? 1000 :
                  defaults.cache_size ? defaults.cache_size :
                  defaults.insertion_policy!=InsertionPolicy::Immediate ? 64 : 3,
@@ -170,23 +175,35 @@ struct EmbeddingIndexer::State {
         const bool persisted=found.backend!=schmate::VectorBackend::None;
         if (!persisted && (!create || search_only)) return {};
         const auto id=found.config.model_name;
-        const auto hint=found.backend==schmate::VectorBackend::HNSW
-            ? std::optional{found.config.storage_type()} : std::nullopt;
-        auto located=schmate::locate_model(id,search_path,hint,defaults.model_name);
-        if (located.second==GGML_TYPE::UNKNOWN)
-            throw std::runtime_error("GGML model '"+id+"' not resolved in "+search_path);
+        const bool raw=raw_dimension!=0;
+        if (persisted && (raw != (id==SBertGGML::raw_model_id) ||
+                          (raw && found.dimension!=raw_dimension)))
+            throw std::runtime_error("Raw vector identity/dimension differs from saved index: "+name);
+        std::string path;
+        std::shared_ptr<SBertGGML> model;
+        if (raw) {
+            path=SBertGGML::raw_model_id;
+            model=models[path].lock();
+            if (!model) model=std::make_shared<SBertGGML>(raw_dimension);
+        } else {
+            const auto hint=found.backend==schmate::VectorBackend::HNSW
+                ? std::optional{found.config.storage_type()} : std::nullopt;
+            auto located=schmate::locate_model(id,search_path,hint,defaults.model_name);
+            if (located.second==GGML_TYPE::UNKNOWN)
+                throw std::runtime_error("GGML model '"+id+"' not resolved in "+search_path);
 #if BERT_API_VERSION == 2
-        if (located.second==GGML_TYPE::GGML)
-            throw std::runtime_error("Obsolete GGML model: use GGUF");
+            if (located.second==GGML_TYPE::GGML)
+                throw std::runtime_error("Obsolete GGML model: use GGUF");
 #endif
-        const auto path=std::filesystem::weakly_canonical(located.first).string();
-        auto model=models[path].lock();
-        if (!model) {
-            model=std::make_shared<SBertGGML>(path);
-            parent->RevalidateFileCache();
+            path=std::filesystem::weakly_canonical(located.first).string();
+            model=models[path].lock();
+            if (!model) {
+                model=std::make_shared<SBertGGML>(path);
+                parent->RevalidateFileCache();
+            }
+            if (!model->ctx)
+                throw std::runtime_error("Embedding model did not initialize: "+path);
         }
-        if (!model->ctx)
-            throw std::runtime_error("Embedding model did not initialize: "+path);
         if (persisted && (model->model_name()!=id ||
                           model->embedding_dim()!=found.dimension))
             throw std::runtime_error("Embedding model differs from saved vector identity: "+name);
@@ -195,7 +212,7 @@ struct EmbeddingIndexer::State {
         // of a persisted representation. HARE has its own numerical codec.
         auto& effective=found.config;
 #if ENABLE_PASSTHROUGH
-        if (!persisted && !effective.selects_hare()) {
+        if (!raw && !persisted && !effective.selects_hare()) {
             const auto q=get_model_quant(id);
             if (q.first!=hnswlib::StorageType::FLOAT32) {
                 effective.set_storage_type(q.first);
@@ -222,13 +239,13 @@ struct EmbeddingIndexer::State {
 };
 
 EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, size_t Dimension)
-    : Parent(Parent_), dim(Dimension) {
-    // The raw-vector bridge is not yet implemented. Do not dereference
-    // a missing HnswConfig or masquerade as a ready bridge.
-    message_log(LOG_ERROR,"Raw vector indexing is not yet implemented");
-}
+    : EmbeddingIndexer(Parent_, STRING("vector_raw"), false, Dimension) {}
 
 EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, const STRING& Datatype, bool searchOnly)
+    : EmbeddingIndexer(Parent_, Datatype, searchOnly, 0) {}
+
+EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, const STRING& Datatype,
+                                   bool searchOnly, size_t explicit_dimension)
     : Parent(Parent_) {
     Logger::instance().setPrefix(_globalMessageLogger.get_prefix());
     if (!Parent) return;
@@ -260,12 +277,28 @@ EmbeddingIndexer::EmbeddingIndexer(IDBOBJ *Parent_, const STRING& Datatype, bool
         ConfigLoader loader;
         auto defaults=loader.load_for_index(Parent->GetDbFileStem().toStdString(),
                                             option("project").toStdString());
-        // A model named in the database profile is an explicit creation choice.
-        // Persisted fields still resolve their own model in State::get().
-        const STRING model=option("model");
-        if (!model.IsEmpty()) defaults.model_name=model.toStdString();
-        else if (defaults.model_name.empty()) defaults.model_name=default_model;
-        state=std::make_unique<State>(Parent,std::move(defaults),searchOnly);
+        size_t raw_dimension=0;
+        if (INT(FIELDTYPE(Datatype))==FIELDTYPE::db_hnsw_raw) {
+            const auto configured=option("dimension").toStdString();
+            if (!configured.empty()) {
+                const auto parsed=std::from_chars(configured.data(),
+                    configured.data()+configured.size(),raw_dimension);
+                if (parsed.ec!=std::errc{} || parsed.ptr!=configured.data()+configured.size() ||
+                    !raw_dimension || (explicit_dimension && explicit_dimension!=raw_dimension))
+                    throw std::invalid_argument("Invalid [VECTOR_RAW] dimension");
+            } else raw_dimension=explicit_dimension;
+            if (!raw_dimension ||
+                raw_dimension>static_cast<size_t>(std::numeric_limits<int>::max()))
+                throw std::invalid_argument("[VECTOR_RAW] requires a positive dimension");
+            defaults.model_name=SBertGGML::raw_model_id;
+            dim=raw_dimension;
+        } else {
+            // Profile model overrides creation defaults, never persisted identity.
+            const STRING model=option("model");
+            if (!model.IsEmpty()) defaults.model_name=model.toStdString();
+            else if (defaults.model_name.empty()) defaults.model_name=default_model;
+        }
+        state=std::make_unique<State>(Parent,std::move(defaults),searchOnly,raw_dimension);
     } catch (const std::exception& e) {
         message_log(LOG_ERROR,"Cannot initialize vector bridge: %s",e.what());
         Parent->SetErrorCode(2);
@@ -319,6 +352,15 @@ size_t EmbeddingIndexer::deleteDeleted(const STRING& filename) {
 PIRSET EmbeddingIndexer::search(const STRING &fieldname, const STRING &query)
 {
     if (!state) return nullptr;
+    if (state->raw_dimension) {
+        try {
+            (void)schmate_util::decodeFloat32Vector(query.toStdString(),state->raw_dimension);
+        } catch (const std::invalid_argument& e) {
+            message_log(LOG_ERROR,"Raw vector query for '%s': %s",fieldname.c_str(),e.what());
+            Parent->SetErrorCode(125); // Malformed search term
+            return new IRSET(Parent);
+        }
+    }
 
     STRING fileStem;
     int field_id = Parent->GetMainDfdt()->GetFileNumber(fieldname);
@@ -533,6 +575,8 @@ bool EmbeddingIndexer::Append(const STRING& buffer, const STRING &fieldname, con
     }
     const hnswlib::TargetName name(fileStem.toStdString(),field_id);
     try {
+        if (state->raw_dimension)
+            (void)schmate_util::decodeFloat32Vector(buffer.toStdString(),state->raw_dimension);
         auto field=state->get(name.name,true);
         if (!field) return false;
         dim=field->model->embedding_dim();
@@ -632,7 +676,8 @@ const char * EmbeddingIndexer::Description()
   return "Embedding .ini Options:\n"
 " [VECTOR | VECTOR_2 | VECTOR_3 | VECTOR_RAW]\n"
 " project=<directory containing config.bin>\n"
-" model=<GGUF model (if not supplied by config)>\n"
+" model=<GGUF model (text vector fields only)>\n"
+" dimension=<positive dimension; required for VECTOR_RAW, no model>\n"
 " Legacy HNSW section names are accepted. Backend is selected by persisted metadata or M on creation.\n";
 }
 

@@ -1,5 +1,7 @@
 #include <sstream>
 #include <iomanip>
+#include <algorithm>
+#include <cmath>
 #include "StringEmbedding.hpp"
 
 
@@ -370,6 +372,26 @@ std::vector<float> floatArrayToFloat32(const std::string& str)
   return out;
 }
 
+
+std::vector<float> decodeFloat32Vector(std::string_view value, size_t dimension)
+{
+    std::vector<float> result;
+    if (dimension && dimension <= SIZE_MAX / 8) {
+        const std::string input(value);
+        if (isHexFloat32Vector(value, dimension))
+            result = hexToFloat32(input);
+        else if (isBase64Float32Vector(value, dimension))
+            result = base64ToFloat32(input);
+        else if (isFloatArrayVector(value, dimension))
+            result = floatArrayToFloat32(input);
+    }
+    if (!dimension || result.size() != dimension ||
+        std::any_of(result.begin(), result.end(), [](float v){return !std::isfinite(v);}) ||
+        std::all_of(result.begin(), result.end(), [](float v){return v == 0.0f;}))
+        throw std::invalid_argument("Expected a finite nonzero encoded Float32 vector of dimension " +
+                                    std::to_string(dimension));
+    return result;
+}
 
 static inline bool IsKnownEmbeddingDimension(size_t d)
 {

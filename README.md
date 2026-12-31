@@ -458,6 +458,32 @@ HARE (when enabled), or `M>0` for HNSW. For HARE use L2 kNN, matching
 power-of-two dimensions, and a candidate budget at least as large as k
 in two-stage mode. Graph ef and capacity settings do not govern HARE.
 
+### Model-less vector fields
+
+Use the `vector_raw` field type when the input is already vectorized:
+
+```ini
+[VECTOR_RAW]
+dimension=1024
+project=/path/to/config
+```
+
+The positive dimension is required in the IB database profile; it is not guessed
+from a record. The optional project works just as for model-backed fields.
+No GGUF is loaded, and `model=` is ignored for this slot. A reserved
+`_encoded` identifier and the dimension are persisted in the normal HIX or HARE
+identity, and a conflicting configured dimension or text-model identity is
+rejected on reopen. The normal `M=0` (HARE) or `M>0` (HNSW) creation
+configuration still applies, including HARE's power-of-two dimension constraint.
+
+Append accepts hex FP32 words, standard padded Base64 FP32 bytes or a float
+array. Every vector must have exactly the declared dimension and contain
+finite values; all-zero vectors are rejected by the existing nonzero embedding
+contract. Invalid input is reported rather than tokenized. In IB, quote hex or
+Base64 search terms; a non-vector or wrong-sized query reports error 125
+(Malformed search term), not a lexical fallback. The Schmate library also accepts
+float arrays as raw queries.
+
 Existing fields use persisted metadata before current creation defaults:
 a `.hix` namespace selects HNSW and a `.hare` namespace selects HARE.
 Their stored model identity and codec must match the opened model and
