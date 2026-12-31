@@ -1097,7 +1097,9 @@ size_t ShardedIndex::export_merged(
         }
         source.offsets->for_each([&](size_t label, const OffsetEntry& e) {
             if (!e.is_valid() || e.file_end <= e.file_start) return;
-            if (source.get_text_by_label(label).empty())
+            // The OffsetFile scan already holds its read lock. Use the
+            // captured entry rather than re-entering through get_text_by_label.
+            if (source.sentences->get(e).empty())
                 throw std::runtime_error("Shard merge source text is unreadable");
             if (packed_merge) {
                 if (source.index->copy_packed_record(label).empty())
@@ -1140,7 +1142,7 @@ size_t ShardedIndex::export_merged(
                 BertIndex& source = *holder;
                 source.offsets->for_each([&](size_t label, const OffsetEntry& e) {
                     if (!e.is_valid() || e.file_end <= e.file_start) return;
-                    auto text = source.get_text_by_label(label);
+                    auto text = source.sentences->get(e);
                     if (packed_merge) {
                         result.current_shard().append_packed(
                             text, *source.index, static_cast<hnswlib::labeltype>(label), e);
@@ -1300,9 +1302,9 @@ bool  ShardedIndex::merge_two_parallel(size_t n) {
     items.reserve(sizeA + sizeB);
 
     auto collect = [&](BertIndex &idx) {
-        idx.offsets->for_each([&](size_t lbl, const OffsetEntry &e) {
+        idx.offsets->for_each([&](size_t, const OffsetEntry &e) {
             if (e.file_end <= e.file_start) return;
-            std::string text = idx.get_text_by_label(lbl);
+            std::string text = idx.sentences ? idx.sentences->get(e) : std::string{};
             items.emplace_back(std::move(text), e.sid);
         });
     };
@@ -1387,14 +1389,14 @@ bool ShardedIndex::merge_two_serial(size_t n) {
 
     // Merge all sentences and offsets from both
     size_t label = 0;
-    A.offsets->for_each([&](size_t lbl, const OffsetEntry &e) {
+    A.offsets->for_each([&](size_t, const OffsetEntry &e) {
         if (e.file_end <= e.file_start) return; // skip deleted
-        std::string text = A.get_text_by_label(lbl);
+        std::string text = A.sentences ? A.sentences->get(e) : std::string{};
         merged->append(text, e.sid); // If we had a race the append has it's own lock 
     });
-    B.offsets->for_each([&](size_t lbl, const OffsetEntry &e) {
+    B.offsets->for_each([&](size_t, const OffsetEntry &e) {
         if (e.file_end <= e.file_start) return; // skip deleted
-        std::string text = B.get_text_by_label(lbl);
+        std::string text = B.sentences ? B.sentences->get(e) : std::string{};
         merged->append(text, e.sid);
     });
 
@@ -1583,11 +1585,14 @@ void ShardedIndex::delete_byAddress(int64_t address, size_t shard) {
     }
 
     auto &index = *shards[shard];
+    std::vector<size_t> matches;
     index.offsets->for_each([&](size_t label, const OffsetEntry &e) {
-        if (address >= e.file_start && address < e.file_end) {
-            index.remove(label);
-        }
+        if (address >= e.file_start && address < e.file_end)
+            matches.push_back(label);
     });
+    // Do not try to upgrade the scan's shared lock by calling remove
+    // inside its callback. Graph mutations must be externally serialized.
+    for (size_t label : matches) index.remove(label);
 }
 
 void ShardedIndex::undelete_byAddress(int64_t address, size_t shard) {
@@ -1597,11 +1602,13 @@ void ShardedIndex::undelete_byAddress(int64_t address, size_t shard) {
     }
 
     auto &index = *shards[shard];
+    std::vector<std::pair<size_t, OffsetEntry>> matches;
     index.offsets->for_each([&](size_t label, const OffsetEntry &e) {
-        if (address >= e.file_start && address < e.file_end) {
-            index.undelete(label, e);
-        }
+        if (address >= e.file_start && address < e.file_end)
+            matches.emplace_back(label, e);
     });
+    // Entries are owned copies; the scan lock has been released.
+    for (const auto& [label, entry] : matches) index.undelete(label, entry);
 }
 
 void ShardedIndex::flush() {

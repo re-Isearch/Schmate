@@ -310,6 +310,30 @@ int main() {
                 "rejected packed merge published an output directory");
     }
 
+    // Address deletion must collect the matching labels under the read
+    // lock and release it before the graph mutation takes the write lock.
+    {
+        MockEmbedder model(16, "address-delete-model");
+        auto cfg = config(false);
+        cfg.max_elements = 8;
+        cfg.set_storage_type(StorageType::INT4);
+        cfg.set_mode(OptBinMode::PASS);
+        require(cfg.validate(), "invalid address-delete fixture config");
+        ShardedIndex source(model, cfg, "address-delete");
+        source.append("left address entry", 601);
+        source.append("right address entry", 602);
+        source.flush();
+        const auto first_entry=source.get_offset_entry(0,0);
+        const auto other_entry=source.get_offset_entry(0,1);
+        require(first_entry.is_valid() && other_entry.is_valid() &&
+                first_entry.file_end<=other_entry.file_start,
+                "address-delete offsets were not distinct");
+        source.delete_byAddress(first_entry.file_start,0);
+        require(!source.get_offset_entry(0,0).is_valid() &&
+                source.get_offset_entry(0,1).sid==other_entry.sid,
+                "address deletion missed target or changed neighboring slot");
+    }
+
     fs::current_path(previous);
     fs::remove_all(temp);
 }

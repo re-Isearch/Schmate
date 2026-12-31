@@ -224,7 +224,7 @@ void OffsetFile::write_unlocked(size_t label,const OffsetEntry& entry) {
 }
 
 void OffsetFile::resize(size_t new_capacity) {
-    std::unique_lock<std::shared_mutex> wl(rwmutex);
+    std::unique_lock<schmate::detail::FairSharedMutex> wl(rwmutex);
     resize_unlocked(new_capacity);
 }
 
@@ -265,7 +265,7 @@ size_t OffsetFile::get_sid(size_t label) const {
 }
 
 bool OffsetFile::try_get(size_t label, OffsetEntry& entry) const {
-    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    std::shared_lock<schmate::detail::FairSharedMutex> rl(rwmutex);
     require_usable_unlocked();
     if (label>=max_entries) return false;
     read_unlocked(label,entry);
@@ -273,7 +273,7 @@ bool OffsetFile::try_get(size_t label, OffsetEntry& entry) const {
 }
 
 std::vector<OffsetEntry> OffsetFile::snapshot_prefix(size_t limit) const {
-    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    std::shared_lock<schmate::detail::FairSharedMutex> rl(rwmutex);
     require_usable_unlocked();
     const size_t count=std::min(limit,max_entries);
     std::vector<OffsetEntry> entries(count);
@@ -298,7 +298,7 @@ OffsetEntry* OffsetFile::get_mut(size_t label) const {
     require_usable_unlocked();
     if (label>=max_entries) return nullptr;
     if (header_size+label*entry_size>=mapped_bytes) {
-        std::unique_lock<std::shared_mutex> wl(rwmutex);
+        std::unique_lock<schmate::detail::FairSharedMutex> wl(rwmutex);
         remap_unlocked();
     }
     return reinterpret_cast<OffsetEntry*>(static_cast<char*>(map)+header_size+label*entry_size);
@@ -306,7 +306,7 @@ OffsetEntry* OffsetFile::get_mut(size_t label) const {
 
 void OffsetFile::set(size_t label, const OffsetEntry &entry) {
     if (read_only) throw std::logic_error("Cannot write read-only OffsetFile");
-    std::unique_lock<std::shared_mutex> wl(rwmutex);
+    std::unique_lock<schmate::detail::FairSharedMutex> wl(rwmutex);
     require_usable_unlocked();
     // The caller may have passed an entry in the current mapping.
     OffsetEntry value;
@@ -325,7 +325,7 @@ void OffsetFile::set(size_t label, const OffsetEntry &entry) {
 
 void OffsetFile::flush(size_t label) {
     if (read_only) return;
-    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    std::shared_lock<schmate::detail::FairSharedMutex> rl(rwmutex);
     if (!map || map==MAP_FAILED) return;
     require_usable_unlocked();
     if (label>=max_entries || label==0) {
@@ -350,7 +350,7 @@ void OffsetFile::flush(size_t label) {
 
 void OffsetFile::sync() {
     if (read_only) return;
-    std::unique_lock<std::shared_mutex> wl(rwmutex);
+    std::unique_lock<schmate::detail::FairSharedMutex> wl(rwmutex);
     require_usable_unlocked();
     // Admit the tail only at publication or an explicit mapping request.
     // fsync also covers positional writes even if get_mut remapped earlier.
@@ -362,7 +362,7 @@ void OffsetFile::sync() {
 }
 
 bool OffsetFile::has_entries() const {
-    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    std::shared_lock<schmate::detail::FairSharedMutex> rl(rwmutex);
     if (!map || map==MAP_FAILED) return false;
     require_usable_unlocked();
     const auto* base=static_cast<const char*>(map)+header_size;
@@ -378,7 +378,7 @@ bool OffsetFile::has_entries() const {
 }
 
 void OffsetFile::for_each(const std::function<void(size_t label, const OffsetEntry &)> &fn) const {
-    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    std::shared_lock<schmate::detail::FairSharedMutex> rl(rwmutex);
     require_usable_unlocked();
     const auto* base=static_cast<const char*>(map)+header_size;
     const size_t prefix=(mapped_bytes-header_size)/entry_size;
@@ -396,7 +396,7 @@ void OffsetFile::for_each(const std::function<void(size_t label, const OffsetEnt
 // While sid is unique because of chunking into different vectors it can have multiple labels
 // associated with it
 std::vector<std::pair<size_t, OffsetEntry>> OffsetFile::find_by_sid(int64_t sid) const {
-    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    std::shared_lock<schmate::detail::FairSharedMutex> rl(rwmutex);
     require_usable_unlocked();
     std::vector<std::pair<size_t,OffsetEntry>> results;
     const auto* base=static_cast<const char*>(map)+header_size;
@@ -414,7 +414,7 @@ std::vector<std::pair<size_t, OffsetEntry>> OffsetFile::find_by_sid(int64_t sid)
 }
 
 std::vector<size_t> OffsetFile::find_labels_by_sid(int64_t sid) const {
-    std::shared_lock<std::shared_mutex> rl(rwmutex);
+    std::shared_lock<schmate::detail::FairSharedMutex> rl(rwmutex);
     require_usable_unlocked();
     std::vector<size_t> results;
     const auto* base=static_cast<const char*>(map)+header_size;
@@ -434,7 +434,7 @@ std::vector<size_t> OffsetFile::find_labels_by_sid(int64_t sid) const {
 
 bool OffsetFile::validate_offsets(bool fix, bool verbose) {
     // Repair must not race with readers or recursively acquire set's lock.
-    std::unique_lock<std::shared_mutex> wl(rwmutex);
+    std::unique_lock<schmate::detail::FairSharedMutex> wl(rwmutex);
     if (!map || map == MAP_FAILED) {
        LOG_FATAL_S()<< "OffsetFile::validate_offsets: no mmap loaded";
        return false;
@@ -500,7 +500,7 @@ size_t OffsetFile::detect_used_entries() const
 void OffsetFile::add_offset(off_t offset) {
     if (read_only) throw std::logic_error("Cannot modify read-only OffsetFile");
     // 1. Acquire exclusive lock for writing
-    std::unique_lock<std::shared_mutex> wl(rwmutex);
+    std::unique_lock<schmate::detail::FairSharedMutex> wl(rwmutex);
     require_usable_unlocked();
     remap_unlocked();
     // 2. Locate the start of the entries

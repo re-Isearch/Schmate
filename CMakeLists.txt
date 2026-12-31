@@ -113,6 +113,7 @@ if(SCHMATE_BUILD_ENERGY_TESTS)
     add_executable(offset_file_test tests/offset_file.cpp)
     target_link_libraries(offset_file_test PRIVATE sbert_core Threads::Threads)
     add_test(NAME offset_file COMMAND offset_file_test)
+    set_tests_properties(offset_file PROPERTIES TIMEOUT 60)
     add_executable(shard_merge_paths_test tests/shard_merge_paths.cpp
                    src/StandaloneSentenceStore.cpp)
     target_link_libraries(shard_merge_paths_test PRIVATE sbert_core Threads::Threads)

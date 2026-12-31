@@ -6,6 +6,7 @@
 #include <shared_mutex>
 #include <mutex>
 #include <vector>
+#include "FairSharedMutex.hpp"
 
 
 
@@ -66,7 +67,9 @@ public:
     bool has_entries() const;
 
     // Iterate all valid entries. The reference is valid only during
-    // the callback (retained appended-tail entries may be copied).
+    // the callback (retained appended-tail entries may be copied). The scan
+    // holds a shared lock: callbacks must not re-enter this OffsetFile's
+    // locking methods. Copy the needed entries before making mutations.
     void for_each(const std::function<void(size_t label, const OffsetEntry &)> &fn) const;
 
     void add_offset(off_t offset); // Increase by offset the file_start and file_end
@@ -94,7 +97,7 @@ public:
     OffsetEntry* get_mut(size_t label) const;
 
     size_t entry_address(size_t label) const {
-      std::shared_lock<std::shared_mutex> rl(rwmutex);
+      std::shared_lock<schmate::detail::FairSharedMutex> rl(rwmutex);
       return header_size + label * entry_size;
     }
 
@@ -141,7 +144,7 @@ private:
     const size_t header_size = 16; // sizeof(magic) + sizeof(entry_size)
     size_t max_entries;
     size_t used_entries;     // number actually used
-    mutable std::shared_mutex rwmutex; // readers/writers lock
+    mutable schmate::detail::FairSharedMutex rwmutex; // FIFO reader/writer admission
 
 };
 

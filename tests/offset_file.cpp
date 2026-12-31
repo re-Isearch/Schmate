@@ -1,6 +1,9 @@
 // OBN slot overwrite and same-instance mapping-lifetime regression.
 #include "OffsetFile.hpp"
+#include "FairSharedMutex.hpp"
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
@@ -36,6 +39,19 @@ bool same(const OffsetEntry& a,const OffsetEntry& b) {
 OffsetEntry entry(int64_t sid) {
     return {sid,sid*3,sid*3+13,static_cast<uint32_t>(sid%17),
             static_cast<uint32_t>(sid%17+3),static_cast<uint32_t>(sid%31+1)};
+}
+void shared_admission_audit() {
+    // Holding one shared lock must not serialize other readers when no
+    // writer is queued. This is separate from the writer-progress stress.
+    schmate::detail::FairSharedMutex mutex;
+    std::shared_lock first(mutex);
+    auto second=std::async(std::launch::async,[&] {
+        std::shared_lock other(mutex);
+    });
+    const auto status=second.wait_for(std::chrono::seconds(5));
+    first.unlock();
+    second.get();
+    require(status==std::future_status::ready,"shared lock serialized readers");
 }
 void retained_tail_audit() {
     const TempDir tmp;
@@ -169,43 +185,60 @@ void audit() {
         // growth; copied readers must never see a torn OffsetEntry or
         // dereference the unmapped old region.
         std::atomic<bool> go{false},done{false};
+        std::atomic<size_t> active_readers{0};
         offsets.set(0,a);
         std::vector<std::future<size_t>> readers;
-        for (size_t i=0;i<4;++i)
-            readers.push_back(std::async(std::launch::async,[&] {
-                while (!go.load(std::memory_order_acquire)) {}
-                size_t checks=0;
-                do {
-                    OffsetEntry read{};
-                    require(offsets.try_get(0,read) && (same(read,a)||same(read,b)),
-                            "copied read observed torn slot");
-                    const auto prefix=offsets.snapshot_prefix(3);
-                    require(prefix.size()==3 && (same(prefix[0],a)||same(prefix[0],b)) &&
-                            same(prefix[1],c) && same(prefix[2],c),
-                            "bulk snapshot observed torn slots");
-                    const auto matches=offsets.find_by_sid(303);
-                    for (const auto& match : matches)
-                        require(same(match.second,c),"SID scan observed torn slot");
-                    ++checks;
-                } while (!done.load(std::memory_order_acquire));
-                return checks;
-            }));
-        go.store(true,std::memory_order_release);
+        std::future<void> writer;
         try {
-            for (size_t i=0;i<4000;++i) {
-                offsets.set(0,i%2?a:b);
-                if (i%500==0) offsets.set(1000+i,c);
+            for (size_t i=0;i<4;++i)
+                readers.push_back(std::async(std::launch::async,[&] {
+                    while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                    size_t checks=0;
+                    do {
+                        OffsetEntry read{};
+                        require(offsets.try_get(0,read) && (same(read,a)||same(read,b)),
+                                "copied read observed torn slot");
+                        const auto prefix=offsets.snapshot_prefix(3);
+                        require(prefix.size()==3 && (same(prefix[0],a)||same(prefix[0],b)) &&
+                                same(prefix[1],c) && same(prefix[2],c),
+                                "bulk snapshot observed torn slots");
+                        const auto matches=offsets.find_by_sid(303);
+                        for (const auto& match : matches)
+                            require(same(match.second,c),"SID scan observed torn slot");
+                        if (++checks==1)
+                            active_readers.fetch_add(1,std::memory_order_release);
+                    } while (!done.load(std::memory_order_acquire));
+                    return checks;
+                }));
+            go.store(true,std::memory_order_release);
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+            while (active_readers.load(std::memory_order_acquire)<readers.size()) {
+                require(std::chrono::steady_clock::now()<deadline,"readers did not start");
+                std::this_thread::yield();
             }
-            offsets.resize(10000);
-            offsets.set(9999,c);
-            offsets.set(0,a);
-            offsets.flush(9999);
+            writer=std::async(std::launch::async,[&] {
+                for (size_t i=0;i<4000;++i) {
+                    offsets.set(0,i%2?a:b);
+                    if (i%500==0) offsets.set(1000+i,c);
+                }
+                offsets.resize(10000);
+                offsets.set(9999,c);
+                offsets.set(0,a);
+                offsets.flush(9999);
+            });
+            // A continuous stream of readers must not starve the writer.
+            // Stop the readers even on a timeout so the test diagnoses
+            // starvation instead of consuming the entire CI job.
+            const auto status=writer.wait_for(std::chrono::seconds(30));
+            done.store(true,std::memory_order_release);
+            for (auto& reader : readers) require(reader.get()>0,"reader made no checks");
+            writer.get();
+            require(status==std::future_status::ready,"writer starved under concurrent reads");
         } catch (...) {
             done.store(true,std::memory_order_release);
+            go.store(true,std::memory_order_release);
             throw;
         }
-        done.store(true,std::memory_order_release);
-        for (auto& reader : readers) require(reader.get()>0,"reader made no checks");
         require(same(offsets.get(9999),c) && same(offsets.get(0),a),"post-growth content");
         offsets.set(1,{});
         offsets.flush(1);
@@ -224,9 +257,10 @@ void audit() {
 }
 int main() {
     try {
+        shared_admission_audit();
         retained_tail_audit();
         audit();
-        std::cout << "OffsetFile: exact-capacity growth, recycled-slot overwrite, copied concurrent reads, overflow and reopen passed\n";
+        std::cout << "OffsetFile: exact-capacity growth, recycled-slot overwrite, copied concurrent reads, fair writer progress, overflow and reopen passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "OffsetFile test: " << e.what() << '\n';
