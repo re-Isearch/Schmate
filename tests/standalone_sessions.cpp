@@ -130,6 +130,63 @@ int main() {
         else ::unsetenv("HOME");
     }
 
+    // Directory overrides follow the physical stem, never the active cwd
+    // or a virtual database name. Multiple physical stems may share a config.
+    {
+        fs::create_directories("physical-a");
+        fs::create_directories("physical-b");
+        fs::create_directories("project");
+        fs::create_directories("no-config");
+        HnswConfig global;
+        global.M=8;
+        global.model_name="global-model";
+        require(global.save_to_file("global.bin"),"global config save");
+        auto user=global;
+        user.M=16;
+        user.model_name="user-model";
+        require(user.save_to_file("user.bin"),"user config save");
+        auto index_a=user;
+        index_a.M=0;
+        index_a.set_metric(Metric::L2);
+        index_a.model_name="index-a-model";
+        require(index_a.save_to_file("physical-a/config.bin"),"index A config save");
+        auto index_b=user;
+        index_b.M=24;
+        require(index_b.save_to_file("physical-b/config.bin"),"index B config save");
+        auto project=index_a;
+        project.M=32;
+        project.model_name="project-model";
+        require(project.save_to_file("project/config.bin"),"project config save");
+        auto cwd=user;
+        cwd.M=48;
+        require(cwd.save_to_file("config.bin"),"cwd config save");
+
+        ConfigLoader loader("global.bin","user.bin");
+        const auto a=loader.load_for_index("physical-a/JUNK");
+        require(a.M==0 && a.model_name=="index-a-model",
+                "physical index config did not select HARE");
+        require(loader.load_for_index("physical-a/OTHER").M==0,
+                "same-directory databases did not share config");
+        require(loader.load_for_index("physical-b/JUNK").M==24,
+                "different physical directory did not select own config");
+        const auto p=loader.load_for_index("physical-a/JUNK","project");
+        require(p.M==32 && p.model_name=="project-model",
+                "explicit project did not override index config");
+        require(loader.load_for_index("physical-a/JUNK","no-config").M==0,
+                "missing project did not preserve index config");
+        require(loader.load_for_index("no-config/JUNK").M==16,
+                "missing index config did not preserve user config");
+        require(loader.load_for_index("JUNK").M==48,
+                "bare physical stem did not use its directory");
+        require(loader.load_for_index("").M==16 &&
+                loader.load_with_project("").M==16,
+                "empty stem or project unexpectedly read cwd config");
+        std::ofstream("no-config/config.bin",std::ios::binary) << "invalid";
+        require(loader.load_for_index("no-config/JUNK").M==16,
+                "invalid index config changed lower-priority values");
+        fs::remove("config.bin");
+    }
+
     HnswConfig defaults;
     defaults.model_name = "default-model";
     defaults.set_metric(Metric::IP);

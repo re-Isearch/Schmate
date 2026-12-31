@@ -443,7 +443,14 @@ Example: project = myproject
 It then loads the HNSW Configuration in the order:
 1) Global config - /etc/ib/vector_config.bin (system defaults)
 2) Local config - ~/.ib/vector_config.bin (user preferences)
-3) Project config - myproject/config.bin (project-specific, if specified)
+3) Index config - config.bin in the directory containing the physical database files
+4) Project config - myproject/config.bin (project-specific, if specified)
+
+For example, `/tmp/JUNK/JUNK.006.obn` uses `/tmp/JUNK/config.bin`.
+Physical databases in the same directory share this configuration; virtual database
+aliases use the directories of their underlying physical databases. An explicit
+`project` profile setting overrides the index-directory configuration, and an
+explicit `model` profile setting selects the model for newly created fields.
 
 The old hnsw_config.bin filenames remain fallbacks at the corresponding level.
 For a new namespace, set `M=0` in the existing config editor to select
