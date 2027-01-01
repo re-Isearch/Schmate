@@ -2,9 +2,11 @@
 
 ## Releases
 
-**[Schmate — corequarry-v1.0.0-rc.1](https://github.com/re-Isearch/Schmate/releases/tag/corequarry-v1.0.0-rc.1)** is the integration-tested source pre-release of Schmate, with release notes, build instructions and regression results. HNSW remains the default numerical backend; HARE is experimental and opt-in.
+**[Schmate — corequarry-v1.0.0-rc.2](https://github.com/re-Isearch/Schmate/releases/tag/corequarry-v1.0.0-rc.2)** is the current integration-tested source pre-release of Schmate. It fixes OffsetFile writer starvation through fair reader/writer admission while preserving concurrent shared reads. All 45 Schmate regression tests and 20 repeated OffsetFile regression runs passed on Linux CI and maintainer-tested macOS. HNSW remains the default numerical backend; HARE is experimental and opt-in.
 
-See the parent [CoreQuarry v1.0.0-rc.1 release](https://github.com/re-Isearch/CoreQuarry/releases/tag/v1.0.0-rc.1) for the exact component pins and reproducible integrated build. Use the tagged snapshot for that release; `main` is the ongoing development branch and may differ.
+See the parent [CoreQuarry v1.0.0-rc.2 release](https://github.com/re-Isearch/CoreQuarry/releases/tag/v1.0.0-rc.2) for the exact component pins, validation details and reproducible integrated build. Use the tagged snapshot for that release; `main` is the ongoing development branch and may differ.
+
+The previous [Schmate — corequarry-v1.0.0-rc.1 release](https://github.com/re-Isearch/Schmate/releases/tag/corequarry-v1.0.0-rc.1) remains available.
 
 ## Schmate Local Bare Metal/Edge Vector Database for Humans and Agents.
 
